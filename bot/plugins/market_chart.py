@@ -120,7 +120,11 @@ GLOBAL_ASSET_ALIASES: Dict[str, Tuple[str, str]] = {
     "恒指": ("^HSI", "香港恒生指数"),
     "港股大盘": ("^HSI", "香港恒生指数"),
     "港股": ("^HSI", "香港恒生指数"),
-    "恒生科技": ("3033.HK", "恒生科技 ETF"),
+    "恒生科技指数": ("^HSTECH", "恒生科技指数"),
+    "恒生科技": ("^HSTECH", "恒生科技指数"),
+    "恒科指数": ("^HSTECH", "恒生科技指数"),
+    "恒科": ("^HSTECH", "恒生科技指数"),
+    "hstech": ("^HSTECH", "恒生科技指数"),
     "上证指数": ("000001.SS", "上证综合指数"),
     "上证综指": ("000001.SS", "上证综合指数"),
     "上证": ("000001.SS", "上证综合指数"),
@@ -307,7 +311,7 @@ class MarketChartDataEngine:
         if market_type == "cn_index":
             return f"{clean_code}.SS" if tc_or_code.startswith("sh") else f"{clean_code}.SZ"
         if market_type == "hk_index":
-            return "^HSI" if clean_code == "HSI" else "3033.HK"
+            return "^HSI" if clean_code == "HSI" else "^HSTECH"
         if market_type == "us_index":
             return "^IXIC" if clean_code == "IXIC" else "^DJI"
         if market_type == "a_share":
@@ -559,6 +563,22 @@ class MarketChartDataEngine:
             currency = bt_data.get("currency") or "USD"
             final_name = final_name or bt_data.get("company_name") or yf_sym
             source_label = "Buffett Terminal (buffett.lmlu.de)"
+        elif yf_sym == "^HSTECH":
+            # Yahoo Finance lacks ^HSTECH index series; fetch true Hang Seng Tech Index points directly, fallback to 3033.HK
+            limit_n = 1500 if slice_days is None else min(1500, max(120, int(slice_days * 0.85)))
+            kl = StockDataEngine.fetch_klines("hkHSTECH", "100.HSTECH", "hk_index", limit=limit_n)
+            if kl and len(kl) >= 2:
+                bars = kl
+                currency = "点"
+                final_name = final_name or "恒生科技指数"
+                source_label = "Tencent / EastMoney Quote"
+            else:
+                yf_res = cls.fetch_yahoo_chart("3033.HK", yf_range=yf_range, yf_interval=yf_interval)
+                if yf_res and len(yf_res.get("bars") or []) >= 2:
+                    bars = yf_res["bars"]
+                    currency = yf_res.get("currency") or "HKD"
+                    final_name = "恒生科技 ETF (3033.HK)"
+                    source_label = "Yahoo Finance"
         else:
             yf_res = cls.fetch_yahoo_chart(yf_sym, yf_range=yf_range, yf_interval=yf_interval)
             cn_idx_syms = {"000001.SS", "000300.SS", "000905.SS", "000852.SS", "000688.SS", "399001.SZ", "399006.SZ", "899050.BJ"}
@@ -1624,7 +1644,7 @@ class FinancialChartPlugin(BasePlugin):
             remap = {
                 "SH000001": "000001.SS", "SH000300": "000300.SS", "SH000905": "000905.SS",
                 "SH000852": "000852.SS", "SH000688": "000688.SS", "SZ399001": "399001.SZ",
-                "SZ399006": "399006.SZ", "HKHSI": "^HSI", "HKHSTECH": "3033.HK",
+                "SZ399006": "399006.SZ", "HKHSI": "^HSI", "HKHSTECH": "^HSTECH",
                 "USIXIC": "^IXIC", "USDJI": "^DJI", "SPY": "^GSPC",
             }
             if c_up in remap:
@@ -1673,7 +1693,7 @@ class FinancialChartPlugin(BasePlugin):
         fin_cues = [
             "股价", "股票", "走势", "行情", "k线", "K线", "价格", "市值", "估值", "买点", "击球区",
             "金价", "黄金", "白银", "原油", "油价", "汇率", "人民币", "日元", "美元", "美债", "收益率",
-            "指数", "纳指", "标普", "道指", "恒指", "上证", "沪深", "创业板", "科创", "大a", "a股", "比特币", "以太坊",
+            "指数", "纳指", "标普", "道指", "恒指", "恒科", "上证", "沪深", "创业板", "科创", "大a", "a股", "比特币", "以太坊",
             "cpi", "ppi", "pmi", "gdp", "m2", "通胀", "失业率", "利率",
         ]
         t_low = t.lower()

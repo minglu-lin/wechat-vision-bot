@@ -238,6 +238,15 @@ def _generate_via_openai_images_api(
     return None
 
 
+def _is_financial_chart_query(text: str) -> bool:
+    """Defer real-data financial/macro chart queries to FinancialChartPlugin instead of AI/web image fast-path."""
+    try:
+        from .market_chart import FinancialChartPlugin
+        return bool(FinancialChartPlugin.is_chart_generation_request(text))
+    except Exception:
+        return False
+
+
 class GenerateImagePlugin(BasePlugin):
     name = "generate_ai_image"
     description = "根据自然语言提示词使用 AI 绘画模型生成并直接向群聊发送高清图片。支持从零文本生图，以及以群聊中的照片/图片作为垫图进行【图片重制/改图/风格迁移/局部变换】"
@@ -267,6 +276,11 @@ class GenerateImagePlugin(BasePlugin):
         # 仅针对明确独立的自然语言文生图走 Fast-Path 直通
         r'^(?:帮我)?(?:画一张|画一个|画一只|画张|画个|画只|画|生成一张|生成一个|生成图片|生成图|生成|来一张|来个|来只|画画|画图)\s*[:：]?\s*(?P<prompt>.+)$',
     ]
+
+    def match_fast_path(self, text: str):
+        if _is_financial_chart_query(text):
+            return None
+        return super().match_fast_path(text)
 
     def execute(self, prompt: str, aspect_ratio: str = "1:1", use_ref_image: bool = False, ref_image_path: str = None, **kwargs) -> dict:
         p = (prompt or "").strip()
@@ -478,6 +492,11 @@ class SearchImagePlugin(BasePlugin):
         r'^(?:帮我)?(?:搜|搜索|找|查)?(?P<keywords>.+?)的?(?P<type_hint>照片|照片儿|相片|模样|长相)(?:发一下|发出来|发个|发发|发群里)?$',
         r'^(?:看下|看看|瞧瞧)(?P<keywords>.+?)的?(?P<type_hint>照片|相片|图)$',
     ]
+
+    def match_fast_path(self, text: str):
+        if _is_financial_chart_query(text):
+            return None
+        return super().match_fast_path(text)
 
     def execute(self, keywords: str, image_type: str = "photo", type_hint: str = None, **kwargs) -> dict:
         kw = (keywords or "").strip()

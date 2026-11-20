@@ -92,6 +92,11 @@ class PluginManager:
         if not c:
             return False, None
 
+        # Never let generic Fast-Path plugins (e.g. AI image generation / web image search)
+        # hijack financial or macroeconomic chart requests; defer them to FinancialChartPlugin.
+        if FinancialChartPlugin.is_chart_generation_request(c):
+            return False, None
+
         for p_name, plugin in self.plugins.items():
             kwargs = plugin.match_fast_path(c)
             if kwargs is not None:

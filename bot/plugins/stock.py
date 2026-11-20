@@ -27,7 +27,7 @@ NAME_TO_CODE = {
 
     # Hong Kong & Global Indices
     "恒生指数": "hkHSI", "恒指": "hkHSI",
-    "恒生科技": "hkHSTECH", "恒生科技指数": "hkHSTECH",
+    "恒生科技": "hkHSTECH", "恒生科技指数": "hkHSTECH", "恒科": "hkHSTECH", "恒科指数": "hkHSTECH",
     "纳斯达克": "usIXIC", "纳指": "usIXIC", "纳斯达克指数": "usIXIC",
     "纳指100": "QQQ", "QQQ": "QQQ",
     "标普500": "SPY", "标普": "SPY", "SPY": "SPY",
@@ -714,7 +714,7 @@ class StockQuantPlugin(BasePlugin):
         for name in sorted(NAME_TO_CODE.keys(), key=len, reverse=True):
             if name in t:
                 # If explicit stock kw present or name is specific index/asset
-                if has_intent or name in ["上证指数", "大盘", "沪指", "恒指", "纳指", "标普500", "道指", "恒生科技"]:
+                if has_intent or name in ["上证指数", "大盘", "沪指", "恒指", "纳指", "标普500", "道指", "恒生科技", "恒科"]:
                     return name
 
         # 2. 6-digit A-share code
