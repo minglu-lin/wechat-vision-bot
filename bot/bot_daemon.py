@@ -3451,6 +3451,12 @@ def generate_reply_with_search(sender, content, cfg, recent_history=None, quote_
                         f"{json.dumps(chart_res, ensure_ascii=False, indent=2)}\n"
                         f"【回答要求】：同图对比走势图已经发在群里了！请直接结合上方各标的在共同对标区间内的真实起止点位、累计涨跌幅、强弱剪刀差（spread_pct）与阶段强弱节奏，用 2~4 句精炼自然的文字做对比解读，严禁说‘合不到一张图里’或‘发不了图’！\n"
                     )
+                elif chart_res.get("type") == "financial_separate_charts":
+                    user_query += (
+                        f"\n\n【系统已通过本机真实数据脚本将多支标的的独立高清走势图分别绘制并依次发送到了微信群聊窗口中】（零AI生图，数据100%真实）：\n"
+                        f"{json.dumps(chart_res, ensure_ascii=False, indent=2)}\n"
+                        f"【回答要求】：各标的独立走势图已经分别发在群里了！请结合上方每支标的的真实起止价格、区间涨跌幅、最高/最低点（若存在 partial_warnings 也如实说明未查到的标的），用 2~4 句精炼自然的文字分别点评，严禁说‘发不了图’！\n"
+                    )
                 else:
                     user_query += (
                         f"\n\n【系统已通过本机真实数据脚本绘制并将高清走势图直接发送到了微信群聊窗口中】（零AI生图，数据100%真实）：\n"
@@ -3638,6 +3644,8 @@ def generate_reply_with_search(sender, content, cfg, recent_history=None, quote_
             if active_tools and (choice.get("finish_reason") == "tool_calls" or msg.get("tool_calls")) and msg.get("tool_calls"):
                 tool_rounds_used += 1
                 log_msg(f"模型 ({target_model}) 触发工具调用 (第 {loop_idx+1} 轮): 共 {len(msg['tool_calls'])} 个工具")
+                sent_image_tool_ok = False
+                had_image_tool_err = False
                 for tc in msg["tool_calls"][:3]:
                     fn_name = tc["function"]["name"]
                     fn_args = tc["function"].get("arguments", "{}")
@@ -3658,8 +3666,13 @@ def generate_reply_with_search(sender, content, cfg, recent_history=None, quote_
                     log_msg(f"API 插件返回结果 ({fn_name}): {res_str[:140]}")
                     collected_tool_outputs.append(f"[{fn_name}({fn_args})]: {res_str}")
                     if fn_name in ("generate_financial_chart", "generate_ai_image", "search_image", "send_webpage_image"):
-                        # 发图类工具执行完毕后直接进入总结轮，防止连发两张重复图片
-                        tools = None
+                        if isinstance(tool_res, dict) and tool_res.get("error"):
+                            had_image_tool_err = True
+                        else:
+                            sent_image_tool_ok = True
+                if sent_image_tool_ok and not had_image_tool_err:
+                    # 发图类工具全部执行完毕后直接进入总结轮，防止连发两张重复图片；若有部分失败则保留工具允许补查代码重试
+                    tools = None
                 can_chain_more = bool(tools and tool_rounds_used < 2 and (loop_idx + 1) < 2)
                 next_hint = (
                     "若下方资料已足够回答群友问题，请直接用纯中文输出最终答案；仅当某条关键网页的摘要被截断确需读取完整表格/正文时，可再调用一次 read_webpage(url)，严禁重复搜索相同词！"

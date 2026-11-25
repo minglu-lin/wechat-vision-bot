@@ -10,6 +10,8 @@ and Pivot Points support/resistance boundaries.
 import math
 import re
 import json
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Dict, List, Optional, Tuple, Any
@@ -56,6 +58,8 @@ NAME_TO_CODE = {
     "快手": "01024", "京东": "09618", "网易": "09999", "百度": "09888",
     "理想汽车": "02015", "小鹏汽车": "09868", "蔚来": "09866",
     "中芯港股": "00981", "药明生物": "02269",
+    "智谱": "02513", "智谱AI": "02513", "智谱华章": "02513",
+    "MiniMax": "00100", "稀宇科技": "00100",
 
     # Popular US Shares
     "英伟达": "NVDA", "苹果": "AAPL", "特斯拉": "TSLA",
@@ -77,11 +81,20 @@ class StockDataEngine:
         "Referer": "https://quote.eastmoney.com/",
     }
 
+    _ONLINE_RESOLVE_CACHE: Dict[str, Tuple[float, List[str]]] = {}
+    _WEB_TICKER_STOPWORDS = {
+        "ETF", "IPO", "USD", "HKD", "CNY", "RMB", "CEO", "CFO", "CTO", "AI", "LLM", "GPT",
+        "SEC", "ADR", "API", "INC", "LTD", "CORP", "PLC", "GROUP", "CHINA", "HONG", "KONG",
+        "STOCK", "SHARE", "PRICE", "QUOTE", "NEWS", "INDEX", "FUND", "CLASS", "HKEX", "SEHK",
+        "NYSE", "AMEX", "HTTP", "HTTPS", "HTML", "JSON", "PDF", "COM", "NET", "ORG", "TOP",
+        "NEW", "ALL", "BUY", "SELL", "HOLD", "INFO", "DATA", "FREE", "LIVE", "REAL", "TIME",
+    }
+
     @classmethod
     def resolve_chinese_stock(cls, query: str) -> Optional[str]:
-        """Resolve an arbitrary Chinese stock/ETF/index name via Tencent Smartbox API."""
+        """Resolve an arbitrary Chinese or English stock/ETF/index name via Tencent Smartbox API."""
         q = (query or "").strip()
-        if not q or len(q) > 24:
+        if not q or len(q) > 32:
             return None
         try:
             url = f"https://smartbox.gtimg.cn/s3/?v=2&q={urllib.parse.quote(q)}&t=all"
@@ -115,8 +128,13 @@ class StockDataEngine:
                     sym = clean_us
                 else:
                     continue
-                # Prefer GP (stock), ETF, ZS (index) over bonds/futures
-                priority = 0 if ("GP" in cat or "ETF" in cat or "ZS" in cat) else 1
+                # Prefer GP (equity), ETF, ZS (index); heavily penalize warrants/CBBC (QZ/WL)
+                if "QZ" in cat or "WL" in cat or "CBBC" in cat:
+                    priority = 3
+                elif "GP" in cat or "ETF" in cat or "ZS" in cat:
+                    priority = 0
+                else:
+                    priority = 1
                 candidates.append((priority, sym))
             if candidates:
                 candidates.sort(key=lambda x: x[0])
@@ -126,6 +144,266 @@ class StockDataEngine:
         return None
 
     @classmethod
+    def resolve_via_yahoo_search(cls, query: str) -> List[str]:
+        """Resolve global equity/ETF/index tickers via Yahoo Finance Search API."""
+        q = (query or "").strip()
+        if not q or len(q) > 40:
+            return []
+        try:
+            url = (
+                "https://query1.finance.yahoo.com/v1/finance/search?"
+                f"q={urllib.parse.quote(q)}&quotesCount=8&newsCount=0"
+            )
+            req = urllib.request.Request(url, headers={
+                "User-Agent": cls.HEADERS["User-Agent"],
+                "Accept": "application/json,text/plain,*/*",
+            })
+            with urllib.request.urlopen(req, timeout=4) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            quotes = data.get("quotes") or []
+            exch_rank = {
+                "HKG": 0, "NMS": 1, "NYQ": 1, "NGM": 1, "PCX": 2, "ASE": 2,
+                "SHH": 2, "SHZ": 2, "JPX": 3, "KSC": 3, "KOE": 3, "TAI": 3,
+                "LSE": 4, "PAR": 4, "GER": 4, "FRA": 5,
+            }
+            scored: List[Tuple[int, int, str]] = []
+            seen = set()
+            for idx, item in enumerate(quotes):
+                sym = str(item.get("symbol") or "").strip().upper()
+                qtype = str(item.get("quoteType") or "").strip().upper()
+                exch = str(item.get("exchange") or "").strip().upper()
+                sname = f"{item.get('shortname') or ''} {item.get('longname') or ''}".lower()
+                if not sym or sym in seen:
+                    continue
+                if qtype not in ("EQUITY", "ETF", "INDEX"):
+                    continue
+                if any(bad in sname for bad in ("tokenized", "derivative", "warrant", "cbbc")):
+                    continue
+                if sym.endswith("-USD") or exch == "CCC":
+                    continue
+                seen.add(sym)
+                type_prio = 0 if qtype == "EQUITY" else (1 if qtype == "ETF" else 2)
+                e_prio = exch_rank.get(exch, 6)
+                scored.append((type_prio, e_prio, idx, sym))
+            scored.sort(key=lambda x: (x[0], x[1], x[2]))
+            return [x[3] for x in scored[:3]]
+        except Exception:
+            return []
+
+    @classmethod
+    def resolve_via_web_search(cls, query: str) -> List[str]:
+        """Use Google Serper Web Search API to discover unknown stock tickers, then return normalized Yahoo symbols."""
+        q = (query or "").strip()
+        if not q or len(q) > 40:
+            return []
+
+        cache_key = f"web:{q.lower()}"
+        now = time.time()
+        cached = cls._ONLINE_RESOLVE_CACHE.get(cache_key)
+        if cached and (now - cached[0] < 21600):
+            return list(cached[1])
+
+        try:
+            from .serper_pool import get_serper_keys, discard_exhausted_serper_key
+            keys = get_serper_keys()
+        except Exception:
+            keys = []
+        if not keys:
+            return []
+
+        search_res = None
+        payload = json.dumps({
+            "q": f"{q} 股票代码 stock ticker",
+            "gl": "cn",
+            "hl": "zh-cn",
+            "num": 8,
+        }).encode("utf-8")
+
+        for k in list(keys):
+            try:
+                req = urllib.request.Request(
+                    "https://google.serper.dev/search",
+                    data=payload,
+                    headers={"X-API-KEY": k, "Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(req, timeout=7) as resp:
+                    search_res = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                break
+            except urllib.error.HTTPError as he:
+                if he.code == 403:
+                    try:
+                        discard_exhausted_serper_key(k, "403 Forbidden")
+                    except Exception:
+                        pass
+                    continue
+                break
+            except Exception:
+                break
+
+        if not isinstance(search_res, dict):
+            return []
+
+        blocks: List[Tuple[int, str, str]] = []
+        kg = search_res.get("knowledgeGraph")
+        if isinstance(kg, dict):
+            kg_txt = " ".join(
+                str(v) for v in [kg.get("title"), kg.get("type"), kg.get("description")] if v
+            )
+            attrs = kg.get("attributes")
+            if isinstance(attrs, dict):
+                kg_txt += " " + " ".join(f"{ak}: {av}" for ak, av in attrs.items())
+            if kg_txt.strip():
+                blocks.append((5, kg_txt, ""))
+        ab = search_res.get("answerBox")
+        if isinstance(ab, dict):
+            ab_txt = " ".join(
+                str(v) for v in [ab.get("title"), ab.get("answer"), ab.get("snippet")] if v
+            )
+            if ab_txt.strip():
+                blocks.append((5, ab_txt, str(ab.get("link") or "")))
+        for item in (search_res.get("organic") or [])[:8]:
+            if not isinstance(item, dict):
+                continue
+            title = str(item.get("title") or "")
+            snippet = str(item.get("snippet") or "")
+            link = str(item.get("link") or "")
+            if title:
+                blocks.append((3, title, link))
+            if snippet:
+                blocks.append((2, snippet, link))
+
+        scores: Dict[str, int] = {}
+
+        def _fmt_hk(digits: str) -> Optional[str]:
+            if not digits or not digits.isdigit():
+                return None
+            iv = int(digits)
+            if iv <= 0 or iv > 99999:
+                return None
+            return f"{iv:04d}.HK" if iv < 10000 else f"{iv}.HK"
+
+        def _add(sym: Optional[str], weight: int) -> None:
+            if not sym:
+                return
+            s_up = sym.strip().upper()
+            if s_up in cls._WEB_TICKER_STOPWORDS:
+                return
+            scores[s_up] = scores.get(s_up, 0) + weight
+
+        for weight, text, link in blocks:
+            # 1. Explicit Yahoo/exchange-suffixed codes in text
+            for m in re.finditer(r'(?<!\d)(0?\d{4})\.HK\b', text, re.IGNORECASE):
+                _add(_fmt_hk(m.group(1)), weight + 3)
+            for m in re.finditer(r'(?<!\d)((?:60|68)\d{4})\.(?:SS|SH)\b', text, re.IGNORECASE):
+                _add(f"{m.group(1)}.SS", weight + 3)
+            for m in re.finditer(r'(?<!\d)((?:00|30)\d{4})\.SZ\b', text, re.IGNORECASE):
+                _add(f"{m.group(1)}.SZ", weight + 3)
+            for m in re.finditer(r'(?<!\d)((?:8|4|92)\d{5})\.BJ\b', text, re.IGNORECASE):
+                _add(f"{m.group(1)}.BJ", weight + 3)
+            for m in re.finditer(r'(?<!\d)(\d{4}\.T|\d{6}\.(?:KS|KQ)|\d{4}\.TW)\b', text, re.IGNORECASE):
+                _add(m.group(1).upper(), weight + 3)
+
+            # 2. Exchange-prefixed codes in Chinese/English text
+            for m in re.finditer(
+                r'(?:HKEX|SEHK|HKG|港交所|香港交易所|港股|联交所|股票代码|股份代号|代号)\s*[:：\-（\(]?\s*(0\d{4}|\d{4,5})(?!\d)',
+                text,
+                re.IGNORECASE,
+            ):
+                d = m.group(1)
+                if len(d) == 4 and 1990 <= int(d) <= 2035:
+                    continue
+                if len(d) == 5 and d.startswith("0"):
+                    _add(_fmt_hk(d), weight + 2)
+                elif len(d) == 4:
+                    _add(_fmt_hk(d), weight + 1)
+
+            for m in re.finditer(r'(?:SSE|SHSE|SH|上交所|沪市)\s*[:：\.]?\s*((?:60|68)\d{4})(?!\d)', text, re.IGNORECASE):
+                _add(f"{m.group(1)}.SS", weight + 2)
+            for m in re.finditer(r'(?:SZSE|SZ|深交所|深市)\s*[:：\.]?\s*((?:00|30)\d{4})(?!\d)', text, re.IGNORECASE):
+                _add(f"{m.group(1)}.SZ", weight + 2)
+            for m in re.finditer(r'(?:NASDAQ|NYSE|AMEX|NYSEARCA|美股)\s*[:：]\s*([A-Z]{1,5}(?:[\.\-][A-Z])?)\b', text):
+                _add(m.group(1).replace(".", "-"), weight + 2)
+
+            # 3. Unambiguous parenthesized HK (5-digit leading 0) or A-share (6-digit) codes
+            for m in re.finditer(r'[（\(]\s*(0\d{4})(?:\.HK)?\s*[）\)]', text, re.IGNORECASE):
+                _add(_fmt_hk(m.group(1)), weight + 2)
+            for m in re.finditer(r'[（\(]\s*((?:60|68)\d{4})\s*[）\)]', text):
+                _add(f"{m.group(1)}.SS", weight + 1)
+            for m in re.finditer(r'[（\(]\s*((?:00|30)\d{4})\s*[）\)]', text):
+                _add(f"{m.group(1)}.SZ", weight + 1)
+
+            # 4. Financial portal URLs
+            if link:
+                m_yf = re.search(r'finance\.yahoo\.com/quote/([\^A-Za-z0-9\.\-]{1,12})', link, re.IGNORECASE)
+                if m_yf:
+                    _add(m_yf.group(1).upper(), weight + 3)
+                m_xq = re.search(r'xueqiu\.com/S/(SH\d{6}|SZ\d{6}|BJ\d{6}|0\d{4}|[A-Z]{1,5})(?:[/?#]|$)', link)
+                if m_xq:
+                    tok = m_xq.group(1)
+                    if tok.startswith("SH"):
+                        _add(f"{tok[2:]}.SS", weight + 3)
+                    elif tok.startswith("SZ"):
+                        _add(f"{tok[2:]}.SZ", weight + 3)
+                    elif tok.startswith("BJ"):
+                        _add(f"{tok[2:]}.BJ", weight + 3)
+                    elif re.fullmatch(r'0\d{4}', tok):
+                        _add(_fmt_hk(tok), weight + 3)
+                    else:
+                        _add(tok, weight + 2)
+                m_ft_hk = re.search(r'futunn\.com/(?:hk/)?stock/(\d{4,5})-HK', link, re.IGNORECASE)
+                if m_ft_hk:
+                    _add(_fmt_hk(m_ft_hk.group(1)), weight + 3)
+                m_ft_us = re.search(r'futunn\.com/stock/([A-Z]{1,5})-US', link)
+                if m_ft_us:
+                    _add(m_ft_us.group(1), weight + 2)
+                m_em_hk = re.search(r'quote\.eastmoney\.com/hk/(\d{5})\.html', link, re.IGNORECASE)
+                if m_em_hk:
+                    _add(_fmt_hk(m_em_hk.group(1)), weight + 3)
+                m_em_cn = re.search(r'quote\.eastmoney\.com/(sh|sz)(\d{6})\.html', link, re.IGNORECASE)
+                if m_em_cn:
+                    suf = ".SS" if m_em_cn.group(1).lower() == "sh" else ".SZ"
+                    _add(f"{m_em_cn.group(2)}{suf}", weight + 3)
+
+        ranked = sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))
+        result = [sym for sym, sc in ranked if sc >= 3][:4]
+        cls._ONLINE_RESOLVE_CACHE[cache_key] = (now, result)
+        return result
+
+    @classmethod
+    def search_stock_candidates(cls, query: str, allow_web_search: bool = True) -> List[Tuple[str, str]]:
+        """Multi-stage online discovery returning [(symbol_or_tc_code, source_tag), ...]:
+        1) Tencent Smartbox (fast, CN + EN HK/A/US stocks)
+        2) Yahoo Finance Search (fast, global equities/ETFs)
+        3) Google Serper Web Search API (general fallback for IPOs / nicknames / obscure companies)
+        """
+        q = (query or "").strip()
+        if not q:
+            return []
+        found: List[Tuple[str, str]] = []
+        seen = set()
+
+        def _push(sym: Optional[str], src: str) -> None:
+            if not sym:
+                return
+            key = sym.strip().upper()
+            if key and key not in seen:
+                seen.add(key)
+                found.append((sym.strip(), src))
+
+        sb = cls.resolve_chinese_stock(q)
+        if sb:
+            _push(sb, "smartbox")
+
+        for ys in cls.resolve_via_yahoo_search(q):
+            _push(ys, "yahoo_search")
+
+        if allow_web_search and not found:
+            for ws in cls.resolve_via_web_search(q):
+                _push(ws, "web_search")
+
+        return found
+
+    @classmethod
     def normalize_symbol(cls, raw_symbol: str) -> Tuple[str, str, str, str, str]:
         """
         Normalize input into standard codes.
@@ -133,11 +411,23 @@ class StockDataEngine:
         market_type: 'a_share' | 'hk_share' | 'us_share' | 'cn_index' | 'hk_index' | 'us_index' | 'unknown'
         """
         s = (raw_symbol or "").strip()
-        # 1. Alias lookup
-        for k in sorted(NAME_TO_CODE.keys(), key=len, reverse=True):
-            if k in s:
-                s = NAME_TO_CODE[k]
+        s_low = s.lower()
+        # 1. Alias lookup (case-insensitive exact match first for ASCII aliases, then substring match)
+        matched_alias = False
+        for k, v in NAME_TO_CODE.items():
+            if k.lower() == s_low:
+                s = v
+                matched_alias = True
                 break
+        if not matched_alias:
+            for k in sorted(NAME_TO_CODE.keys(), key=len, reverse=True):
+                if k.isascii():
+                    if re.search(r'(?<![A-Za-z0-9])' + re.escape(k) + r'(?![A-Za-z0-9])', s, re.IGNORECASE):
+                        s = NAME_TO_CODE[k]
+                        break
+                elif k in s:
+                    s = NAME_TO_CODE[k]
+                    break
 
         s_clean = s.strip().upper()
 
@@ -162,7 +452,15 @@ class StockDataEngine:
         if s_clean in ["USDJI", "DJI"]:
             return "DJI", "us_index", "usDJI", "usDIA.N", "100.DJI"
 
-        # 5. A-Share (6 digits)
+        # 5. A-Share (6 digits, including 600519.SS / 000001.SZ / 899050.BJ)
+        m_a_dot = re.fullmatch(r'(\d{6})\.(SS|SH|SZ|BJ)', s_clean)
+        if m_a_dot:
+            code = m_a_dot.group(1)
+            suf = m_a_dot.group(2)
+            pref = "sh" if suf in ("SS", "SH") else ("sz" if suf == "SZ" else "bj")
+            secid = f"1.{code}" if pref == "sh" else f"0.{code}"
+            return code, "a_share", f"{pref}{code}", f"{pref}{code}", secid
+
         m_a = re.search(r'(?<!\d)(sh|sz|bj)?(\d{6})(?!\d)', s, re.IGNORECASE)
         if m_a:
             code = m_a.group(2)
@@ -177,22 +475,36 @@ class StockDataEngine:
             secid = f"1.{code}" if pref == "sh" else f"0.{code}"
             return code, "a_share", f"{pref}{code}", f"{pref}{code}", secid
 
-        # 6. HK Share (5 digits)
+        # 6. HK Share (explicit 1-5 digits + .HK, or 5 digits)
+        m_hk_dot = re.fullmatch(r'(\d{1,5})\.HK', s_clean)
+        if m_hk_dot:
+            code = m_hk_dot.group(1).zfill(5)
+            return code, "hk_share", f"hk{code}", f"hk{code}", f"116.{code}"
+
         m_hk = re.search(r'(?<!\d)(hk)?(\d{5})(?!\d)', s, re.IGNORECASE)
         if m_hk:
             code = m_hk.group(2)
             return code, "hk_share", f"hk{code}", f"hk{code}", f"116.{code}"
 
-        # 6.5 Dynamic lookup for arbitrary Chinese names (e.g. 泡泡玛特, 老铺黄金, 中概互联)
-        if re.search(r'[\u4e00-\u9fff]', s):
+        # 6.5 Dynamic lookup via Tencent Smartbox for Chinese names OR non-ticker English company names (e.g. MiniMax, Pop Mart)
+        has_cjk = bool(re.search(r'[\u4e00-\u9fff]', s))
+        is_plausible_us_ticker = bool(re.fullmatch(r'[A-Z]{1,5}(?:[\.\-][A-Z])?', s))
+        looks_like_company_name = (
+            has_cjk
+            or (" " in s)
+            or (len(s) > 5 and not is_plausible_us_ticker)
+            or (not is_plausible_us_ticker and len(s) >= 4 and not s.isupper())
+        )
+        if looks_like_company_name:
             resolved = cls.resolve_chinese_stock(s)
-            if resolved and not re.search(r'[\u4e00-\u9fff]', resolved):
+            if resolved and resolved.lower() != s_low and not re.search(r'[\u4e00-\u9fff]', resolved):
                 return cls.normalize_symbol(resolved)
-            return "", "unknown", "", "", ""
+            if has_cjk or " " in s or len(re.sub(r'[^A-Za-z]', '', s)) > 5:
+                return "", "unknown", "", "", ""
 
-        # 7. US Share / ETF (letters)
+        # 7. US Share / ETF (1-5 letters, optional share class suffix)
         ticker = re.sub(r'[^A-Z\.]', '', s_clean)
-        if not ticker:
+        if not ticker or len(ticker.replace(".", "")) > 5:
             return "", "unknown", "", "", ""
         return ticker, "us_share", f"s_us{ticker}", f"us{ticker}", f"105.{ticker}"
 
@@ -745,15 +1057,48 @@ class StockQuantPlugin(BasePlugin):
         if not sym:
             return {"error": "未提供有效的股票代码或名称"}
 
-        # 1. Normalize code and market routing
+        # 1. Normalize code and market routing (with automatic online search fallback if unknown or quote misses)
         clean_code, market_type, tc_code, kline_code, secid = StockDataEngine.normalize_symbol(sym)
+        quote = None
+        if market_type != "unknown" and clean_code:
+            quote = StockDataEngine.fetch_realtime_quote(tc_code, market_type, clean_code)
+
+        if market_type == "unknown" or not clean_code or (isinstance(quote, dict) and "error" in quote):
+            tried = {f"{market_type}:{clean_code}"} if clean_code else set()
+            # Try Smartbox -> Yahoo Search -> Google Serper Web Search API
+            candidates = StockDataEngine.search_stock_candidates(sym, allow_web_search=True)
+            if not candidates:
+                candidates = [(ws, "web_search") for ws in StockDataEngine.resolve_via_web_search(sym)]
+            else:
+                # Append web search candidates lazily only if Smartbox/Yahoo fail below
+                pass
+            recovered = False
+            for cand_sym, _src in candidates:
+                c2, m2, t2, k2, s2 = StockDataEngine.normalize_symbol(cand_sym)
+                if m2 == "unknown" or not c2 or f"{m2}:{c2}" in tried:
+                    continue
+                tried.add(f"{m2}:{c2}")
+                q2 = StockDataEngine.fetch_realtime_quote(t2, m2, c2)
+                if isinstance(q2, dict) and "error" not in q2:
+                    clean_code, market_type, tc_code, kline_code, secid, quote = c2, m2, t2, k2, s2, q2
+                    recovered = True
+                    break
+            if not recovered:
+                for ws_sym in StockDataEngine.resolve_via_web_search(sym):
+                    c2, m2, t2, k2, s2 = StockDataEngine.normalize_symbol(ws_sym)
+                    if m2 == "unknown" or not c2 or f"{m2}:{c2}" in tried:
+                        continue
+                    tried.add(f"{m2}:{c2}")
+                    q2 = StockDataEngine.fetch_realtime_quote(t2, m2, c2)
+                    if isinstance(q2, dict) and "error" not in q2:
+                        clean_code, market_type, tc_code, kline_code, secid, quote = c2, m2, t2, k2, s2, q2
+                        recovered = True
+                        break
+
         if market_type == "unknown" or not clean_code:
             return {"error": f"未找到股票标的‘{sym}’"}
-
-        # 2. Fetch real-time pan-kou quote
-        quote = StockDataEngine.fetch_realtime_quote(tc_code, market_type, clean_code)
-        if "error" in quote:
-            return quote
+        if not isinstance(quote, dict) or "error" in quote:
+            return quote if isinstance(quote, dict) else {"error": f"未找到标的‘{sym}’的实时行情"}
 
         # 3. Extract US suffix if present
         us_suffix = quote.get("ticker_with_suffix", "") if market_type == "us_share" else ""
