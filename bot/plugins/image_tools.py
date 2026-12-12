@@ -20,7 +20,7 @@ import random
 import base64
 import io
 import time
-import tempfile
+from .runtime import session, private_dir, reference_photo, current_task, remaining_timeout
 from PIL import Image
 from .base import BasePlugin, safe_http_get_bytes
 
@@ -34,21 +34,23 @@ def register_image_sender(sender_fn):
     _IMAGE_SENDER = sender_fn
 
 
+def _send_once(path):
+    if not _IMAGE_SENDER:
+        return False
+    try:
+        result = _IMAGE_SENDER(path)
+        return bool(result[0] if isinstance(result, tuple) else result)
+    except Exception:
+        # The UI may already have accepted Enter. Do not try another search hit.
+        return False
+
+
 def get_image_sender():
     return _IMAGE_SENDER
 
 
-# Global recent webpage cache for image extraction
-_LAST_WEBPAGE_INFO = {
-    "url": "",
-    "title": "",
-    "images": [],
-    "ts": 0.0,
-}
-
 def set_last_webpage_info(url: str, title: str = "", images: list = None):
-    global _LAST_WEBPAGE_INFO
-    _LAST_WEBPAGE_INFO = {
+    session().webpage = {
         "url": url,
         "title": title,
         "images": images or [],
@@ -56,7 +58,7 @@ def set_last_webpage_info(url: str, title: str = "", images: list = None):
     }
 
 def get_last_webpage_info() -> dict:
-    return _LAST_WEBPAGE_INFO
+    return session().webpage
 
 
 def extract_images_from_url(url: str, html_str: str = None) -> list:
@@ -106,7 +108,10 @@ def extract_images_from_url(url: str, html_str: str = None) -> list:
 
 
 def _get_config():
-    for p in ["/home/opc/wechat_bot/config.json", os.path.join(os.path.dirname(__file__), "..", "..", "config.json")]:
+    configured = os.environ.get("CONFIG_PATH")
+    candidates = [configured] if configured else [
+        "/home/opc/wechat_bot/config.json", os.path.join(os.path.dirname(__file__), "..", "..", "config.json")]
+    for p in candidates:
         if os.path.exists(p):
             try:
                 with open(p, "r", encoding="utf-8") as f:
@@ -187,7 +192,7 @@ def _generate_via_openai_responses(
             "User-Agent": "WeChatBot/2.0",
         },
     )
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with urllib.request.urlopen(req, timeout=remaining_timeout(timeout)) as r:
         res = json.loads(r.read().decode("utf-8"))
 
     for item in res.get("output", []):
@@ -226,7 +231,7 @@ def _generate_via_openai_images_api(
             "User-Agent": "WeChatBot/2.0",
         },
     )
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with urllib.request.urlopen(req, timeout=remaining_timeout(timeout)) as r:
         res = json.loads(r.read().decode("utf-8"))
 
     data_items = res.get("data") or []
@@ -288,43 +293,19 @@ class GenerateImagePlugin(BasePlugin):
             return {"error": "未提供生图提示词"}
 
         seed = random.randint(1000, 9999999)
-        tmp_dir = "/tmp" if os.path.isdir("/tmp") else tempfile.gettempdir()
+        tmp_dir = private_dir()
         local_png = os.path.join(tmp_dir, f"wechat_ai_gen_{seed}.png")
 
         # Check if user intent is image remixing (图生图)
         is_remix = use_ref_image or any(k in p for k in ["重制", "改图", "修改", "换成", "变成", "参考", "仿照", "垫图", "照片里", "图里", "里面的人"])
 
         # Determine reference image (ONLY use clean cropped recent photos, NEVER whole UI screenshots or stale files!)
-        ref_path = ref_image_path if (ref_image_path and os.path.exists(ref_image_path)) else None
-        if not ref_path:
-            now_ts = time.time()
-            last_photo = "/tmp/wechat_last_photo.png"
-            if os.path.exists(last_photo) and (now_ts - os.path.getmtime(last_photo) < 86400):
-                ref_path = last_photo
-            else:
-                # Fallback: check newest persisted incoming image in data/images within last 6 hours
-                img_dirs = [
-                    "/home/opc/wechat_bot/data/images",
-                    os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "images"),
-                ]
-                for idir in img_dirs:
-                    if os.path.isdir(idir):
-                        try:
-                            entries = [
-                                os.path.join(idir, fn)
-                                for fn in os.listdir(idir)
-                                if fn.startswith("img_") and fn.endswith(".png")
-                            ]
-                            if entries:
-                                newest = max(entries, key=lambda x: os.path.getmtime(x))
-                                if now_ts - os.path.getmtime(newest) < 21600:
-                                    ref_path = newest
-                                    break
-                        except Exception:
-                            pass
+        # Only the current task's verified attachment may be submitted for editing.
+        ref_path = reference_photo() if current_task() else ref_image_path
+        if is_remix and not (ref_path and os.path.isfile(ref_path)):
+            return {"error": "未找到本会话的参考图，请重新发送图片。"}
 
         cfg = _get_config()
-        openai_key = cfg.get("openai_api_key") or cfg.get("gpt_api_key") or os.environ.get("OPENAI_API_KEY", "")
         api_key = cfg.get("api_key") or cfg.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY", "")
         img_model = (cfg.get("image_model") or "gpt-6.3-astra").strip()
         gen_success = False
@@ -335,7 +316,7 @@ class GenerateImagePlugin(BasePlugin):
             try:
                 ref_b64 = _encode_ref_image_b64(ref_path)
             except Exception:
-                ref_b64 = ""
+                return {"error": "参考图读取失败，请重新发送。"}
 
         is_openai_primary = any(img_model.lower().startswith(p) for p in ("gpt-", "chatgpt-", "o1", "o3", "o4"))
 
@@ -347,7 +328,7 @@ class GenerateImagePlugin(BasePlugin):
                 from .openai_pool import get_active_openai_keys, handle_openai_http_error
                 oai_keys = get_active_openai_keys()
             except Exception:
-                oai_keys = [openai_key] if openai_key else []
+                oai_keys = []
                 handle_openai_http_error = None
             if not oai_keys:
                 return
@@ -391,7 +372,7 @@ class GenerateImagePlugin(BasePlugin):
                         pass
                     if handle_openai_http_error:
                         kind = handle_openai_http_error(cur_k, he.code, err_body)
-                        if kind in ("quota_exhausted", "rate_limited"):
+                        if kind in ("quota_exhausted", "rate_limited", "authentication", "permission", "billing_error"):
                             continue
                     break
                 except Exception:
@@ -465,23 +446,22 @@ class GenerateImagePlugin(BasePlugin):
                 return {"error": f"AI 绘画服务请求异常: {e}"}
 
         # Dispatch send if sender hook is registered
-        sent_ok = False
-        if _IMAGE_SENDER:
-            res_s = _IMAGE_SENDER(local_png)
-            sent_ok = res_s[0] if isinstance(res_s, tuple) else bool(res_s)
+        sent_ok = _send_once(local_png)
 
         return {
-            "status": "success",
+            "status": "success" if sent_ok else "unconfirmed",
             "type": "image",
             "model": used_model,
             "image_sent_to_wechat": sent_ok,
             "prompt": p,
             "is_remix": is_remix,
             "image_path": local_png,
-            "message": f"AI 已成功{'重制并' if is_remix else '绘制并'}发送图片：‘{p}’",
+            "message": "图片已发送" if sent_ok else "图片已生成，未确认送达",
         }
 
     def format_fast_reply(self, result: dict) -> str:
+        if result.get("image_sent_to_wechat") is False:
+            return "图片未确认送达，请检查当前会话。"
         if "error" in result:
             return f"作图出了点问题：{result['error']}"
         action = "重制好了" if result.get("is_remix") else "画好了"
@@ -540,7 +520,7 @@ class SearchImagePlugin(BasePlugin):
             search_kw += " 表情包"
 
         seed = random.randint(1000, 9999999)
-        local_png = f"/tmp/wechat_search_{seed}.png"
+        local_png = os.path.join(private_dir(), f"wechat_search_{seed}.png")
         headers_dl = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
             "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
@@ -548,7 +528,7 @@ class SearchImagePlugin(BasePlugin):
 
         # 1. 优先使用 Google Serper Images API（海量真实人物与全网高清图片，不被墙不被拦截）
         try:
-            from .serper_pool import get_serper_keys, discard_exhausted_serper_key
+            from .serper_pool import get_serper_keys, handle_serper_error
             serper_keys = get_serper_keys()
             for k in list(serper_keys):
                 try:
@@ -573,27 +553,23 @@ class SearchImagePlugin(BasePlugin):
                                     im = Image.open(io.BytesIO(data))
                                     if im.width >= 100 and im.height >= 100:
                                         im.convert("RGB").save(local_png, "PNG")
-                                        sent_ok = False
-                                        if _IMAGE_SENDER:
-                                            res_s = _IMAGE_SENDER(local_png)
-                                            sent_ok = res_s[0] if isinstance(res_s, tuple) else bool(res_s)
+                                        sent_ok = _send_once(local_png)
                                         return {
-                                            "status": "success",
+                                            "status": "success" if sent_ok else "unconfirmed",
                                             "type": "image",
                                             "image_sent_to_wechat": sent_ok,
                                             "keywords": kw,
                                             "title": img_item.get("title", ""),
                                             "source": img_item.get("link", ""),
                                             "image_path": local_png,
-                                            "message": f"已成功检索并发送‘{kw}’的图片",
+                                            "message": "图片已发送" if sent_ok else "已找到图片，未确认送达",
                                         }
                             except Exception:
                                 continue
                     break  # Serper search succeeded, don't try other keys
                 except urllib.error.HTTPError as he:
-                    if he.code == 403:
-                        discard_exhausted_serper_key(k, "403 Forbidden")
-                        continue
+                    handle_serper_error(k, he)
+                    continue
                 except Exception:
                     pass
         except Exception:
@@ -616,17 +592,14 @@ class SearchImagePlugin(BasePlugin):
                             im = Image.open(io.BytesIO(data))
                             if im.width >= 100 and im.height >= 100:
                                 im.convert("RGB").save(local_png, "PNG")
-                                sent_ok = False
-                                if _IMAGE_SENDER:
-                                    res_s = _IMAGE_SENDER(local_png)
-                                    sent_ok = res_s[0] if isinstance(res_s, tuple) else bool(res_s)
+                                sent_ok = _send_once(local_png)
                                 return {
-                                    "status": "success",
+                                    "status": "success" if sent_ok else "unconfirmed",
                                     "type": "image",
                                     "image_sent_to_wechat": sent_ok,
                                     "keywords": kw,
                                     "image_path": local_png,
-                                    "message": f"已成功检索并发送‘{kw}’的图片",
+                                    "message": "图片已发送" if sent_ok else "已找到图片，未确认送达",
                                 }
                     except Exception:
                         continue
@@ -636,6 +609,8 @@ class SearchImagePlugin(BasePlugin):
         return {"error": f"未能检索或下载到与‘{kw}’相关的有效图片"}
 
     def format_fast_reply(self, result: dict) -> str:
+        if result.get("image_sent_to_wechat") is False:
+            return "图片未确认送达，请检查当前会话。"
         if "error" in result:
             return f"搜图出了点问题：{result['error']}"
         title = result.get("title")
@@ -704,8 +679,8 @@ class SendWebpageImagePlugin(BasePlugin):
         chosen_item = final_candidates[idx]
 
         seed = random.randint(1000, 9999999)
-        local_raw = f"/tmp/wechat_wp_{seed}_raw"
-        local_png = f"/tmp/wechat_wp_{seed}.png"
+        local_raw = os.path.join(private_dir(), f"wechat_wp_{seed}_raw")
+        local_png = os.path.join(private_dir(), f"wechat_wp_{seed}.png")
 
         downloaded = False
         headers = {
@@ -740,22 +715,21 @@ class SendWebpageImagePlugin(BasePlugin):
         if not downloaded:
             return {"error": "网页图片下载失败或源地址拒绝访问"}
 
-        sent_ok = False
-        if _IMAGE_SENDER:
-            res_s = _IMAGE_SENDER(local_png)
-            sent_ok = res_s[0] if isinstance(res_s, tuple) else bool(res_s)
+        sent_ok = _send_once(local_png)
 
         return {
-            "status": "success",
+            "status": "success" if sent_ok else "unconfirmed",
             "type": "webpage_image",
             "image_sent_to_wechat": sent_ok,
             "url": target_url,
             "image_url": chosen_url,
             "image_path": local_png,
-            "message": "已成功从网页中提取并发送照片到聊天窗口",
+            "message": "图片已发送" if sent_ok else "已提取图片，未确认送达",
         }
 
     def format_fast_reply(self, result: dict) -> str:
+        if result.get("image_sent_to_wechat") is False:
+            return "图片未确认送达，请检查当前会话。"
         if "error" in result:
             return f"发图出了点问题：{result['error']}"
         return "网页里的照片发在上面了，瞅瞅是不是这张。"

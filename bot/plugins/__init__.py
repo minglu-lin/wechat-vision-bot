@@ -12,6 +12,7 @@ import re
 from typing import Dict, List, Optional, Tuple, Any
 
 from .base import BasePlugin
+from .runtime import current_task, expired
 from .weather import WeatherPlugin
 from .finance import ExchangeRatePlugin, CryptoPlugin
 from .stock import StockQuantPlugin
@@ -73,10 +74,26 @@ class PluginManager:
             args = {}
 
         plugin = self.plugins[name]
+        if expired():
+            return {"error": "任务已超时"}
+        task = current_task()
+        actions = task["actions"] if task and name in (
+            "generate_ai_image", "search_image", "send_webpage_image", "generate_financial_chart"
+        ) else None
+        if actions is not None:
+            if name in actions:
+                return actions[name]
+            # Record an uncertain result before a sender can raise after pressing Enter.
+            actions[name] = {"status": "unconfirmed", "image_sent_to_wechat": False}
         try:
-            return plugin.execute(**args)
+            result = plugin.execute(**args)
         except Exception as e:
-            return {"error": f"Plugin execution exception: {e}"}
+            if actions is not None:
+                return actions[name]
+            return {"error": f"Plugin execution exception: {type(e).__name__}"}
+        if actions is not None:
+            actions[name] = result
+        return result
 
     def match_fast_path(self, user_content: str) -> Tuple[bool, Optional[str]]:
         """Check if user query matches any plugin's fast path regex.
@@ -101,7 +118,7 @@ class PluginManager:
             kwargs = plugin.match_fast_path(c)
             if kwargs is not None:
                 try:
-                    res = plugin.execute(**kwargs)
+                    res = self.execute_tool(p_name, kwargs)
                     if isinstance(res, dict) and res.get("error"):
                         continue
                     reply = plugin.format_fast_reply(res)

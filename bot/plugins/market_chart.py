@@ -27,6 +27,8 @@ from typing import Any, Dict, List, Optional, Tuple
 from PIL import Image, ImageDraw, ImageFont
 
 from .base import BasePlugin
+from .runtime import private_dir
+import calendar
 from .image_tools import get_image_sender
 from .stock import NAME_TO_CODE, StockDataEngine, StockQuantPlugin
 
@@ -206,7 +208,7 @@ def _http_get_json(url: str, timeout: int = 7, headers: Optional[Dict[str, str]]
 
 
 def cleanup_temp_charts(max_age_sec: int = 86400) -> None:
-    tmp_dir = "/tmp" if os.path.isdir("/tmp") else os.environ.get("TEMP", ".")
+    tmp_dir = private_dir()
     now = time.time()
     try:
         for fn in os.listdir(tmp_dir):
@@ -219,6 +221,25 @@ def cleanup_temp_charts(max_age_sec: int = 86400) -> None:
                         pass
     except Exception:
         pass
+
+
+def _period_window(days, label):
+    for maximum, period in ((28, "1mo"), (89, "3mo"), (181, "6mo"), (365, "1y"),
+                            (730, "2y"), (1825, "5y"), (3650, "10y")):
+        if days <= maximum:
+            return period, "1d" if maximum <= 1825 else "1wk", days, label
+    return "max", "1mo", days, label
+
+
+def _calendar_cutoff(last, label, days):
+    if label == "今年以来":
+        return last.replace(month=1, day=1)
+    m = re.fullmatch(r"近(\d+)(个月|年|半年)", label)
+    if label == "近半年" or m:
+        months = 6 if label == "近半年" else int(m[1]) * (12 if m[2] == "年" else 1)
+        y, m0 = divmod(last.year * 12 + last.month - 1 - months, 12)
+        return last.replace(year=y, month=m0 + 1, day=min(last.day, calendar.monthrange(y, m0 + 1)[1]))
+    return last - timedelta(days=days)
 
 
 def parse_period_spec(period_str: str) -> Tuple[str, str, Optional[int], str]:
@@ -243,12 +264,10 @@ def parse_period_spec(period_str: str) -> Tuple[str, str, Optional[int], str]:
         unit = m_code.group(2)
         if unit in ("d",):
             days = max(5, num)
-            yr = "1mo" if days <= 31 else ("3mo" if days <= 93 else ("6mo" if days <= 186 else "1y"))
-            return yr, "1d", days, f"近{days}天"
+            return _period_window(days, f"近{days}天")
         if unit in ("w", "wk"):
             days = num * 7
-            yr = "3mo" if days <= 90 else "1y"
-            return yr, "1d", days, f"近{num}周"
+            return _period_window(days, f"近{num}周")
         if unit in ("m", "mo"):
             days = num * 31
             if num <= 1:
@@ -257,7 +276,7 @@ def parse_period_spec(period_str: str) -> Tuple[str, str, Optional[int], str]:
                 return "3mo", "1d", 93, f"近{num}个月"
             if num <= 6:
                 return "6mo", "1d", 186, f"近{num}个月"
-            return "1y", "1d", min(366, days), f"近{num}个月"
+            return _period_window(math.ceil(num * 365.25 / 12), f"近{num}个月")
         if unit in ("y", "yr"):
             days = int(num * 365.25) + 2
             if num <= 1:
@@ -296,14 +315,14 @@ def parse_period_spec(period_str: str) -> Tuple[str, str, Optional[int], str]:
                 return "3mo", "1d", days, f"近{m_int}个月"
             if m_int <= 6:
                 return "6mo", "1d", days, f"近{m_int}个月"
-            return "1y", "1d", min(366, days), f"近{m_int}个月"
+            return _period_window(math.ceil(m_int * 365.25 / 12), f"近{m_int}个月")
         if unit in ("周", "星期"):
             w_int = max(1, int(round(num_f)))
             days = w_int * 7
-            return ("1mo" if days <= 31 else "3mo"), "1d", days, f"近{w_int}周"
+            return _period_window(days, f"近{w_int}周")
         if unit in ("天", "日"):
             d_int = max(5, int(round(num_f)))
-            return ("1mo" if d_int <= 31 else ("3mo" if d_int <= 93 else "1y")), "1d", d_int, f"近{d_int}天"
+            return _period_window(d_int, f"近{d_int}天")
 
     return "1y", "1d", 366, "近1年"
 
@@ -526,7 +545,10 @@ class MarketChartDataEngine:
         source_label = ""
 
         # Use Buffett Terminal's own 5y adjusted daily bars directly when period <= 5y
-        if bt_data and bt_data.get("bars") and yf_range in ("1mo", "3mo", "6mo", "ytd", "1y", "2y", "5y"):
+        if (bt_data and len(bt_data.get("bars") or []) >= 2
+                and yf_range in ("1mo", "3mo", "6mo", "ytd", "1y", "2y", "5y")
+                and (datetime.fromisoformat(bt_data["bars"][-1]["date"][:10]) -
+                     datetime.fromisoformat(bt_data["bars"][0]["date"][:10])).days >= (slice_days or 0) - 7):
             bars = bt_data["bars"]
             currency = bt_data.get("currency") or "USD"
             final_name = final_name or bt_data.get("company_name") or yf_sym
@@ -620,7 +642,14 @@ class MarketChartDataEngine:
             if q_low == mk or (len(mk) >= 3 and mk in q_low):
                 m_res = cls.fetch_macro_series(MACRO_ALIASES[mk], slice_days)
                 if m_res:
-                    m_res["period_label"] = period_label if slice_days and slice_days >= 730 else f"{m_res['bars'][0]['date']} ~ {m_res['bars'][-1]['date']}"
+                    if slice_days is not None:
+                        bars = m_res["bars"]
+                        last = BuffettChartRenderer._parse_bar_ordinal(bars[-1]["date"])[0]
+                        cutoff = _calendar_cutoff(datetime.fromordinal(last), period_label, slice_days).toordinal()
+                        m_res["bars"] = [b for b in bars if BuffettChartRenderer._parse_bar_ordinal(b["date"])[0] >= cutoff]
+                        if len(m_res["bars"]) < 2:
+                            return {"error": "所选区间内宏观数据不足，请扩大时间范围"}
+                    m_res["period_label"] = f"{m_res['bars'][0]['date']} ~ {m_res['bars'][-1]['date']}"
                     return m_res
 
         # 2. Check Global & Commodity / FX / Bond / Crypto Aliases
@@ -751,15 +780,15 @@ class MarketChartDataEngine:
             return {"error": f"暂无‘{q}’({yf_sym}) 的有效历史价格序列数据"}
 
         # Slice bars to exact requested calendar window if needed
-        if slice_days is not None and len(bars) > 5:
-            try:
-                last_dt = datetime.strptime(bars[-1]["date"][:10], "%Y-%m-%d")
-                cutoff_str = (last_dt - timedelta(days=slice_days)).strftime("%Y-%m-%d")
-                sliced = [b for b in bars if b["date"][:10] >= cutoff_str]
-                if len(sliced) >= 2:
-                    bars = sliced
-            except Exception:
-                pass
+        bars = sorted(bars, key=lambda b: b["date"])
+        if slice_days is not None:
+            last_dt = datetime.strptime(bars[-1]["date"][:10], "%Y-%m-%d")
+            cutoff = _calendar_cutoff(last_dt, period_label, slice_days).strftime("%Y-%m-%d")
+            bars = [b for b in bars if b["date"][:10] >= cutoff]
+            if len(bars) < 2:
+                return {"error": "所选区间内有效数据不足"}
+            if (datetime.fromisoformat(bars[0]["date"][:10]) - datetime.fromisoformat(cutoff)).days > 7:
+                period_label = f"{bars[0]['date'][:10]} ~ {bars[-1]['date'][:10]}"
 
         out_res = {
             "symbol": yf_sym,
@@ -1421,35 +1450,16 @@ class BuffettChartRenderer:
         if len(prepped) < 2:
             raise ValueError("多标的同图对比至少需要 2 组有效历史序列数据")
 
-        # Determine common overlap start anchor t_0
-        max_first_ord = max(s["pts"][0][0] for s in prepped)
-        min_last_ord = min(s["pts"][-1][0] for s in prepped)
-        anchor_ord = max_first_ord if max_first_ord < min_last_ord - 1 else min(s["pts"][0][0] for s in prepped)
+        # Compare only actual observations at both endpoints, never synthetic pre-listing values.
+        shared = set.intersection(*({p[0] for p in series["pts"]} for series in prepped))
+        if len(shared) < 2:
+            raise ValueError("没有两个共同交易日，无法比较收益。请改用分图。")
+        anchor_ord, common_end = min(shared), max(shared)
         anchor_date_str = datetime.fromordinal(anchor_ord).strftime("%Y-%m-%d")
 
         for s in prepped:
-            pts = s["pts"]
-            le_pts = [p for p in pts if p[0] <= anchor_ord]
-            ge_pts = [p for p in pts if p[0] >= anchor_ord]
-            if le_pts and (anchor_ord - le_pts[-1][0] <= 45):
-                base_val = le_pts[-1][2]
-            elif ge_pts:
-                base_val = ge_pts[0][2]
-            else:
-                base_val = pts[0][2]
-
-            active = list(ge_pts) if ge_pts else [pts[-1]]
-            if active[0][0] > anchor_ord:
-                active.insert(0, (anchor_ord, anchor_date_str, base_val))
-
-            # Downsample very dense series while preserving start, end, peak, and trough
-            if len(active) > 380:
-                max_i = max(range(len(active)), key=lambda j: active[j][2])
-                min_i = min(range(len(active)), key=lambda j: active[j][2])
-                must_keep = {0, len(active) - 1, max_i, min_i}
-                step = len(active) / 360.0
-                picked = sorted(must_keep | {min(len(active) - 1, int(k * step)) for k in range(360)})
-                active = [active[j] for j in picked]
+            active = [p for p in s["pts"] if anchor_ord <= p[0] <= common_end]
+            base_val = active[0][2]
 
             peak_v = active[0][2]
             max_dd = 0.0
@@ -1468,6 +1478,12 @@ class BuffettChartRenderer:
             s["low_val"] = min(p[2] for p in active)
             s["med_val"] = float(statistics.median([p[2] for p in active]))
             s["max_dd_pct"] = max_dd
+            # Compute all statistics before downsampling the plotted line.
+            if len(active) > 380:
+                keep = {0, len(active) - 1, max(range(len(active)), key=lambda j: active[j][2]),
+                        min(range(len(active)), key=lambda j: active[j][2])}
+                keep.update(int(k * len(active) / 360) for k in range(360))
+                active = [active[j] for j in sorted(keep)]
             s["active"] = active
 
         use_pct_rebase = (
@@ -2339,7 +2355,7 @@ class FinancialChartPlugin(BasePlugin):
             return {"error": "请提供至少一个股票代码、资产名称或宏观经济指标"}
 
         cleanup_temp_charts()
-        tmp_dir = "/tmp" if os.path.isdir("/tmp") else os.environ.get("TEMP", ".")
+        tmp_dir = private_dir()
 
         # Multi-Asset Separate Individual Charts Path (e.g. "分别给出智谱、MiniMax的股价图")
         if len(sym_list) >= 2 and chart_mode == "separate":
@@ -2402,9 +2418,9 @@ class FinancialChartPlugin(BasePlugin):
                 return {"error": f"多标的分别绘制全部失败: {'; '.join(failed_items)}"}
 
             res_sep: Dict[str, Any] = {
-                "status": "success",
+                "status": "success" if not failed_items and all(c["image_sent_to_wechat"] for c in charts_out) else "unconfirmed",
                 "type": "financial_separate_charts",
-                "image_sent_to_wechat": all(c["image_sent_to_wechat"] for c in charts_out),
+                "image_sent_to_wechat": not failed_items and all(c["image_sent_to_wechat"] for c in charts_out),
                 "symbol": ", ".join(c["symbol"] for c in charts_out),
                 "name": "、".join(c["name"] for c in charts_out),
                 "period": charts_out[0]["period"],
@@ -2461,7 +2477,7 @@ class FinancialChartPlugin(BasePlugin):
                 names_joined = " vs ".join(str(v.get("name") or v.get("symbol")) for v in valid_series)
                 syms_joined = " vs ".join(str(v.get("symbol")) for v in valid_series)
                 out_summary: Dict[str, Any] = {
-                    "status": "success",
+                    "status": "success" if sent_ok else "unconfirmed",
                     "type": "financial_comparison_chart",
                     "alignment_mode": comp_meta["alignment_mode"],
                     "image_sent_to_wechat": sent_ok,
@@ -2503,7 +2519,7 @@ class FinancialChartPlugin(BasePlugin):
         bars = chart_data["bars"]
         ccy = chart_data.get("currency") or ""
         summary_dict = {
-            "status": "success",
+            "status": "success" if sent_ok else "unconfirmed",
             "type": "financial_chart",
             "image_sent_to_wechat": sent_ok,
             "image_path": out_png,

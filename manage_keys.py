@@ -16,10 +16,9 @@ import urllib.request
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot"))
 from plugins.serper_pool import (
-    get_serper_pool_status,
+    get_serper_pool_status, handle_serper_error,
     add_serper_keys,
     remove_serper_key,
-    discard_exhausted_serper_key,
     get_serper_keys,
 )
 
@@ -39,7 +38,7 @@ def cmd_list():
         print("\n" + "-" * 65)
         print("🗑️ 已废弃/用尽的 Key：")
         for exh in status["exhausted_keys"]:
-            print(f"  ❌ {exh.get('masked', exh.get('key'))} — 废弃时间: {exh.get('discarded_at')} (原因: {exh.get('reason')})")
+            print(f"  ❌ {exh.get('masked') or '***'} — 废弃时间: {exh.get('discarded_at')} (原因: {exh.get('reason')})")
     print("=" * 65)
 
 
@@ -58,9 +57,9 @@ def cmd_remove(args):
         return
     removed, all_keys = remove_serper_key(args[0])
     if removed:
-        print(f"🗑️ 成功移除 Key: {args[0]}")
+        print("已移除指定密钥")
     else:
-        print(f"⚠️ 未找到 Key: {args[0]}")
+        print("未找到指定密钥")
     print(f"当前后备池总数: {len(all_keys)}")
 
 
@@ -70,7 +69,7 @@ def cmd_test():
     print(f"🧪 正在测试后备池中全部 {len(keys)} 个 Key 的连通性与额度...")
     print("=" * 65)
     for idx, k in enumerate(keys):
-        masked = f"{k[:6]}...{k[-4:]}" if len(k) >= 10 else k
+        masked = f"{k[:6]}...{k[-4:]}" if len(k) >= 10 else "***"
         try:
             req = urllib.request.Request(
                 "https://google.serper.dev/search",
@@ -79,20 +78,16 @@ def cmd_test():
             )
             with urllib.request.urlopen(req, timeout=6) as r:
                 data = json.loads(r.read().decode("utf-8", errors="ignore"))
-            if data.get("statusCode") in (401, 403, 429) or "credit" in str(data.get("message", "")).lower():
-                print(f"❌ Key #{idx+1} [{masked}]: 额度耗尽或失效 ({data.get('message')}) -> 自动废弃")
-                discard_exhausted_serper_key(k, reason=str(data.get("message")))
+            if handle_serper_error(k, data.get("statusCode"), data.get("message")):
+                print(f"Key #{idx+1} 暂不可用")
             else:
                 organic = data.get("organic", [])
                 print(f"✅ Key #{idx+1} [{masked}]: 正常在线 (返回 {len(organic)} 条搜索结果)")
         except urllib.error.HTTPError as he:
-            if he.code in (401, 403, 429):
-                print(f"❌ Key #{idx+1} [{masked}]: HTTP {he.code} {he.reason} -> 自动废弃")
-                discard_exhausted_serper_key(k, reason=f"HTTP {he.code}: {he.reason}")
-            else:
-                print(f"⚠️ Key #{idx+1} [{masked}]: HTTP 错误 {he.code}")
+            handle_serper_error(k, he)
+            print(f"Key #{idx+1} HTTP {he.code}")
         except Exception as e:
-            print(f"⚠️ Key #{idx+1} [{masked}]: 请求异常 {e}")
+            print(f"⚠️ Key #{idx+1} [{masked}]: 请求异常 {type(e).__name__}")
     print("=" * 65)
     print("测试完成！最新 Key 池状态：")
     cmd_list()

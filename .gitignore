@@ -26,6 +26,10 @@ wheels/
 # Secrets & Local Configurations
 config.json
 config.json.tmp
+config.json.lock
+bot/data/
+*.db-shm
+*.db-wal
 .cfg_*.tmp
 .env
 *.pem

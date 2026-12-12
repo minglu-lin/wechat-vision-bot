@@ -204,7 +204,7 @@ class StockDataEngine:
             return list(cached[1])
 
         try:
-            from .serper_pool import get_serper_keys, discard_exhausted_serper_key
+            from .serper_pool import get_serper_keys, handle_serper_error
             keys = get_serper_keys()
         except Exception:
             keys = []
@@ -230,11 +230,7 @@ class StockDataEngine:
                     search_res = json.loads(resp.read().decode("utf-8", errors="ignore"))
                 break
             except urllib.error.HTTPError as he:
-                if he.code == 403:
-                    try:
-                        discard_exhausted_serper_key(k, "403 Forbidden")
-                    except Exception:
-                        pass
+                if handle_serper_error(k, he):
                     continue
                 break
             except Exception:

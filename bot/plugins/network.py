@@ -17,7 +17,7 @@ import urllib.parse
 import urllib.request
 
 from .base import BasePlugin, UnsafeURLError, safe_http_get_bytes
-from .serper_pool import discard_exhausted_serper_key, get_serper_keys
+from .serper_pool import handle_serper_error, get_serper_keys
 
 
 class NetworkPlugin(BasePlugin):
@@ -218,8 +218,7 @@ class WebSearchPlugin(BasePlugin):
                 if isinstance(s_data, dict):
                     err_msg = str(s_data.get("message") or "")
                     sc = s_data.get("statusCode")
-                    if sc in (401, 403, 429) or any(w in err_msg.lower() for w in ["unauthorized", "not enough credits", "credit", "quota"]):
-                        discard_exhausted_serper_key(serper_key, reason=err_msg or "Credits exhausted")
+                    if handle_serper_error(serper_key, sc, err_msg):
                         continue
 
                 ab = s_data.get("answerBox")
@@ -264,13 +263,9 @@ class WebSearchPlugin(BasePlugin):
                 if out_items:
                     break
             except urllib.error.HTTPError as he:
-                if he.code in (401, 403, 429) or "credit" in str(he).lower():
-                    discard_exhausted_serper_key(serper_key, reason=f"HTTP {he.code}: {he.reason}")
-                    continue
-            except Exception as e:
-                if any(w in str(e).lower() for w in ["401", "403", "unauthorized", "credit"]):
-                    discard_exhausted_serper_key(serper_key, reason=str(e))
-                    continue
+                handle_serper_error(serper_key, he)
+            except Exception:
+                continue
         return out_items
 
     def execute(self, query: str = "", queries: Optional[List[str]] = None, **kwargs) -> dict:

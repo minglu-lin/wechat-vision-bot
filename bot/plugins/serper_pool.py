@@ -10,12 +10,13 @@ import hashlib
 import json
 import os
 import re
-import threading
+import time
+from .runtime import config_lock
 from datetime import datetime, timezone, timedelta
 from .base import atomic_write_json
 
 TZ_BJ = timezone(timedelta(hours=8))
-_lock = threading.Lock()
+_cooldowns = {}
 
 
 def _key_id(k: str) -> str:
@@ -27,8 +28,9 @@ def _mask_key(k: str) -> str:
 
 
 def get_config_path() -> str:
+    if os.environ.get("CONFIG_PATH"):
+        return os.environ["CONFIG_PATH"]
     candidates = [
-        os.environ.get("CONFIG_PATH", ""),
         "/home/opc/wechat_bot/config.json",
         os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config.json"),
         os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "config.json"),
@@ -69,7 +71,25 @@ def get_serper_keys() -> list:
         except Exception as e:
             print(f"[SerperPool] 读取配置文件异常: {e}")
 
-    return keys
+    return [k for k in keys if _cooldowns.get(_key_id(k), 0) <= time.monotonic()]
+
+
+def handle_serper_error(key, code, message=""):
+    """Only a confirmed credit exhaustion permanently changes the pool."""
+    if isinstance(code, Exception):
+        try:
+            message = code.read(4096).decode("utf8", errors="replace")
+        except Exception:
+            message = ""
+        code = getattr(code, "code", 0)
+    if any(t in str(message).lower() for t in ("not enough credits", "credits exhausted", "out of credits",
+                                               "insufficient credits", "insufficient_quota", "no credits left")):
+        discard_exhausted_serper_key(key, reason="Credits exhausted")
+        return True
+    if str(code) in ("401", "402", "403", "429"):
+        _cooldowns[_key_id(key)] = time.monotonic() + (60 if str(code) == "429" else 300)
+        return True
+    return False
 
 
 def add_serper_keys(new_keys_input) -> tuple:
@@ -93,14 +113,11 @@ def add_serper_keys(new_keys_input) -> tuple:
 
     cfg_path = get_config_path()
     added_count = 0
-    with _lock:
+    with config_lock(cfg_path):
         cfg = {}
         if os.path.exists(cfg_path):
-            try:
-                with open(cfg_path, "r", encoding="utf-8") as f:
-                    cfg = json.load(f)
-            except Exception:
-                cfg = {}
+            with open(cfg_path, encoding="utf-8") as f:
+                cfg = json.load(f)
 
         current_keys = list(cfg.get("serper_api_keys", []))
         if not current_keys and cfg.get("serper_api_key"):
@@ -133,14 +150,11 @@ def remove_serper_key(target_key: str) -> tuple:
 
     cfg_path = get_config_path()
     removed = False
-    with _lock:
+    with config_lock(cfg_path):
         cfg = {}
         if os.path.exists(cfg_path):
-            try:
-                with open(cfg_path, "r", encoding="utf-8") as f:
-                    cfg = json.load(f)
-            except Exception:
-                cfg = {}
+            with open(cfg_path, encoding="utf-8") as f:
+                cfg = json.load(f)
 
         current_keys = list(cfg.get("serper_api_keys", []))
         if not current_keys and cfg.get("serper_api_key"):
@@ -180,14 +194,11 @@ def discard_exhausted_serper_key(exhausted_key: str, reason: str = ""):
         return
 
     cfg_path = get_config_path()
-    with _lock:
+    with config_lock(cfg_path):
         cfg = {}
         if os.path.exists(cfg_path):
-            try:
-                with open(cfg_path, "r", encoding="utf-8") as f:
-                    cfg = json.load(f)
-            except Exception:
-                cfg = {}
+            with open(cfg_path, encoding="utf-8") as f:
+                cfg = json.load(f)
 
         current_keys = list(cfg.get("serper_api_keys", []))
         if not current_keys and cfg.get("serper_api_key"):

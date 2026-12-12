@@ -8,10 +8,11 @@ import ipaddress
 import json
 import os
 import re
-import shutil
 import sqlite3
 import subprocess
-import tempfile
+import secrets
+from itertools import islice
+from concurrent.futures import ThreadPoolExecutor
 import threading
 import time
 import urllib.error
@@ -31,6 +32,10 @@ except ImportError:
 
 import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from plugins.runtime import (allowed_peer, chat, current_chat, current_task, expired, private_dir,
+                             reply_task, select_chat, session, update_settings, remaining_timeout)
+from plugins.title_guard import identify
+from plugins.desktop import deliver, serialized
 try:
     from plugins import plugin_manager, register_image_sender
     from plugins.stock import StockQuantPlugin
@@ -55,9 +60,10 @@ os.environ["DISPLAY"] = ":99"
 BASE_DIR = os.environ.get("BOT_BASE_DIR", "/home/opc/wechat_bot" if os.path.exists("/home/opc/wechat_bot") else os.path.dirname(os.path.abspath(__file__)))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 DB_PATH = os.path.join(BASE_DIR, "chat_memory.db")
-IMAGES_DIR = os.path.join(BASE_DIR, "data", "images")
-os.makedirs(IMAGES_DIR, exist_ok=True)
-recent_image_records = deque(maxlen=60)
+os.environ["BOT_BASE_DIR"] = BASE_DIR
+os.environ["CONFIG_PATH"] = CONFIG_PATH
+IMAGES_DIR = private_dir("images")
+OUT_DIR = private_dir()
 TZ_BJ = timezone(timedelta(hours=8))
 
 state_lock = threading.Lock()
@@ -77,17 +83,8 @@ _argon_cooldown_until = 0.0
 _openai_cooldown_until = 0.0
 recent_logs = []
 last_send_ts = 0.0
-last_reply_text = ""
-last_recorded_text = ""
-last_bot_reply_ts = 0.0
-last_replied_user = ""
 import difflib
 import unicodedata
-
-seen_msg_timestamps = {}
-seen_content_timestamps = {}
-seen_image_hashes = deque(maxlen=80)
-last_bot_db_ts = 0.0
 _last_loop_heartbeat = time.time()
 
 UNKNOWN_SENDER_PLACEHOLDERS = {
@@ -138,10 +135,10 @@ def register_seen_image_hash(dhash, sender: str, ts_val: float, image_path: str 
     if dhash is None:
         return
     s_clean = normalize_dedup_sender(sender)
-    for rec in seen_image_hashes:
+    for rec in tuple(session().seen_image_hashes):
         if rec["dhash"] == dhash and abs(rec["ts"] - ts_val) < 2.0 and rec["sender"] == s_clean:
             return
-    seen_image_hashes.append({
+    session().seen_image_hashes.append({
         "dhash": dhash,
         "sender": s_clean,
         "ts": float(ts_val),
@@ -174,7 +171,7 @@ def match_seen_image_ts(sender: str, img_info: dict, chat_img=None, min_ts: floa
 
     now = time.time()
     s_clean = normalize_dedup_sender(sender)
-    for rec in reversed(seen_image_hashes):
+    for rec in reversed(tuple(session().seen_image_hashes)):
         r_ts = rec["ts"]
         if now - r_ts >= max_age or r_ts < min_ts - 1.5:
             continue
@@ -210,7 +207,7 @@ def is_bot_sent_image(img_info: dict, chat_img=None, max_age: float = 1800.0) ->
         return False
 
     now = time.time()
-    for rec in reversed(seen_image_hashes):
+    for rec in reversed(tuple(session().seen_image_hashes)):
         if rec.get("sender") != "bot":
             continue
         if now - rec["ts"] >= max_age:
@@ -226,7 +223,7 @@ def match_scrolled_top_fragment_ts(content: str, min_ts: float = 0.0, max_age: f
     if len(c_clean) < 12:
         return None
     now = time.time()
-    for past_c, past_ts_list in seen_content_timestamps.items():
+    for past_c, past_ts_list in list(session().seen_content_timestamps.items()):
         if not past_ts_list or len(past_c) <= len(c_clean):
             continue
         last_t = past_ts_list[-1]
@@ -313,7 +310,7 @@ def match_and_consume_seen_ts(sender, content, min_ts, consumed_counts):
     if not c_clean:
         return min_ts
     key_full = f"{s_clean}:::{c_clean}"
-    ts_list = seen_msg_timestamps.get(key_full, [])
+    ts_list = session().seen_msg_timestamps.get(key_full, [])
     used_idx = consumed_counts.get(key_full, 0)
     for j in range(used_idx, len(ts_list)):
         t = ts_list[j]
@@ -323,7 +320,7 @@ def match_and_consume_seen_ts(sender, content, min_ts, consumed_counts):
     # 模糊匹配同一发送者历史 OCR 抖动记录（高相似度放宽至 1 小时），协助对齐时间戳水位线防止倒置
     now = time.time()
     prefix = f"{s_clean}:::"
-    for k, f_ts_list in seen_msg_timestamps.items():
+    for k, f_ts_list in list(session().seen_msg_timestamps.items()):
         if not k.startswith(prefix) or not f_ts_list:
             continue
         past_c = k[len(prefix):]
@@ -337,7 +334,7 @@ def match_and_consume_seen_ts(sender, content, min_ts, consumed_counts):
                     consumed_counts[k] = j + 1
                     return t
     # 兼容同一句话发送者昵称轻微 OCR 抖动（1小时内）
-    c_list = seen_content_timestamps.get(c_clean, [])
+    c_list = session().seen_content_timestamps.get(c_clean, [])
     c_key = f"__content__:::{c_clean}"
     used_c_idx = consumed_counts.get(c_key, 0)
     for j in range(used_c_idx, len(c_list)):
@@ -355,16 +352,16 @@ def is_recent_duplicate(sender, content, window=86400, min_ts=0.0):
     if not c_clean:
         return True
     key_full = f"{s_clean}:::{c_clean}"
-    ts_list = seen_msg_timestamps.get(key_full, [])
+    ts_list = session().seen_msg_timestamps.get(key_full, [])
     if ts_list and (now - ts_list[-1] < window) and (ts_list[-1] >= min_ts - 1.5):
         return True
-    c_list = seen_content_timestamps.get(c_clean, [])
+    c_list = session().seen_content_timestamps.get(c_clean, [])
     if c_list and (now - c_list[-1] < 3600) and (c_list[-1] >= min_ts - 1.5):
         return True
 
     # 同一发送者模糊相似度比对（高相似度 >=88% 保持 1 小时防长消息滚动抖动，普通抖动保持 120s）
     prefix = f"{s_clean}:::"
-    for k, past_ts_list in seen_msg_timestamps.items():
+    for k, past_ts_list in list(session().seen_msg_timestamps.items()):
         if not k.startswith(prefix) or not past_ts_list:
             continue
         last_t = past_ts_list[-1]
@@ -379,7 +376,7 @@ def is_recent_duplicate(sender, content, window=86400, min_ts=0.0):
                 return True
 
     # 全局内容 60 秒内模糊去重兜底（防发送者昵称 OCR 微小抖动）
-    for past_c, past_c_list in seen_content_timestamps.items():
+    for past_c, past_c_list in list(session().seen_content_timestamps.items()):
         if not past_c_list:
             continue
         last_t = past_c_list[-1]
@@ -398,7 +395,7 @@ def mark_seen(sender, content, ts=None, only_if_missing=False):
     if not c_clean:
         return
     key_full = f"{s_clean}:::{c_clean}"
-    ts_list = seen_msg_timestamps.setdefault(key_full, [])
+    ts_list = session().seen_msg_timestamps.setdefault(key_full, [])
     if only_if_missing and ts_list:
         return
     if not ts_list or abs(ts_val - ts_list[-1]) > 1.0:
@@ -406,7 +403,7 @@ def mark_seen(sender, content, ts=None, only_if_missing=False):
         ts_list.sort()
         if len(ts_list) > 10:
             del ts_list[:-10]
-    c_list = seen_content_timestamps.setdefault(c_clean, [])
+    c_list = session().seen_content_timestamps.setdefault(c_clean, [])
     if not (only_if_missing and c_list):
         if not c_list or abs(ts_val - c_list[-1]) > 1.0:
             c_list.append(ts_val)
@@ -476,7 +473,7 @@ def is_stop_command(content):
 # -------------------------------------------------------------
 last_received_files = {}  # session_key -> dict(file_name, file_size, file_path, file_content, ts)
 last_received_images = {}  # session_key -> dict(has_image, image_type, ocr_and_detail, _crop_box, _screen_pos, _img_bytes, sender, ts)
-
+_file_owners = {}
 
 def _is_within_dir(target_path: str, allowed_root: str) -> bool:
     try:
@@ -509,51 +506,22 @@ def find_received_file(file_name="", max_wait_sec=3.0):
     if safe_name in ("", ".", ".."):
         safe_name = ""
 
+    # Never substitute another conversation's most recent file of the same extension.
+    if not safe_name or safe_name != str(file_name).strip() or not current_chat():
+        return None
     start_t = time.time()
     while time.time() - start_t <= max_wait_sec:
-        all_files = [
-            f for f in glob.glob(f"{base_dir}/*/msg/file/*/*")
-            if os.path.isfile(f) and _is_within_dir(f, base_dir)
-        ]
-        # 1. 精确文件名匹配（使用 glob.escape 防止通配符注入）
-        if safe_name:
-            esc_name = glob.escape(safe_name)
-            matches = [
-                f for f in glob.glob(f"{base_dir}/*/msg/file/*/{esc_name}")
-                if os.path.isfile(f) and _is_within_dir(f, base_dir)
-            ]
-            if matches:
-                matches.sort(key=lambda x: os.path.getmtime(x), reverse=True)
+        pattern = f"{base_dir}/*/msg/file/*/{glob.escape(safe_name)}"
+        matches = [p for p in glob.glob(pattern) if os.path.isfile(p) and not os.path.islink(p) and _is_within_dir(p, base_dir)
+                   and 0 <= time.time() - os.path.getmtime(p) < 90]
+        if len(matches) == 1:
+            stat = os.stat(matches[0])
+            file_id = (stat.st_dev, stat.st_ino, stat.st_mtime_ns)
+            if _file_owners.setdefault(file_id, current_chat()) == current_chat():
                 return matches[0]
-
-            # 2. 忽略大小写精确匹配
-            f_norm = safe_name.lower()
-            matches = [f for f in all_files if os.path.basename(f).strip().lower() == f_norm]
-            if matches:
-                matches.sort(key=lambda x: os.path.getmtime(x), reverse=True)
-                return matches[0]
-
-            # 3. 文件名主干与后缀模糊匹配 (如 report(1).pdf 匹配 report.pdf)
-            stem = os.path.splitext(safe_name)[0].strip().lower()
-            ext = os.path.splitext(safe_name)[1].strip().lower()
-            if stem and ext:
-                fuzzy = [
-                    f for f in all_files
-                    if stem in os.path.basename(f).lower() and f.lower().endswith(ext)
-                ]
-                if fuzzy:
-                    fuzzy.sort(key=lambda x: os.path.getmtime(x), reverse=True)
-                    return fuzzy[0]
-
-        # 4. 兜底策略：查找最近 30 秒内新生成或修改的同扩展名文件
-        if all_files:
-            ext = os.path.splitext(safe_name)[1].strip().lower() if safe_name else ""
-            ext_files = [f for f in all_files if not ext or f.lower().endswith(ext)]
-            if ext_files:
-                ext_files.sort(key=lambda x: os.path.getmtime(x), reverse=True)
-                newest = ext_files[0]
-                if time.time() - os.path.getmtime(newest) < 30.0:
-                    return newest
+            return None
+        if len(matches) > 1:
+            return None
 
         time.sleep(0.5)
 
@@ -583,6 +551,8 @@ def parse_file_content(file_path, max_chars=35000):
     file_name = os.path.basename(file_path)
     file_ext = os.path.splitext(file_name)[1].lower()
     file_size_kb = os.path.getsize(file_path) / 1024.0
+    if file_size_kb > 20 * 1024:
+        return "[文件超过 20 MB，已跳过解析]"
 
     lines_out = [f"【文件名称】: {file_name} ({file_size_kb:.1f} KB)"]
 
@@ -601,7 +571,7 @@ def parse_file_content(file_path, max_chars=35000):
                     continue
             with open(file_path, "r", encoding=enc, errors="ignore") as f:
                 reader = csv.reader(f)
-                rows = [r for r in reader if any(field.strip() for field in r)]
+                rows = [r[:100] for r in islice(reader, 102) if any(field.strip() for field in r)]
             if rows:
                 lines_out.append(f"【CSV 数据表格】(共 {len(rows)} 行):")
                 header = rows[0]
@@ -675,7 +645,8 @@ def parse_file_content(file_path, max_chars=35000):
                 lines_out.append(f"【Excel 工作表列表】: {', '.join(sheet_names)}")
                 for s_name in sheet_names[:5]:
                     ws = wb[s_name]
-                    rows = list(ws.iter_rows(values_only=True))
+                    rows = list(ws.iter_rows(max_row=min(ws.max_row or 102, 102),
+                                             max_col=min(ws.max_column or 100, 100), values_only=True))
                     if not rows:
                         continue
                     lines_out.append(f"\n--- 工作表: {s_name} (共 {len(rows)} 行) ---")
@@ -889,87 +860,14 @@ def extract_urls(text):
 
 
 def find_article_link_in_memory(keyword=""):
-    try:
-        out = subprocess.check_output(["pgrep", "-x", "wechat"], timeout=3).decode().split()
-        if not out:
-            return None
-        pid = int(out[0])
-    except Exception:
-        return None
-
-    kw = (keyword or "").strip()
-    if not kw:
-        return None
-    kw_clean = re.sub(r'^[“"\'「\s\U0001f517]+|[”"\'」\s]+$', '', kw)
-    if not kw_clean or len(kw_clean) < 2:
-        return None
-    if len(kw_clean) > 8:
-        search_kw = kw_clean[:6]
-    else:
-        search_kw = kw_clean
-
-    kw_bytes = search_kw.encode("utf-8")
-
-    try:
-        with open(f"/proc/{pid}/maps") as f:
-            lines = f.readlines()
-    except Exception:
-        return None
-
-    maps = []
-    for line in lines:
-        parts = line.split()
-        if len(parts) >= 2 and "rw-p" in parts[1] and (len(parts) <= 5 or not parts[5].startswith("/usr")):
-            start, end = [int(x, 16) for x in parts[0].split("-")]
-            size = end - start
-            if 512 * 1024 <= size <= 100 * 1024 * 1024:
-                maps.append((start, end))
-
-    maps.reverse()
-
-    url_patterns = (
-        re.compile(rb'"link"\s*:\s*"(https://mp\.weixin\.qq\.com/s[^"]+)"'),
-        re.compile(rb'<url><!\[CDATA\[(https://mp\.weixin\.qq\.com/s[^\]]+)\]\]></url>'),
-        re.compile(rb'https://mp\.weixin\.qq\.com/s[a-zA-Z0-9_\-\.\/\?\=\&\%]+'),
-    )
-    best_dist = None
-    best_link = None
-
-    try:
-        with open(f"/proc/{pid}/mem", "rb", 0) as mem:
-            for start, end in maps:
-                try:
-                    mem.seek(start)
-                    chunk = mem.read(end - start)
-                    search_pos = 0
-                    hits = 0
-                    while hits < 25:
-                        pos = chunk.find(kw_bytes, search_pos)
-                        if pos < 0:
-                            break
-                        hits += 1
-                        search_pos = pos + len(kw_bytes)
-                        win_start = max(0, pos - 2048)
-                        win_end = min(len(chunk), pos + len(kw_bytes) + 4096)
-                        window = chunk[win_start:win_end]
-                        kw_rel = pos - win_start
-                        for pat in url_patterns:
-                            for m in pat.finditer(window):
-                                raw_bytes = m.group(1) if m.lastindex else m.group(0)
-                                raw_link = raw_bytes.decode("utf-8", errors="ignore").replace("&amp;", "&").rstrip("\\;&<>'\"")
-                                if is_valid_mp_url(raw_link):
-                                    dist = abs(m.start() - kw_rel)
-                                    if best_dist is None or dist < best_dist:
-                                        best_dist = dist
-                                        best_link = raw_link
-                    if best_link:
-                        return best_link
-                except Exception:
-                    continue
-    except Exception as e:
-        log_msg(f"内存扫描链接异常: {e}")
-
-    return best_link
+    """Only use previously seen URLs from this conversation."""
+    if keyword:
+        for message in reversed(get_recent(30)):
+            if keyword in message["content"]:
+                for url in extract_urls(message["content"]):
+                    if is_valid_mp_url(url):
+                        return url
+    return None
 
 
 def fetch_url_content(url, timeout=10, max_chars=3500):
@@ -983,7 +881,7 @@ def fetch_url_content(url, timeout=10, max_chars=3500):
             raw, content_type, _ = safe_http_get_bytes(url, headers=headers, timeout=timeout, max_bytes=4 * 1024 * 1024)
         else:
             req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with urllib.request.urlopen(req, timeout=remaining_timeout(timeout)) as resp:
                 content_type = resp.headers.get("Content-Type", "")
                 raw = resp.read(4 * 1024 * 1024)
 
@@ -1061,88 +959,53 @@ def fetch_url_content(url, timeout=10, max_chars=3500):
         return {"success": False, "url": url, "error": str(e)}
 
 
-last_processed_ts = 0.0
-
-
 def init_db():
-    global last_processed_ts, last_bot_db_ts
-    conn = None
+    # Existing records are unassigned. Do not guess their original recipients.
+    conn = sqlite3.connect(DB_PATH, timeout=10)
     try:
-        conn = sqlite3.connect(DB_PATH, timeout=10.0)
-        cur = conn.cursor()
-        cur.execute("PRAGMA journal_mode=WAL;")
-        cur.execute("PRAGMA synchronous=NORMAL;")
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS messages (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                ts REAL,
-                time_str TEXT,
-                sender TEXT,
-                content TEXT,
-                is_bot INTEGER,
-                is_mentioned INTEGER,
-                image_path TEXT
-            )
-        """)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("""CREATE TABLE IF NOT EXISTS messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, time_str TEXT, sender TEXT,
+            content TEXT, is_bot INTEGER, is_mentioned INTEGER, image_path TEXT, session_key TEXT)""")
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
+        if "image_path" not in columns:
+            conn.execute("ALTER TABLE messages ADD COLUMN image_path TEXT")
+        if "session_key" not in columns:
+            conn.execute("ALTER TABLE messages ADD COLUMN session_key TEXT")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages(ts)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_chat_history ON messages(session_key, id)")
         conn.commit()
-        try:
-            cur.execute("ALTER TABLE messages ADD COLUMN image_path TEXT")
-            conn.commit()
-        except Exception:
-            pass
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages(ts)")
-        conn.commit()
-
-        # 预热本地图片持久化索引及视觉去重 dHash 指纹
-        try:
-            cur.execute("SELECT ts, sender, content, image_path FROM messages WHERE image_path IS NOT NULL AND image_path != '' ORDER BY id DESC LIMIT 30")
-            for r_ts, r_sender, r_content, r_img_path in reversed(cur.fetchall()):
-                if r_img_path and os.path.exists(r_img_path):
-                    ts_f = float(r_ts)
-                    recent_image_records.append({
-                        "ts": ts_f,
-                        "sender": r_sender,
-                        "content": r_content,
-                        "image_path": r_img_path,
-                    })
-                    try:
-                        with Image.open(r_img_path) as im:
-                            dh = compute_pil_dhash(im)
-                        if dh is not None:
-                            register_seen_image_hash(dh, r_sender, ts_f, r_img_path)
-                    except Exception:
-                        pass
-            if recent_image_records:
-                log_msg(f"已从数据库预热 {len(recent_image_records)} 条本地图片持久化记录 (视觉指纹 {len(seen_image_hashes)} 条)")
-        except Exception:
-            pass
-
-        # 启动时按时间由旧到新预热最近 100 条历史消息时间戳列表与最新 bot 回复水位线
-        cur.execute("SELECT ts, sender, content, is_bot FROM (SELECT id, ts, sender, content, is_bot FROM messages ORDER BY id DESC LIMIT 100) ORDER BY id ASC")
-        rows = cur.fetchall()
-        for r_ts, r_sender, r_content, r_is_bot in rows:
-            ts_val = float(r_ts or time.time())
-            if ts_val > last_processed_ts:
-                last_processed_ts = ts_val
-            if r_is_bot and ts_val > last_bot_db_ts:
-                last_bot_db_ts = ts_val
-            raw_c = re.sub(r"^\[(?:分享文章卡片|引用|附图):.*?\]\s*", "", r_content or "").strip()
-            for candidate_c in (r_content, raw_c):
-                if candidate_c:
-                    mark_seen(r_sender, candidate_c, ts=ts_val)
-        log_msg(f"已从数据库预热 {len(rows)} 条历史消息时间戳索引 (当前水位线 ts={last_processed_ts:.2f}, 最新bot回复 ts={last_bot_db_ts:.2f})")
-    except Exception as e:
-        log_msg(f"Init DB error: {e}")
+        for (key,) in conn.execute("SELECT DISTINCT session_key FROM messages WHERE session_key IS NOT NULL"):
+            if not key:
+                continue
+            with chat(key) as state:
+                rows = conn.execute("""SELECT ts,sender,content,is_bot,image_path FROM messages
+                    WHERE session_key=? ORDER BY id DESC LIMIT 100""", (key,)).fetchall()
+                for ts, sender, content, bot, image_path in reversed(rows):
+                    ts = float(ts or 0)
+                    state.last_processed_ts = max(state.last_processed_ts, ts)
+                    if bot:
+                        state.last_bot_db_ts = max(state.last_bot_db_ts, ts)
+                    for value in {content, re.sub(r"^\[(?:分享文章卡片|引用|附图):.*?\]\s*", "", content or "")}:
+                        if value:
+                            mark_seen(sender, value, ts=ts)
+                    if image_path and _is_within_dir(image_path, IMAGES_DIR) and os.path.isfile(image_path):
+                        state.recent_image_records.append(dict(ts=ts, sender=sender, image_path=image_path,
+                                                               content=content, session_key=key))
+                        try:
+                            with Image.open(image_path) as im:
+                                register_seen_image_hash(compute_pil_dhash(im), sender, ts, image_path)
+                        except OSError:
+                            pass
     finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
+        conn.close()
+    if os.name == "posix":
+        os.chmod(DB_PATH, 0o600)
 
 
 def save_msg(sender, content, is_bot=False, is_mentioned=False, msg_ts=None, image_path=None):
-    global last_bot_db_ts
+    if not current_chat():
+        return
     content = (content or "").strip()
     if not content:
         return
@@ -1151,14 +1014,14 @@ def save_msg(sender, content, is_bot=False, is_mentioned=False, msg_ts=None, ima
         conn = sqlite3.connect(DB_PATH, timeout=10.0)
         cur = conn.cursor()
         ts = float(msg_ts) if msg_ts is not None else time.time()
-        if is_bot and ts > last_bot_db_ts:
-            last_bot_db_ts = ts
         now_str = datetime.now(TZ_BJ).strftime("%H:%M:%S")
         cur.execute(
-            "INSERT INTO messages (ts, time_str, sender, content, is_bot, is_mentioned, image_path) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (ts, now_str, sender, content, 1 if is_bot else 0, 1 if is_mentioned else 0, image_path)
+            "INSERT INTO messages (ts, time_str, sender, content, is_bot, is_mentioned, image_path, session_key) VALUES (?,?,?,?,?,?,?,?)",
+            (ts, now_str, sender, content, int(is_bot), int(is_mentioned), image_path, current_chat())
         )
         conn.commit()
+        if is_bot:
+            session().last_bot_db_ts = max(session().last_bot_db_ts, ts)
     except Exception as e:
         log_msg(f"Save msg error: {e}")
     finally:
@@ -1174,7 +1037,8 @@ def get_recent(limit=15):
     try:
         conn = sqlite3.connect(DB_PATH, timeout=10.0)
         cur = conn.cursor()
-        cur.execute("SELECT time_str, sender, content, is_bot, ts FROM messages ORDER BY id DESC LIMIT ?", (limit,))
+        key = current_chat() or "group:" + (load_config().get("focus_chat") or "")
+        cur.execute("SELECT time_str,sender,content,is_bot,ts FROM messages WHERE session_key=? ORDER BY id DESC LIMIT ?", (key,limit))
         rows = cur.fetchall()
         rows.reverse()
         return [{"time": r[0], "sender": r[1], "content": r[2], "is_bot": bool(r[3]), "ts": float(r[4] or 0.0)} for r in rows]
@@ -1190,7 +1054,17 @@ def get_recent(limit=15):
 
 
 def log_msg(msg):
+    # Operational telemetry only. Raw message text, URLs, credentials and prompts stay out of logs.
     ts = datetime.now(TZ_BJ).strftime("%H:%M:%S")
+    msg = str(msg)
+    if "模型调用 [" in msg:
+        found = re.search(r"模型=([A-Za-z0-9_.-]+)", msg)
+        msg = "模型请求 " + (found[1] if found else "other")
+    elif not msg.startswith(("工作状态 ", "投递结果 ", "会话校验 ", "任务状态 ")):
+        failure = re.search(r"(?:HTTP (?:Error )?)\d{3}|异常|失败|超时|error|报警|硬重置", msg, re.I)
+        if not failure:
+            return
+        msg = f"异常 line={sys._getframe(1).f_lineno} category={failure.group(0)}"
     line = f"[{ts}] {msg}"
     print(line, flush=True)
     with state_lock:
@@ -1209,19 +1083,9 @@ def load_config():
             return {}
 
 
-def save_config(cfg):
+def save_config(changes):
     with config_io_lock:
-        if atomic_write_json is not None:
-            atomic_write_json(CONFIG_PATH, cfg, mode=0o600)
-        else:
-            fd, tmp_p = tempfile.mkstemp(prefix=".cfg_", suffix=".tmp", dir=os.path.dirname(CONFIG_PATH) or ".")
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(cfg, f, ensure_ascii=False, indent=2)
-            try:
-                os.chmod(tmp_p, 0o600)
-            except Exception:
-                pass
-            os.replace(tmp_p, CONFIG_PATH)
+        return update_settings(CONFIG_PATH, changes)
 
 
 def ensure_processes():
@@ -1231,7 +1095,7 @@ def ensure_processes():
         out = ""
     if not out:
         log_msg("Starting Xvfb :99...")
-        with open("/tmp/xvfb.log", "a") as lf:
+        with open(os.devnull, "a") as lf:
             subprocess.Popen(
                 ["Xvfb", ":99", "-screen", "0", "1280x800x24", "-ac", "+extension", "GLX", "+render", "-noreset"],
                 stdout=lf,
@@ -1250,7 +1114,7 @@ def ensure_processes():
         env["DISPLAY"] = ":99"
         env["LANG"] = "zh_CN.UTF-8"
         env["LC_ALL"] = "zh_CN.UTF-8"
-        with open("/tmp/wechat.log", "a") as lf:
+        with open(os.devnull, "a") as lf:
             subprocess.Popen(
                 ["dbus-run-session", "/usr/bin/wechat"],
                 env=env,
@@ -1261,6 +1125,7 @@ def ensure_processes():
         time.sleep(4.0)
 
 
+@serialized
 def restart_wechat_client():
     """强制重启微信客户端进程，自愈严重的黑屏、卡死或窗口丢失。"""
     log_msg("【应急自愈】正在强制重启微信 Linux 客户端...")
@@ -1274,7 +1139,7 @@ def restart_wechat_client():
     env["LANG"] = "zh_CN.UTF-8"
     env["LC_ALL"] = "zh_CN.UTF-8"
     try:
-        with open("/tmp/wechat.log", "a") as lf:
+        with open(os.devnull, "a") as lf:
             subprocess.Popen(
                 ["dbus-run-session", "/usr/bin/wechat"],
                 env=env,
@@ -1377,6 +1242,7 @@ def find_wechat_windows(d):
     return wins
 
 
+@serialized
 def capture_screen_pil():
     d = display.Display(":99")
     try:
@@ -1390,6 +1256,7 @@ def capture_screen_pil():
         d.close()
 
 
+@serialized
 def x11_click(x, y):
     d = display.Display(":99")
     try:
@@ -1405,6 +1272,7 @@ def x11_click(x, y):
         d.close()
 
 
+@serialized
 def check_and_dismiss_logout_modal(img=None):
     """
     检测并自动解除微信退出登录模态弹窗或残留的全屏大图查看器：
@@ -1498,6 +1366,7 @@ def check_and_dismiss_logout_modal(img=None):
     return False
 
 
+@serialized
 def recover_wechat_ui_state():
     """
     微信 UI 排错与防卡顿自愈机制：
@@ -1590,83 +1459,16 @@ def recover_wechat_ui_state():
 
 
 def x11_send_text(text):
-    global last_send_ts, last_reply_text
-    check_and_dismiss_logout_modal()
+    global last_send_ts
     text = clean_bot_reply(text).strip()
     if not text:
-        return False, "Empty text"
-
-    _, wins = capture_screen_pil()
-    if not wins:
-        return False, "WeChat window not found"
-    main_w = wins[0]
-    if main_w["width"] < 500:
-        return False, "WeChat not logged in yet"
-
-    env = os.environ.copy()
-    env["DISPLAY"] = ":99"
-    try:
-        p = subprocess.Popen(
-            ["/usr/local/bin/xclip", "-selection", "clipboard", "-i"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            env=env,
-        )
-        p.communicate(input=text.encode("utf-8"), timeout=2)
-    except Exception as ce:
-        log_msg(f"xclip 加载文本到剪贴板异常: {ce}")
-
-    click_x = main_w["x"] + int(main_w["width"] * 0.65)
-    click_y = main_w["y"] + main_w["height"] - 75
-    x11_click(click_x, click_y)
-    time.sleep(0.18)
-
-    d = display.Display(":99")
-    try:
-        ctrl_kc = d.keysym_to_keycode(XK.XK_Control_L)
-        a_kc = d.keysym_to_keycode(XK.XK_a)
-        bs_kc = d.keysym_to_keycode(XK.XK_BackSpace)
-        v_kc = d.keysym_to_keycode(XK.XK_v)
-        ret_kc = d.keysym_to_keycode(XK.XK_Return)
-
-        # 清理输入框可能残留的历史输入
-        xtest.fake_input(d, X.KeyPress, ctrl_kc)
-        xtest.fake_input(d, X.KeyPress, a_kc)
-        xtest.fake_input(d, X.KeyRelease, a_kc)
-        xtest.fake_input(d, X.KeyRelease, ctrl_kc)
-        d.sync()
-        time.sleep(0.05)
-        xtest.fake_input(d, X.KeyPress, bs_kc)
-        xtest.fake_input(d, X.KeyRelease, bs_kc)
-        d.sync()
-        time.sleep(0.08)
-
-        # 粘贴并回车发送
-        xtest.fake_input(d, X.KeyPress, ctrl_kc)
-        xtest.fake_input(d, X.KeyPress, v_kc)
-        xtest.fake_input(d, X.KeyRelease, v_kc)
-        xtest.fake_input(d, X.KeyRelease, ctrl_kc)
-        d.sync()
-        time.sleep(0.25)
-
-        xtest.fake_input(d, X.KeyPress, ret_kc)
-        xtest.fake_input(d, X.KeyRelease, ret_kc)
-        d.sync()
-    finally:
-        for ks in [XK.XK_Control_L, XK.XK_Control_R, XK.XK_Alt_L, XK.XK_Shift_L]:
-            try:
-                kc = d.keysym_to_keycode(ks)
-                xtest.fake_input(d, X.KeyRelease, kc)
-            except Exception:
-                pass
-        d.sync()
-        d.close()
-
-    last_send_ts = time.time()
-    last_reply_text = text
-    log_msg(f"已发送群聊回复: {text}")
-    return True, "OK"
+        return False, "empty text"
+    result = deliver(text.encode("utf8"), "UTF8_STRING", capture_screen_pil,
+                     load_config, x11_click, display, xtest, X, XK)
+    if result[0]:
+        last_send_ts = time.time()
+        session().last_reply_text = text
+    return result
 
 
 def x11_send_image(image_path_or_url):
@@ -1676,8 +1478,8 @@ def x11_send_image(image_path_or_url):
         return False, "Empty image path"
 
     local_path = image_path_or_url
-    if image_path_or_url.startswith("http://") or image_path_or_url.startswith("https://"):
-        local_raw = f"/tmp/wechat_dl_raw_{os.getpid()}_{int(time.time()*1000)}"
+    if image_path_or_url.startswith(("http://", "https://")):
+        local_raw = os.path.join(OUT_DIR, "wechat_dl_raw_" + secrets.token_hex(8))
         try:
             if safe_http_get_bytes is not None:
                 data, _, _ = safe_http_get_bytes(image_path_or_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15, max_bytes=12 * 1024 * 1024)
@@ -1685,7 +1487,7 @@ def x11_send_image(image_path_or_url):
                 req = urllib.request.Request(image_path_or_url, headers={"User-Agent": "Mozilla/5.0"})
                 with urllib.request.urlopen(req, timeout=15) as r:
                     data = r.read(12 * 1024 * 1024)
-            local_path = "/tmp/wechat_dl.png"
+            local_path = local_raw + ".png"
             with open(local_raw, "wb") as f:
                 f.write(data)
             Image.open(local_raw).convert("RGB").save(local_path, "PNG")
@@ -1703,71 +1505,17 @@ def x11_send_image(image_path_or_url):
         log_msg(f"待发送图片文件不存在: {local_path}")
         return False, "File not found"
 
-    _, wins = capture_screen_pil()
-    if not wins:
-        log_msg("发送图片失败: 未找到微信窗口")
-        return False, "WeChat window not found"
-    main_w = wins[0]
-    if main_w["width"] < 500:
-        log_msg("发送图片失败: 微信未登录")
-        return False, "WeChat not logged in yet"
-
-    sent_dhash = None
-    try:
-        with Image.open(local_path) as sent_im:
-            sent_dhash = compute_pil_dhash(sent_im)
-        if sent_dhash is not None:
-            register_seen_image_hash(sent_dhash, "bot", time.time(), local_path)
-    except Exception:
-        sent_dhash = None
-
-    env = os.environ.copy()
-    env["DISPLAY"] = ":99"
-    xclip_bin = "/usr/local/bin/xclip" if os.path.exists("/usr/local/bin/xclip") else "xclip"
-    try:
-        p = subprocess.Popen(
-            [xclip_bin, "-selection", "clipboard", "-t", "image/png", "-i", local_path],
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        threading.Thread(target=p.wait, daemon=True).start()
-        time.sleep(0.2)
-    except Exception as e:
-        log_msg(f"xclip 加载图片到剪贴板失败: {e}")
-        return False, str(e)
-
-    click_x = main_w["x"] + int(main_w["width"] * 0.65)
-    click_y = main_w["y"] + main_w["height"] - 75
-    x11_click(click_x, click_y)
-    time.sleep(0.2)
-
-    d = display.Display(":99")
-    try:
-        ctrl_kc = d.keysym_to_keycode(XK.XK_Control_L)
-        v_kc = d.keysym_to_keycode(XK.XK_v)
-        ret_kc = d.keysym_to_keycode(XK.XK_Return)
-
-        xtest.fake_input(d, X.KeyPress, ctrl_kc)
-        xtest.fake_input(d, X.KeyPress, v_kc)
-        xtest.fake_input(d, X.KeyRelease, v_kc)
-        xtest.fake_input(d, X.KeyRelease, ctrl_kc)
-        d.sync()
-        time.sleep(0.6)
-
-        xtest.fake_input(d, X.KeyPress, ret_kc)
-        xtest.fake_input(d, X.KeyRelease, ret_kc)
-        d.sync()
-        time.sleep(0.4)
-    finally:
-        d.close()
-
-    last_send_ts = time.time()
-    if sent_dhash is not None:
-        register_seen_image_hash(sent_dhash, "bot", last_send_ts, local_path)
-    log_msg(f"已向微信发送图片: {local_path}")
-    return True, "OK"
+    with open(local_path, "rb") as f:
+        data = f.read()
+    result = deliver(data, "image/png", capture_screen_pil, load_config, x11_click, display, xtest, X, XK)
+    if result[0]:
+        last_send_ts = time.time()
+        try:
+            with Image.open(local_path) as im:
+                register_seen_image_hash(compute_pil_dhash(im), "bot", last_send_ts, local_path)
+        except OSError:
+            pass
+    return result
 
 
 # Register image sender hook for plugins
@@ -1775,111 +1523,16 @@ if register_image_sender:
     register_image_sender(x11_send_image)
 
 
-def capture_hd_image_from_viewer(screen_pos, save_path: str) -> bool:
-    """
-    按需高分辨率预览图提取（仅在群友显式要求读图且气泡缩略图尺寸偏小时在消费者线程受控执行）：
-    点击图片气泡打开微信内置预览窗口，截取高清原图区域后，在 finally 中立即销毁预览窗（严禁按 Escape）。
-    """
-    if not screen_pos or len(screen_pos) != 2 or not save_path:
-        return False
-    _, wins_before = capture_screen_pil()
-    if not wins_before:
-        return False
-    main_w = wins_before[0]
-    cx, cy = int(screen_pos[0]), int(screen_pos[1])
-    if not (
-        main_w["x"] + int(main_w["width"] * 0.30) <= cx <= main_w["x"] + main_w["width"] - 20
-        and main_w["y"] + 55 <= cy <= main_w["y"] + main_w["height"] - 130
-    ):
-        return False
-
-    orig_area = 0
-    if os.path.exists(save_path):
-        try:
-            with Image.open(save_path) as old_im:
-                orig_area = old_im.width * old_im.height
-        except Exception:
-            orig_area = 0
-
-    before_ids = {w["id"] for w in wins_before}
-    upgraded = False
-    try:
-        x11_click(cx, cy)
-        viewer_w = None
-        for _ in range(4):
-            time.sleep(0.22)
-            d_chk = display.Display(":99")
-            try:
-                cur_wins = find_wechat_windows(d_chk)
-            finally:
-                d_chk.close()
-            for w_cand in cur_wins:
-                if w_cand["id"] not in before_ids and w_cand["width"] >= 320 and w_cand["height"] >= 320:
-                    viewer_w = w_cand
-                    break
-            if viewer_w:
-                break
-
-        if viewer_w:
-            time.sleep(0.25)
-            full_screen, _ = capture_screen_pil()
-            vx1 = max(0, viewer_w["x"] + 6)
-            vy1 = max(0, viewer_w["y"] + 38)
-            vx2 = min(full_screen.width, viewer_w["x"] + viewer_w["width"] - 6)
-            vy2 = min(full_screen.height, viewer_w["y"] + viewer_w["height"] - 48)
-            if vx2 - vx1 >= 180 and vy2 - vy1 >= 180:
-                hd_crop = full_screen.crop((vx1, vy1, vx2, vy2))
-                l_stat = ImageStat.Stat(hd_crop.convert("L"))
-                if l_stat.stddev[0] > 8.0 and (hd_crop.width * hd_crop.height > max(orig_area * 1.35, 35000)):
-                    hd_crop.save(save_path, format="PNG")
-                    try:
-                        shutil.copyfile(save_path, "/tmp/wechat_last_photo.png")
-                    except Exception:
-                        pass
-                    log_msg(f"🔍【高清读图增强】已从预览窗安全提取高分辨率截图: {hd_crop.width}x{hd_crop.height} -> {save_path}")
-                    upgraded = True
-    except Exception as ve:
-        log_msg(f"按需提取高清预览窗异常: {ve}")
-    finally:
-        try:
-            d_close = display.Display(":99")
-            try:
-                for w_rem in find_wechat_windows(d_close):
-                    if w_rem["id"] != main_w["id"] and (w_rem["id"] not in before_ids or (w_rem["width"] >= 320 and w_rem["height"] >= 320)):
-                        if not (180 < w_rem["width"] < 450 and 100 < w_rem["height"] < 300):
-                            close_x = w_rem["x"] + w_rem["width"] - 22
-                            close_y = w_rem["y"] + 18
-                            xtest.fake_input(d_close, X.MotionNotify, x=close_x, y=close_y)
-                            d_close.sync()
-                            time.sleep(0.03)
-                            xtest.fake_input(d_close, X.ButtonPress, 1)
-                            xtest.fake_input(d_close, X.ButtonRelease, 1)
-                            d_close.sync()
-                            time.sleep(0.06)
-                            try:
-                                w_rem["win"].destroy()
-                                d_close.sync()
-                            except Exception:
-                                pass
-            finally:
-                d_close.close()
-            check_and_dismiss_logout_modal()
-        except Exception:
-            pass
-    return upgraded
-
-
 def save_incoming_image(sender, img_info, chat_img, msg_ts=None):
     """
     当接收到图片时，即刻将高清图片切片保存到本地磁盘，并返回本地路径。
-    持久化命名: data/images/img_{int(ts)}_{clean_sender}.png
+    使用随机文件名，不在磁盘路径中暴露昵称。
     采用纯内存/视觉切片落盘，零鼠标点击，杜绝触发微信图片查看器遮挡。
     """
     if sender in ["我们自己", "bot", "AIbot", "Albot", "aibot"] or is_unknown_placeholder_sender(sender):
         return None
     ts = float(msg_ts) if msg_ts is not None else time.time()
-    s_clean = re.sub(r'[^\w\u4e00-\u9fa5]', '_', str(sender or "user"))[:20].strip('_') or "user"
-    local_path = os.path.join(IMAGES_DIR, f"img_{int(ts)}_{s_clean}.png")
+    local_path = os.path.join(IMAGES_DIR, f"img_{int(ts)}_{secrets.token_hex(12)}.png")
 
     if img_info.get("is_thumbnail"):
         log_msg("【图片过滤】跳过引用微缩缩略图落盘，避免污染覆盖原图")
@@ -1906,10 +1559,6 @@ def save_incoming_image(sender, img_info, chat_img, msg_ts=None):
         log_msg(f"切片落盘异常: {ce}")
 
     if saved and os.path.exists(local_path):
-        try:
-            shutil.copyfile(local_path, "/tmp/wechat_last_photo.png")
-        except Exception:
-            pass
         dhash = img_info.get("_dhash")
         if dhash is None:
             try:
@@ -1921,14 +1570,14 @@ def save_incoming_image(sender, img_info, chat_img, msg_ts=None):
                 pass
         register_seen_image_hash(dhash, sender, ts, local_path)
         record = {
-            "ts": ts,
+            "ts": ts, "session_key": current_chat(),
             "sender": sender,
             "image_path": local_path,
             "image_type": img_info.get("image_type", "图片"),
             "ocr_and_detail": img_info.get("ocr_and_detail", ""),
             "_screen_pos": img_info.get("_screen_pos"),
         }
-        recent_image_records.append(record)
+        session().recent_image_records.append(record)
         return local_path
     return None
 
@@ -1941,6 +1590,8 @@ def find_image_for_query(query_text="", quote_info=None, session_key="", max_age
     2. 语义问图：若提问显式涉及读图、看图、分析图，优先对齐提问者本人近期发图，再对齐会话最近实质图片
     （若用户是在要求本机绘制/生成金融价格走势图，直接返回 None，严禁误绑群聊旧图片！）
     """
+    if session_key and session_key != current_chat():
+        return None
     if FinancialChartPlugin and FinancialChartPlugin.is_chart_generation_request(query_text or ""):
         return None
 
@@ -1960,7 +1611,7 @@ def find_image_for_query(query_text="", quote_info=None, session_key="", max_age
             return None
         is_quote_img = any(kw in q_content for kw in ["[图片]", "照片", "截图", "chart", "image"]) or not q_content
         if is_quote_img:
-            for rec in reversed(recent_image_records):
+            for rec in reversed(session().recent_image_records):
                 if now - rec["ts"] > max_age_sec:
                     break
                 rec_sender = rec.get("sender", "")
@@ -1984,7 +1635,7 @@ def find_image_for_query(query_text="", quote_info=None, session_key="", max_age
         has_burst_cue = len(clean_q) <= 18 and any(bc in clean_q for bc in immediate_burst_cues)
         if not any(nk in c for nk in non_img_gen_kws) and (has_strong_deictic or has_burst_cue):
             max_split_age = 120 if has_strong_deictic else 15
-            for rec in reversed(recent_image_records):
+            for rec in reversed(session().recent_image_records):
                 if now - rec["ts"] > max_split_age:
                     break
                 rec_sender = str(rec.get("sender", ""))
@@ -2004,7 +1655,7 @@ def find_image_for_query(query_text="", quote_info=None, session_key="", max_age
     if any(kw in c for kw in img_kws):
         # 2a. 优先匹配提问者本人 180 秒内发出的图片（防止同批次排序或群友表情包截胡）
         if asker_norm:
-            for rec in reversed(recent_image_records):
+            for rec in reversed(session().recent_image_records):
                 if now - rec["ts"] > 180:
                     break
                 rec_sender = str(rec.get("sender", ""))
@@ -2017,7 +1668,7 @@ def find_image_for_query(query_text="", quote_info=None, session_key="", max_age
         # 2b. 回退至会话最近 10 分钟内有效图片（非问表情时优先于群友插发的表情包选择实质图片）
         recent_limit = min(max_age_sec, 600)
         candidates = []
-        for rec in reversed(recent_image_records):
+        for rec in reversed(session().recent_image_records):
             if now - rec["ts"] > recent_limit:
                 break
             if os.path.exists(rec["image_path"]):
@@ -2039,6 +1690,23 @@ def find_image_for_query(query_text="", quote_info=None, session_key="", max_age
     return None
 
 
+def cleanup_history(days, *, preview=True):
+    """Only age out messages with a verified conversation. Legacy rows remain untouched."""
+    if type(days) is not int or days <= 0:
+        return 0
+    conn = sqlite3.connect(DB_PATH, timeout=5)
+    try:
+        where = " FROM messages WHERE session_key IS NOT NULL AND ts < ?"
+        cutoff = (time.time() - days * 86400,)
+        count = conn.execute("SELECT COUNT(*)" + where, cutoff).fetchone()[0]
+        if count and not preview:
+            conn.execute("DELETE" + where, cutoff)
+            conn.commit()
+        return count
+    finally:
+        conn.close()
+
+
 def cleanup_old_images(max_days=7):
     try:
         now = time.time()
@@ -2046,21 +1714,16 @@ def cleanup_old_images(max_days=7):
         if os.path.exists(IMAGES_DIR):
             for fname in os.listdir(IMAGES_DIR):
                 fpath = os.path.join(IMAGES_DIR, fname)
-                if os.path.isfile(fpath) and (now - os.path.getmtime(fpath) > max_age):
+                if (fname.startswith("img_") and fname.endswith(".png") and not os.path.islink(fpath)
+                        and os.path.isfile(fpath) and now - os.path.getmtime(fpath) > max_age):
                     try:
                         os.remove(fpath)
                     except Exception:
                         pass
-        # 同时清理 /tmp 下超过 24 小时的临时生图/搜图/制图缓存文件，防止磁盘膨胀
-        if os.path.isdir("/tmp"):
-            for fn in os.listdir("/tmp"):
-                if fn.startswith(("wechat_ai_gen_", "wechat_search_", "wechat_wp_")) and fn.endswith(".png"):
-                    fp = os.path.join("/tmp", fn)
-                    if os.path.isfile(fp) and (now - os.path.getmtime(fp) > 86400):
-                        try:
-                            os.remove(fp)
-                        except Exception:
-                            pass
+        for fn in os.listdir(OUT_DIR):
+            fp = os.path.join(OUT_DIR, fn)
+            if fn.startswith("wechat_") and not os.path.islink(fp) and os.path.isfile(fp) and now - os.path.getmtime(fp) > 86400:
+                os.remove(fp)
     except Exception as e:
         log_msg(f"清理旧图片异常: {e}")
 
@@ -2162,7 +1825,7 @@ def call_routed_llm(provider: str, model_name: str, messages: list, tools: list 
                     headers=cur_headers,
                 )
                 try:
-                    with urllib.request.urlopen(req, timeout=timeout) as r:
+                    with urllib.request.urlopen(req, timeout=remaining_timeout(timeout)) as r:
                         raw_res = json.loads(r.read().decode("utf-8"))
                     break
                 except urllib.error.HTTPError as he:
@@ -2172,8 +1835,8 @@ def call_routed_llm(provider: str, model_name: str, messages: list, tools: list 
                     except Exception:
                         pass
                     err_kind = handle_openai_http_error(cur_oai_key, he.code, err_body)
-                    last_oai_err = RuntimeError(f"OpenAI HTTP {he.code} ({mask_openai_key(cur_oai_key)}): {err_body[:240]}")
-                    if err_kind in ("quota_exhausted", "rate_limited") and (k_idx + 1) < len(openai_keys):
+                    last_oai_err = RuntimeError(f"OpenAI HTTP {he.code}: {err_kind}")
+                    if err_kind in ("quota_exhausted", "rate_limited", "authentication", "permission", "billing_error") and (k_idx + 1) < len(openai_keys):
                         log_msg(f"【OpenAI Key池切换】{mask_openai_key(cur_oai_key)} 触发 {err_kind}，立即无缝切至下一把 Key ({mask_openai_key(openai_keys[k_idx+1])}) 重试 /v1/responses...")
                         continue
                     raise last_oai_err
@@ -2257,7 +1920,7 @@ def call_routed_llm(provider: str, model_name: str, messages: list, tools: list 
                 headers=cur_headers,
             )
             try:
-                with urllib.request.urlopen(req, timeout=timeout) as r:
+                with urllib.request.urlopen(req, timeout=remaining_timeout(timeout)) as r:
                     return json.loads(r.read().decode("utf-8"))
             except urllib.error.HTTPError as he:
                 err_body = ""
@@ -2266,8 +1929,8 @@ def call_routed_llm(provider: str, model_name: str, messages: list, tools: list 
                 except Exception:
                     pass
                 err_kind = handle_openai_http_error(cur_oai_key, he.code, err_body)
-                last_oai_err = RuntimeError(f"OpenAI HTTP {he.code} ({mask_openai_key(cur_oai_key)}): {err_body[:240]}")
-                if err_kind in ("quota_exhausted", "rate_limited") and (k_idx + 1) < len(openai_keys):
+                last_oai_err = RuntimeError(f"OpenAI HTTP {he.code}: {err_kind}")
+                if err_kind in ("quota_exhausted", "rate_limited", "authentication", "permission", "billing_error") and (k_idx + 1) < len(openai_keys):
                     log_msg(f"【OpenAI Key池切换】{mask_openai_key(cur_oai_key)} 触发 {err_kind}，立即无缝切至下一把 Key ({mask_openai_key(openai_keys[k_idx+1])}) 重试...")
                     continue
                 raise last_oai_err
@@ -2279,7 +1942,7 @@ def call_routed_llm(provider: str, model_name: str, messages: list, tools: list 
         data=json.dumps(payload).encode("utf-8"),
         headers=headers,
     )
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with urllib.request.urlopen(req, timeout=remaining_timeout(timeout)) as r:
         return json.loads(r.read().decode("utf-8"))
 
 
@@ -2395,10 +2058,6 @@ call_kimi_chat = call_llm_chat
 
 
 def parse_recent_messages_with_vision(chat_img, bot_names, last_replied_user="", session_active=False, chat_box=None, is_private_chat=False):
-    try:
-        chat_img.save("/tmp/wechat_last_chat_img.png")
-    except Exception:
-        pass
     buf = io.BytesIO()
     chat_img.save(buf, format="PNG")
     b64 = base64.b64encode(buf.getvalue()).decode("ascii")
@@ -2848,6 +2507,7 @@ _DOMESTIC_POLITICAL_TOPIC_RE = re.compile(
 
 _box_sync_lock = threading.Lock()
 _box_cached_token = ""
+_box_cached_origin = ""
 _box_token_ts = 0.0
 _box_auth_cooldown_until = 0.0
 
@@ -2871,30 +2531,30 @@ def detect_political_sensitivity(query_text: str, raw_clean_text: str):
 
 
 def post_sensitive_reply_to_box(sender: str, question: str, reply_text: str, cfg: dict):
-    """将敏感回复完整原文直接贴入 FileCodeBox 固定通道 (默认 https://box.lmlu.de/?code=666)。"""
-    global _box_cached_token, _box_token_ts, _box_auth_cooldown_until
-    if not reply_text or not cfg.get("box_sync_sensitive", True):
+    """Only an explicitly authorized group can create a short-lived, individual note."""
+    global _box_cached_token, _box_token_ts, _box_auth_cooldown_until, _box_cached_origin
+    groups = cfg.get("box_allowed_groups")
+    focus = cfg.get("focus_chat")
+    if (not reply_text or cfg.get("box_sync_sensitive") is not True or not focus or expired()
+            or not isinstance(groups, list) or focus not in groups or current_chat() != "group:" + focus):
         return None
 
-    base_url = str(cfg.get("box_base_url") or "https://box.lmlu.de").strip().rstrip("/")
-    code = str(cfg.get("box_channel_code") or "666").strip()
+    base_url = str(cfg.get("box_base_url") or "").strip().rstrip("/")
     guest_pwd = str(cfg.get("box_guest_password") or "").strip()
-    if not base_url or not code:
+    if not base_url.startswith("https://") or not guest_pwd:
         return None
-
-    share_url = f"{base_url}/?code={urllib.parse.quote(code)}"
     ua_headers = {
         "User-Agent": "Mozilla/5.0 (X11; Linux aarch64) WeChatVisionBot/1.0",
         "Accept": "application/json",
     }
 
     def _ensure_box_token(force_refresh: bool = False) -> str:
-        global _box_cached_token, _box_token_ts, _box_auth_cooldown_until
+        global _box_cached_token, _box_token_ts, _box_auth_cooldown_until, _box_cached_origin
         now_t = time.time()
         with _box_sync_lock:
             if now_t < _box_auth_cooldown_until:
                 return ""
-            if not force_refresh and _box_cached_token and (now_t - _box_token_ts < 7 * 86400):
+            if not force_refresh and _box_cached_token and _box_cached_origin == base_url and (now_t - _box_token_ts < 7 * 86400):
                 return _box_cached_token
 
             # Check if guest gate is enabled
@@ -2912,7 +2572,7 @@ def post_sensitive_reply_to_box(sender: str, question: str, reply_text: str, cfg
                     return ""
             except Exception as se:
                 log_msg(f"查询 FileCodeBox 状态异常: {se}")
-                return _box_cached_token
+                return ""
 
             if not guest_pwd:
                 log_msg("⚠️ FileCodeBox 开启了访客门禁，但 config.json 未配置 box_guest_password")
@@ -2927,6 +2587,7 @@ def post_sensitive_reply_to_box(sender: str, question: str, reply_text: str, cfg
                     v_data = json.loads(vr.read().decode("utf-8", errors="ignore"))
                 tok = str(v_data.get("token") or "")
                 if tok:
+                    _box_cached_origin = base_url
                     _box_cached_token = tok
                     _box_token_ts = now_t
                     return tok
@@ -2941,35 +2602,35 @@ def post_sensitive_reply_to_box(sender: str, question: str, reply_text: str, cfg
                 log_msg(f"FileCodeBox 访客认证异常: {ve}")
             return ""
 
-    safe_sender = re.sub(r'[<>\"\'`$\\\r\n]', '', str(sender or "群友")).strip()[:20] or "群友"
-    clean_q = strip_bot_mentions(question or "").strip() or (question or "").strip()
-    short_q = re.sub(r'[<>\"\'`$\\\r\n]', '', clean_q)[:24] or "敏感提问"
-    now_bj = datetime.now(TZ_BJ)
-    note_title = f"回复 {safe_sender}｜{short_q} ({now_bj.strftime('%m-%d %H:%M')})"
-    safe_body = reply_text.replace("${", "$ {")
-    note_body = (
-        f"【提问】@{safe_sender}：{clean_q}\n"
-        f"【时间】{now_bj.strftime('%Y-%m-%d %H:%M:%S')}\n"
-        f"────────────────────\n"
-        f"{safe_body}"
-    )
-
-    payload_bytes = json.dumps({"title": note_title, "text": note_body}, ensure_ascii=False).encode("utf-8")
-    post_url = f"{base_url}/api/channel/{urllib.parse.quote(code)}/text"
+    # Exclude the question and sender. Never publish to the shared fixed channel.
+    note = reply_text.replace(sender, "[用户]") if sender else reply_text
+    if question:
+        note = note.replace(question, "[提问]")
+    note = re.sub(r"[\w.+-]+@[\w.-]+|(?<!\d)1[3-9]\d{9}(?!\d)|sk-[\w-]{10,}", "[已隐藏]", note)
+    payload_bytes = urllib.parse.urlencode({"text": note, "expire_style": "minute", "expire_value": 10}).encode()
+    post_url = base_url + "/share/text/"
 
     for attempt_idx in range(2):
         tok = _ensure_box_token(force_refresh=(attempt_idx > 0))
+        if current_task():
+            live = load_config()
+            if (live.get("auto_reply") is not True or live.get("box_sync_sensitive") is not True
+                    or live.get("box_allowed_groups") != groups or live.get("focus_chat") != focus
+                    or live.get("box_base_url") != cfg.get("box_base_url")):
+                return None
+        if not tok or expired():
+            return None
         req_hdrs = dict(ua_headers)
-        req_hdrs["Content-Type"] = "application/json"
-        if tok:
-            req_hdrs["X-Guest-Token"] = tok
+        req_hdrs["Content-Type"] = "application/x-www-form-urlencoded"
+        req_hdrs["X-Guest-Token"] = tok
         try:
             req = urllib.request.Request(post_url, data=payload_bytes, headers=req_hdrs, method="POST")
             with urllib.request.urlopen(req, timeout=8) as resp:
                 resp_data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-            if resp_data.get("ok"):
-                log_msg(f"📦【敏感回复入柜】已自动贴入 {share_url} (id={resp_data.get('id')}, title='{note_title}')")
-                return share_url
+                code = str((resp_data.get("detail") or {}).get("code") or "")
+                if re.fullmatch(r"[A-Za-z0-9_-]{4,80}", code) and code != str(cfg.get("box_channel_code")):
+                    return base_url + "/?code=" + code
+                return None
         except urllib.error.HTTPError as he:
             if he.code == 403 and attempt_idx == 0:
                 continue
@@ -3128,7 +2789,6 @@ def strip_bot_mentions(text: str) -> str:
     return clean_c
 
 
-_recent_tool_audit = []
 _recent_tool_audit_lock = threading.Lock()
 
 
@@ -3179,9 +2839,8 @@ def _record_tool_audit(asker: str, tool_name: str, args_obj, result_obj):
             elif result_obj.get("error"):
                 entry["summary"] = {"error": str(result_obj.get("error"))[:180]}
         with _recent_tool_audit_lock:
-            _recent_tool_audit.append(entry)
-            if len(_recent_tool_audit) > 8:
-                del _recent_tool_audit[:-8]
+            session().audit.append(entry)
+            del session().audit[:-8]
     except Exception:
         pass
 
@@ -3189,7 +2848,7 @@ def _record_tool_audit(asker: str, tool_name: str, args_obj, result_obj):
 def _format_recent_tool_audit(max_age_sec: int = 1800, max_items: int = 4) -> str:
     now_t = time.time()
     with _recent_tool_audit_lock:
-        items = [e for e in _recent_tool_audit if (now_t - e.get("ts", 0)) <= max_age_sec][-max_items:]
+        items = [e for e in session().audit if now_t - e.get("ts", 0) <= max_age_sec][-max_items:]
     if not items:
         return ""
     lines = []
@@ -3595,7 +3254,9 @@ def generate_reply_with_search(sender, content, cfg, recent_history=None, quote_
             log_msg(f"【前置数据制图引擎】检测到金融/经济走势图诉求: {chart_intent}，正在拉取真实数据并本机渲染图表...")
             chart_res = plugin_manager.execute_tool("generate_financial_chart", chart_intent)
             _record_tool_audit(sender, "generate_financial_chart", chart_intent, chart_res)
-            if isinstance(chart_res, dict) and not chart_res.get("error"):
+            if isinstance(chart_res, dict) and chart_res.get("image_sent_to_wechat") is False:
+                return "图表未全部确认送达，请检查当前会话。"
+            if isinstance(chart_res, dict) and chart_res.get("image_sent_to_wechat") is True:
                 log_msg(f"【前置数据制图引擎】成功渲染并发送 {chart_res.get('name')} ({chart_res.get('symbol')}) 走势图！")
                 image_info = None
                 if target_model == "gemini-4-hydrogen" and "显式指定" not in str(route_reason) and force_provider != "gemini":
@@ -3746,12 +3407,6 @@ def generate_reply_with_search(sender, content, cfg, recent_history=None, quote_
             except Exception:
                 pass
         # 2. 备用读取临时提取文件
-        if (not img_data or len(img_data) < 500) and os.path.exists("/tmp/wechat_last_photo.png"):
-            try:
-                with open("/tmp/wechat_last_photo.png", "rb") as f:
-                    img_data = f.read()
-            except Exception:
-                pass
         # 3. 兜底使用内存切片
         if (not img_data or len(img_data) < 500) and image_info.get("_img_bytes"):
             img_data = image_info["_img_bytes"]
@@ -3794,6 +3449,8 @@ def generate_reply_with_search(sender, content, cfg, recent_history=None, quote_
     tool_rounds_used = 0
     pseudo_search_executed = False
     for loop_idx in range(4):
+        if expired():
+            return ""
         try:
             # 支持最多 2 轮渐进式工具调用（如 第1轮 web_search -> 第2轮 read_webpage 深读表格 -> 第3轮总结输出）
             active_tools = tools if (tools and tool_rounds_used < 2 and loop_idx < 2) else None
@@ -3827,6 +3484,8 @@ def generate_reply_with_search(sender, content, cfg, recent_history=None, quote_
                     else:
                         tool_res = {"error": "Plugin manager not loaded"}
                     _record_tool_audit(sender, fn_name, fn_args, tool_res)
+                    if isinstance(tool_res, dict) and tool_res.get("image_sent_to_wechat") is False:
+                        return "部分或全部图片未确认送达，请检查当前会话。"
                     res_str = json.dumps(tool_res, ensure_ascii=False) if isinstance(tool_res, (dict, list)) else str(tool_res)
                     log_msg(f"API 插件返回结果 ({fn_name}): {res_str[:140]}")
                     collected_tool_outputs.append(f"[{fn_name}({fn_args})]: {res_str}")
@@ -3882,7 +3541,7 @@ def generate_reply_with_search(sender, content, cfg, recent_history=None, quote_
             if final_reply:
                 is_sens, is_high_risk, sens_reason = detect_political_sensitivity(content, raw_clean)
                 if is_sens:
-                    box_link = post_sensitive_reply_to_box(sender, content, raw_clean, cfg)
+                    box_link = post_sensitive_reply_to_box(sender, content, raw_clean, load_config())
                     if box_link:
                         if is_high_risk:
                             log_msg(f"🛡️【高敏防吞拦截】触发原因={sens_reason}，微信仅发送便签柜链接")
@@ -3892,7 +3551,7 @@ def generate_reply_with_search(sender, content, cfg, recent_history=None, quote_
                             if box_link not in final_reply:
                                 final_reply = f"{final_reply}\n\n📎 完整便签：{box_link}"
                     elif is_high_risk:
-                        final_reply = "这题涉及敏感词直接发会被夹，便签柜暂时连接超时，稍后再试下。"
+                        final_reply = "此会话未获得临时分享授权或服务暂不可用，未生成分享链接。"
                 break
             # 如果 OpenAI (gpt-6.3-astra) 返回空内容，自动切换 Gemini 4 Argon 兜底
             if provider in ("openai", "gpt"):
@@ -4025,81 +3684,56 @@ def get_persona_error_reply(query_text=""):
 
 
 def safe_generate_and_reply(target, cfg, recent_history, prefix_sender=False, pre_send_check_fn=None):
-    """
-    执行带有自动排错、多级兜底与防丢单重试机制的回复生成与发送。
-    确保 @AIbot / bot 消息绝不漏回，支持多用户并发队列 @昵称 区分与思考期新消息检测。
-    """
-    s = target["sender"]
-    c = target["content"]
-    q_info = target.get("quote")
-    img_info = target.get("image")
-    file_info = target.get("file")
-    card_info = target.get("card")
-    is_explicit = target.get("is_explicit", False)
-
-    max_attempts = 3 if is_explicit else 2
-    reply_content = ""
-    concurrent_arrival = False
-
-    for attempt in range(1, max_attempts + 1):
-        try:
-            log_msg(f"尝试生成回复 [第 {attempt}/{max_attempts} 次] (sender={s}, is_explicit={is_explicit}): {c[:30]}")
-            reply_content = generate_reply_with_search(
-                s,
-                c,
-                cfg,
-                recent_history=recent_history,
-                quote_info=q_info,
-                image_info=img_info,
-                file_info=file_info,
-                card_info=card_info,
-                force_provider="gemini" if attempt >= 2 else None,
-            )
-            if reply_content and reply_content.strip():
-                if pre_send_check_fn:
-                    try:
-                        if pre_send_check_fn():
-                            concurrent_arrival = True
-                    except Exception:
-                        pass
-                if (prefix_sender or concurrent_arrival) and not target.get("is_private") and s and s not in ("群友", "未知", "bot") and not reply_content.startswith(f"@{s}"):
-                    reply_content = f"@{s} {reply_content}"
-                ok, send_res = x11_send_text(reply_content)
-                if ok:
-                    save_msg("bot", reply_content, is_bot=True)
-                    mark_seen("bot", reply_content)
-                    mark_seen(s, c, only_if_missing=True)
-                    return True, reply_content, concurrent_arrival
-                else:
-                    log_msg(f"x11 发送文本失败: {send_res}，尝试 UI 自愈排错...")
-                    recover_wechat_ui_state()
-            else:
-                log_msg(f"回复内容为空 (第 {attempt} 次)，触发 UI 排错自愈与重试...")
-                recover_wechat_ui_state()
-                time.sleep(1.0)
-        except Exception as err:
-            log_msg(f"回复流程异常 (第 {attempt} 次): {err}")
-            recover_wechat_ui_state()
-            time.sleep(1.0)
-
-    # 必须回应的显式指令 (is_explicit)：若多次重试仍未成功，启动最终兜底回复，严防卡顿沉默
-    if is_explicit:
-        try:
-            log_msg(f"触发必须回应紧急保底回复机制 (sender={s}, query={c[:25]})")
-            recover_wechat_ui_state()
-            emergency_reply = get_persona_error_reply(c)
-            if (prefix_sender or concurrent_arrival) and not target.get("is_private") and s and s not in ("群友", "未知", "bot"):
-                emergency_reply = f"@{s} {emergency_reply}"
-            ok, _ = x11_send_text(emergency_reply)
+    """Retry generation only before a side effect. Once built, reuse the same answer."""
+    key = target.get("session_key")
+    live = load_config()
+    sender = target.get("sender")
+    if target.get("is_private"):
+        if not allowed_peer(live, sender) or key != "private:" + sender:
+            return False, "", False
+    elif not live.get("focus_chat") or key != "group:" + live["focus_chat"]:
+        return False, "", False
+    with reply_task(key, target):
+        sender = target["sender"]
+        content = target["content"]
+        answer = ""
+        concurrent = False
+        for attempt in range(2):
+            if expired() or load_config().get("auto_reply") is not True:
+                return False, "", False
+            try:
+                answer = generate_reply_with_search(
+                    sender, content, cfg, recent_history=recent_history,
+                    quote_info=target.get("quote"), image_info=target.get("image"),
+                    file_info=target.get("file"), card_info=target.get("card"),
+                    force_provider="gemini" if attempt else None)
+            except Exception as err:
+                log_msg(f"生成异常 {type(err).__name__}")
+            if answer or current_task()["actions"]:
+                break
+        if not answer:
+            if not target.get("is_explicit") or current_task()["actions"]:
+                return False, "", False
+            answer = get_persona_error_reply(content)
+        if pre_send_check_fn:
+            concurrent = pre_send_check_fn()
+        if (prefix_sender or concurrent) and not target.get("is_private") and sender not in ("群友", "未知", "bot"):
+            if not answer.startswith("@"):
+                answer = f"@{sender} {answer}"
+        for attempt in range(2):
+            if expired() or load_config().get("auto_reply") is not True:
+                break
+            ok, status = x11_send_text(answer)
             if ok:
-                save_msg("bot", emergency_reply, is_bot=True)
-                mark_seen("bot", emergency_reply)
-                mark_seen(s, c, only_if_missing=True)
-                return True, emergency_reply, concurrent_arrival
-        except Exception as ee:
-            log_msg(f"紧急保底回复发送失败: {ee}")
-
-    return False, "", concurrent_arrival
+                save_msg("bot", answer, is_bot=True)
+                mark_seen("bot", answer)
+                mark_seen(sender, content, only_if_missing=True)
+                return True, answer, concurrent
+            # No retry after Enter or a change of chat. Only definitely pre-paste failures are safe.
+            if status not in ("clipboard", "desktop unavailable"):
+                break
+            time.sleep(.4)
+        return False, "", concurrent
 
 
 def is_row0_file_helper(img, w) -> bool:
@@ -4132,6 +3766,7 @@ def find_maga_sidebar_y(img, w):
     return w["y"] + 112
 
 
+@serialized
 def scroll_chat_to_bottom(w):
     """向右侧聊天记录区域发送 End 键，确保视野绝对对齐至最底部最新消息并消除悬停。"""
     if not display or not xtest:
@@ -4231,97 +3866,25 @@ def find_sidebar_red_badges(img, w):
     return {"maga": maga_badge, "active": active_badge, "private": private_badge}
 
 
+@serialized
 def switch_to_chat(chat_name, w=None):
-    """
-    Switch WeChat window to a target chat/group.
-    If target is focus_chat (e.g. MAGA), dynamically click MAGA's session row and scroll to bottom.
-    """
-    if not chat_name:
-        return False
-    if w is None:
-        _, wins = capture_screen_pil()
-        if not wins:
-            return False
-        w = wins[0]
-
+    """Only return to the configured group. Never submit a search by pressing Enter."""
     cfg = load_config()
-    focus_chat = cfg.get("focus_chat", "MAGA")
-    if chat_name == focus_chat:
-        img_now, _ = capture_screen_pil()
-        maga_y = find_maga_sidebar_y(img_now, w)
-        pinned_x = w["x"] + 170
-        x11_click(pinned_x, maga_y)
-        log_msg(f"直接点击侧边栏会话行(x={pinned_x}, y={maga_y})切换回主关注群聊【{chat_name}】并消除未读角标")
-        time.sleep(0.3)
-        scroll_chat_to_bottom(w)
-        return True
-
-    # 切换至私聊或其他非置顶会话：先清理残留 xclip
-    try:
-        subprocess.run(["pkill", "-f", "xclip"], stderr=subprocess.DEVNULL)
-    except Exception:
-        pass
-
-    search_x = w["x"] + 169
-    search_y = w["y"] + 59
-    x11_click(search_x, search_y)
-    time.sleep(0.12)
-
-    d = display.Display(":99")
-    try:
-        ctrl_kc = d.keysym_to_keycode(XK.XK_Control_L)
-        a_kc = d.keysym_to_keycode(XK.XK_a)
-        bs_kc = d.keysym_to_keycode(XK.XK_BackSpace)
-        v_kc = d.keysym_to_keycode(XK.XK_v)
-        ret_kc = d.keysym_to_keycode(XK.XK_Return)
-        esc_kc = d.keysym_to_keycode(XK.XK_Escape)
-
-        # Clear existing search input
-        xtest.fake_input(d, X.KeyPress, ctrl_kc)
-        xtest.fake_input(d, X.KeyPress, a_kc)
-        xtest.fake_input(d, X.KeyRelease, a_kc)
-        xtest.fake_input(d, X.KeyRelease, ctrl_kc)
-        d.sync()
-        time.sleep(0.04)
-        xtest.fake_input(d, X.KeyPress, bs_kc)
-        xtest.fake_input(d, X.KeyRelease, bs_kc)
-        d.sync()
-        time.sleep(0.06)
-
-        # Paste target chat name
-        env = os.environ.copy()
-        env["DISPLAY"] = ":99"
-        p = subprocess.Popen(
-            ["/usr/local/bin/xclip", "-selection", "clipboard", "-i"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            env=env,
-        )
-        try:
-            p.communicate(input=chat_name.encode("utf-8"), timeout=0.8)
-        except Exception:
-            p.kill()
-
-        xtest.fake_input(d, X.KeyPress, ctrl_kc)
-        xtest.fake_input(d, X.KeyPress, v_kc)
-        xtest.fake_input(d, X.KeyRelease, v_kc)
-        xtest.fake_input(d, X.KeyRelease, ctrl_kc)
-        d.sync()
-        time.sleep(0.3)
-
-        # Press Return to open top matched search result
-        xtest.fake_input(d, X.KeyPress, ret_kc)
-        xtest.fake_input(d, X.KeyRelease, ret_kc)
-        d.sync()
-        time.sleep(0.35)
-        return True
-    except Exception as e:
-        log_msg(f"switch_to_chat 异常: {e}")
+    if not chat_name or chat_name != cfg.get("focus_chat"):
         return False
-    finally:
-        d.close()
-
+    img, wins = capture_screen_pil()
+    if not wins:
+        return False
+    w = wins[0]
+    if identify(img, w, cfg) != "group:" + chat_name:
+        x11_click(w["x"] + 170, find_maga_sidebar_y(img, w))
+        time.sleep(.4)
+        img, wins = capture_screen_pil()
+        if not wins or identify(img, wins[0], cfg) != "group:" + chat_name:
+            log_msg("会话校验 群聊切换未确认")
+            return False
+    scroll_chat_to_bottom(wins[0])
+    return True
 
 
 _last_floating_click_ts = 0.0
@@ -4368,17 +3931,41 @@ def check_and_click_floating_pill(img, w):
     return False
 
 
+def _recognize_frame(key, *args, **kwargs):
+    with reply_task(key, {}, budget=60):
+        cfg = load_config()
+        if cfg.get("auto_reply") is not True:
+            return []
+        if key.startswith("private:"):
+            if not allowed_peer(cfg, key.partition(":")[2]):
+                return []
+        elif not cfg.get("focus_chat") or key != "group:" + cfg["focus_chat"]:
+            return []
+        result = parse_recent_messages_with_vision(*args, **kwargs)
+        if expired():
+            raise TimeoutError("OCR deadline exceeded")
+        return result
+
+
+_ocr_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wechat-ocr")
+_reply_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wechat-reply")
+
+
 def monitor_loop():
-    prev_crop = Image.new("L", (160, 120), 0)
+    # Establish a fresh baseline after a restart. Never replay an old window of messages.
+    prev_crop = None
+    inflight = None
+    active_target = None
+    blocked_checks = 0
     anim_mask = None
     force_rescan = False
     reply_task_queue = deque()
     last_check_reply_ts = 0.0
-    global last_recorded_text, last_bot_reply_ts, last_replied_user, last_reply_text, last_send_ts, _last_loop_heartbeat
-    log_msg("监控循环已启动 (WeChat 4.1 + Kimi Vision + FIFO 任务队列 + Local Memory + 关注点机制)")
+    global _last_loop_heartbeat, _latest_screen_pil, _latest_win_box
+    log_msg("工作状态 监控已启动")
 
     is_in_private_chat = False
-    private_chat_opened_ts = 0.0
+    pending_scan = None
     initial_focus_done = False
     last_heal_check_ts = 0.0
     last_cleanup_ts = 0.0
@@ -4388,8 +3975,9 @@ def monitor_loop():
     def is_in_task_queue(sender, content):
         norm_c = normalize_dedup_text(content)
         norm_s = normalize_dedup_sender(sender)
-        for item in reply_task_queue:
-            if normalize_dedup_sender(item.get("sender")) == norm_s and normalize_dedup_text(item.get("content")) == norm_c:
+        for item in list(reply_task_queue) + ([active_target] if active_target else []):
+            if (item["session_key"] == current_chat() and normalize_dedup_sender(item.get("sender")) == norm_s
+                    and normalize_dedup_text(item.get("content")) == norm_c):
                 return True
         return False
 
@@ -4398,9 +3986,37 @@ def monitor_loop():
             _last_loop_heartbeat = time.time()
             ensure_processes()
             cfg = load_config()
-            focus_chat = cfg.get("focus_chat", "MAGA")
-            admin_users = cfg.get("admin_users", ["林明露", "枫"])
-            auto_switch_private = cfg.get("auto_switch_private", True)
+            focus_chat = cfg.get("focus_chat") or ""
+            auto_switch_private = bool(cfg.get("auto_switch_private") and cfg.get("admin_users"))
+            if time.time() - last_cleanup_ts > 3600:
+                last_cleanup_ts = time.time()
+                cleanup_old_images(max_days=7)
+                cleanup_history(cfg.get("history_retention_days", 90), preview=False)
+            if inflight and inflight.done():
+                try:
+                    success, sent_text, _ = inflight.result()
+                    if success:
+                        state = session(active_target["session_key"])
+                        state.last_recorded_text = sent_text
+                        state.last_replied_user = active_target["sender"]
+                        state.last_bot_reply_ts = time.time()
+                    duration = int(time.monotonic() - active_target["queued_at"])
+                    outcome = "界面已确认" if success else "未确认，未重发"
+                    log_msg(f"投递结果 {outcome} 耗时{duration}秒")
+                except Exception as exc:
+                    log_msg(f"投递异常 {type(exc).__name__}")
+                inflight = active_target = None
+                if is_in_private_chat and not pending_scan and not reply_task_queue:
+                    switch_to_chat(focus_chat)
+                    is_in_private_chat = False
+                    prev_crop = None
+                    anim_mask = None
+            if cfg.get("auto_reply") is not True:
+                reply_task_queue.clear()
+                if pending_scan and pending_scan["future"].done():
+                    pending_scan = None
+                if pending_scan:
+                    pending_scan["cancelled"] = True
 
             img, wins = capture_screen_pil()
             with _screen_cache_lock:
@@ -4440,13 +4056,13 @@ def monitor_loop():
                 # 初始启动锚定：若主群聊配置存在，初次启动确保窗口聚焦于关注群聊
                 if not initial_focus_done and focus_chat and w["width"] >= 550:
                     initial_focus_done = True
-                    log_msg(f"[关注点初始化] 确保初始窗口锚定在主关注群聊【{focus_chat}】...")
-                    switch_to_chat(focus_chat, w)
-                    time.sleep(0.5)
-                    img, wins = capture_screen_pil()
-                    w = wins[0]
+                    if identify(img, w, cfg) != "group:" + focus_chat:
+                        switch_to_chat(focus_chat, w)
+                        time.sleep(.5)
+                        img, wins = capture_screen_pil()
+                        w = wins[0]
 
-                if w["width"] >= 550 and cfg.get("auto_reply", True):
+                if w["width"] >= 550 and focus_chat and cfg.get("auto_reply") is True:
                     badges = find_sidebar_red_badges(img, w)
 
                     # 0. 主群聊未读对齐：若不在私聊状态，且检测到 MAGA 存在未读红点，点击 MAGA 消除红点并强制滚到底部
@@ -4470,27 +4086,34 @@ def monitor_loop():
                         prev_crop = None
 
                     # 2. 关注点机制：主群聊闲置、无待回复队列且主群无未读红点时，若侧边栏检测到私聊未读红点，自动切入私聊
-                    if auto_switch_private and not reply_task_queue and not is_in_private_chat and not badges.get("maga") and (time.time() - last_send_ts > 2.5):
+                    if (auto_switch_private and not pending_scan and not inflight and not reply_task_queue and not is_in_private_chat
+                            and not badges.get("maga") and time.time() - last_send_ts > 2.5):
                         priv_pos = badges.get("private")
                         if priv_pos:
                             log_msg(f"[关注点调度] 主群聊【{focus_chat}】当前闲置，检测到侧边栏私聊未读红点: {priv_pos}，切换私聊会话...")
                             x11_click(priv_pos[0], priv_pos[1])
                             time.sleep(0.5)
                             img, wins = capture_screen_pil()
+                            if not wins or not identify(img, wins[0], cfg).startswith("private:"):
+                                log_msg("会话校验 私聊未授权或标题不确定，已跳过")
+                                switch_to_chat(focus_chat, w)
+                                prev_crop = None
+                                time.sleep(.5)
+                                continue
+                            w = wins[0]
                             is_in_private_chat = True
-                            private_chat_opened_ts = time.time()
                             force_rescan = True
                             prev_crop = None
                             anim_mask = None
 
                     # 3. UI 自愈守卫：若处于群聊状态且超过 8 秒未发消息，检查 MAGA 是否处于绿色高亮激活状态
-                    if not is_in_private_chat and not reply_task_queue and (time.time() - last_send_ts > 8.0):
+                    if not is_in_private_chat and not pending_scan and not inflight and not reply_task_queue and time.time() - last_send_ts > 8.0:
                         if time.time() - last_heal_check_ts > 15.0:
                             last_heal_check_ts = time.time()
                             maga_y = find_maga_sidebar_y(img, w)
                             sr, sg, sb = img.getpixel((w["x"] + 170, maga_y))[:3]
                             maga_is_active = (sg > 140 and sr < 60)
-                            if not maga_is_active:
+                            if not maga_is_active and identify(img, w, cfg) != "group:" + focus_chat:
                                 log_msg(f"[UI自愈守卫] 检测到当前主关注群聊【{focus_chat}】未处于激活高亮状态，点击(x={w['x'] + 170}, y={maga_y})恢复置顶群聊...")
                                 x11_click(w["x"] + 170, maga_y)
                                 time.sleep(0.3)
@@ -4498,20 +4121,58 @@ def monitor_loop():
                                 force_rescan = True
                                 prev_crop = None
 
-                    if time.time() - last_cleanup_ts > 3600:
-                        last_cleanup_ts = time.time()
-                        cleanup_old_images(max_days=7)
+                    verified_key = identify(img, w, cfg)
+                    if not verified_key or verified_key.startswith("private:") != is_in_private_chat:
+                        if pending_scan:
+                            pending_scan["cancelled"] = True
+                        blocked_checks += 1
+                        if blocked_checks % 60 == 1:
+                            log_msg("会话校验 标题未通过，暂停识别和发送")
+                        if is_in_private_chat and not inflight:
+                            switch_to_chat(focus_chat, w)
+                            is_in_private_chat = False
+                        prev_crop = None
+                        time.sleep(.8)
+                        continue
+                    if blocked_checks or current_chat() != verified_key:
+                        log_msg("会话校验 已确认目标会话")
+                    blocked_checks = 0
+                    select_chat(verified_key)
+                    state = session()
+                    if reply_task_queue and not inflight:
+                        target = reply_task_queue.popleft()
+                        if target["session_key"] != verified_key:
+                            log_msg("投递结果 目标会话已改变，已取消任务")
+                            continue
+                        active_target = target
+                        inflight = _reply_worker.submit(
+                            safe_generate_and_reply, target, cfg, get_recent(limit=15),
+                            prefix_sender=bool(target.get("multi_user") or reply_task_queue))
+                        log_msg("任务状态 后台处理开始")
 
                     # 自愈对齐：检测是否有浮动跳转胶囊（如 'xx提到了你' 或 'x条新消息'）
                     if check_and_click_floating_pill(img, w):
                         force_rescan = True
                         prev_crop = None
 
-                    rx1 = w["x"] + int(w["width"] * 0.33)
+                    rx1 = w["x"] + max(316, int(w["width"] * .33))
                     ry1 = w["y"] + int(w["height"] * 0.38)
                     rx2 = w["x"] + int(w["width"] * 0.80)
                     ry2 = w["y"] + w["height"] - 140
                     cur_crop = img.crop((rx1, ry1, rx2, ry2)).convert("L").resize((160, 120))
+
+                    # Keep the UI heartbeat running during OCR. Consume results only in the original chat.
+                    if pending_scan:
+                        if pending_scan["key"] != verified_key:
+                            pending_scan["cancelled"] = True
+                        if not pending_scan["future"].done():
+                            time.sleep(.4)
+                            continue
+                        if pending_scan.get("cancelled"):
+                            pending_scan = None
+                            prev_crop = cur_crop
+                            continue
+                        force_rescan = True
 
                     # 阶段一 (Producer)：检测画面新动态或思考期插话，扫描并推入 FIFO 任务队列
                     if force_rescan or (time.time() - last_send_ts > 2.2):
@@ -4521,13 +4182,17 @@ def monitor_loop():
                                 diff.paste(0, mask=anim_mask)
                             mean_diff = ImageStat.Stat(diff).mean[0]
                             if force_rescan or (mean_diff > 1.2 and (time.time() - last_check_reply_ts > 1.8)):
-                                was_force_rescan = force_rescan
                                 log_msg(f"检测到聊天窗口新动态 (diff={mean_diff:.2f}, force={force_rescan})，分析最新消息...")
                                 force_rescan = False
                                 time.sleep(0.25)
-                                img2, _ = capture_screen_pil()
+                                img2, latest_wins = capture_screen_pil()
+                                if (not latest_wins or identify(img2, latest_wins[0], cfg) != verified_key
+                                        or any(latest_wins[0][k] != w[k] for k in ("x", "y", "width", "height", "id"))):
+                                    prev_crop = None
+                                    time.sleep(.3)
+                                    continue
                                 chat_box = (
-                                    w["x"] + int(w["width"] * 0.29),
+                                    w["x"] + 315,
                                     w["y"] + 8,
                                     w["x"] + w["width"] - 8,
                                     w["y"] + w["height"] - 125,
@@ -4540,10 +4205,31 @@ def monitor_loop():
                                 trigger_mode = cfg.get("trigger_mode", "mention_only")
 
                                 try:
-                                    session_active = (time.time() - last_bot_reply_ts < 30) and bool(last_replied_user)
-                                    raw_msgs = parse_recent_messages_with_vision(
-                                        chat_img, bot_names, last_replied_user=last_replied_user, session_active=session_active, chat_box=chat_box, is_private_chat=is_in_private_chat
-                                    )
+                                    last_replied_user = state.last_replied_user
+                                    session_active = time.time() - state.last_bot_reply_ts < 30 and bool(last_replied_user)
+                                    if pending_scan is None:
+                                        future = _ocr_worker.submit(
+                                            _recognize_frame, verified_key, chat_img, bot_names,
+                                            last_replied_user=last_replied_user, session_active=session_active,
+                                            chat_box=chat_box, is_private_chat=is_in_private_chat)
+                                        pending_scan = dict(key=verified_key, future=future, frame=chat_img, crop=new_crop)
+                                        time.sleep(.35)
+                                        continue
+                                    result = pending_scan
+                                    pending_scan = None
+                                    chat_img, new_crop = result["frame"], result["crop"]
+                                    raw_msgs = result["future"].result()
+                                    for item in raw_msgs:
+                                        # Paths and attachment bytes must originate from our own crop/DB.
+                                        item.pop("_pre_saved_img_path", None)
+                                        image_ref = item.get("referenced_image")
+                                        if isinstance(image_ref, dict):
+                                            image_ref.pop("local_path", None)
+                                            image_ref.pop("_img_bytes", None)
+                                    if is_in_private_chat:
+                                        peer = verified_key.partition(":")[2]
+                                        raw_msgs = [m for m in raw_msgs if not m.get("is_incoming", True)
+                                                    or (m.get("sender") == peer and allowed_peer(cfg, peer))]
                                     if not is_in_private_chat and raw_msgs:
                                         cleaned_raw = []
                                         for m_item in raw_msgs:
@@ -4556,10 +4242,8 @@ def monitor_loop():
                                             cleaned_raw.append(m_item)
                                         raw_msgs = cleaned_raw
 
-                                    cur_session_key = focus_chat if not is_in_private_chat else (raw_msgs[0].get("sender", "好友") if raw_msgs else focus_chat)
                                     for m_item in raw_msgs:
                                         r_img = m_item.get("referenced_image")
-                                        m_sender = m_item.get("sender", "")
                                         if isinstance(r_img, dict) and r_img.get("has_image"):
                                             if r_img.get("_crop_box") and not r_img.get("_img_bytes"):
                                                 try:
@@ -4577,7 +4261,6 @@ def monitor_loop():
                                     reply_candidates = []
                                     new_msg_count = 0
                                     batch_ts = time.time()
-                                    global last_processed_ts
 
                                     # 1. 逐条单调递增时间戳水位线与已见索引定位 (floor_ts + seen_indices)：
                                     # 微信窗口自上而下严格按时间由旧到新排列 (t_0 <= t_1 <= ... <= t_n)。
@@ -4602,16 +4285,16 @@ def monitor_loop():
                                         if not m_c:
                                             seen_indices.add(idx)
                                             continue
-                                        if is_explicit_bot_invocation(m_c):
+                                        if not is_in_private_chat and is_explicit_bot_invocation(m_c):
                                             m_in = True
                                         if not m_in:
                                             matched_bot_t = match_and_consume_seen_ts("bot", m_c, floor_ts, consumed_counts)
                                             seen_indices.add(idx)
                                             if matched_bot_t is not None:
                                                 floor_ts = max(floor_ts, matched_bot_t)
-                                            elif idx == last_bot_idx and last_bot_db_ts >= floor_ts - 1.5:
-                                                floor_ts = max(floor_ts, last_bot_db_ts)
-                                            mark_seen("bot", m_c, ts=floor_ts or last_processed_ts, only_if_missing=True)
+                                            elif idx == last_bot_idx and session().last_bot_db_ts >= floor_ts - 1.5:
+                                                floor_ts = max(floor_ts, session().last_bot_db_ts)
+                                            mark_seen("bot", m_c, ts=floor_ts or session().last_processed_ts, only_if_missing=True)
                                         else:
                                             matched_t = match_and_consume_seen_ts(m_s, m_c, floor_ts, consumed_counts)
                                             if matched_t is None:
@@ -4620,11 +4303,11 @@ def monitor_loop():
                                                     matched_t = match_seen_image_ts(m_s, r_img, chat_img, min_ts=floor_ts)
                                             if matched_t is None and idx == 0:
                                                 matched_t = match_scrolled_top_fragment_ts(m_c, min_ts=floor_ts)
-                                            if matched_t is not None or is_in_task_queue(m_s, m_c):
+                                            if matched_t is not None or is_in_task_queue(m_s, m_c) or (not state.last_processed_ts and idx < last_bot_idx):
                                                 seen_indices.add(idx)
                                                 if matched_t is not None:
                                                     floor_ts = max(floor_ts, matched_t)
-                                                mark_seen(m_s, m_c, ts=matched_t or floor_ts or last_processed_ts, only_if_missing=True)
+                                                mark_seen(m_s, m_c, ts=matched_t or floor_ts or session().last_processed_ts, only_if_missing=True)
 
                                     # 1.5 预落盘当前批次内所有新图片，避免同屏“先文后图”乱序时语义找图捞到历史旧图或他人表情包
                                     for idx, msg_item in enumerate(raw_msgs):
@@ -4634,7 +4317,7 @@ def monitor_loop():
                                         m_in = msg_item.get("is_incoming", True)
                                         m_s = msg_item.get("sender", "群友")
                                         m_c = msg_item.get("content", "").strip()
-                                        if is_explicit_bot_invocation(m_c):
+                                        if not is_in_private_chat and is_explicit_bot_invocation(m_c):
                                             m_in = True
                                         if not m_c or is_recent_duplicate(m_s, m_c, min_ts=cur_min_ts) or is_in_task_queue(m_s, m_c):
                                             continue
@@ -4650,7 +4333,7 @@ def monitor_loop():
                                                     msg_item["_pre_saved_img_path"] = pre_saved
                                                 r_img["ts"] = batch_ts
                                                 r_img["sender"] = m_s
-                                                pre_sess = m_s if is_in_private_chat else focus_chat
+                                                pre_sess = verified_key
                                                 last_received_images[pre_sess] = r_img
 
                                     # 2. 仅对未命中历史水位线的增量新消息打上批次时间戳 batch_ts 并按批次处理
@@ -4676,7 +4359,7 @@ def monitor_loop():
 
                                         # 检查是否为最高优先级强行召唤指令 (@AIbot 或 bot 开头)
                                         is_explicit = is_explicit_bot_invocation(c)
-                                        if is_explicit:
+                                        if is_explicit and not is_in_private_chat:
                                             is_in = True
                                             is_m = True
 
@@ -4695,7 +4378,7 @@ def monitor_loop():
                                         new_msg_count += 1
 
                                         file_info = None
-                                        session_key = s if is_in_private_chat else focus_chat
+                                        session_key = verified_key
                                         if has_file and file_att.get("file_name"):
                                             fn = file_att["file_name"].strip()
                                             log_msg(f"检测到聊天中发送的文件附件: {fn} (大小: {file_att.get('file_size')})")
@@ -4750,7 +4433,7 @@ def monitor_loop():
                                         if not ((not is_in_private_chat) and is_in and is_unknown_placeholder_sender(s)):
                                             save_msg(s, rec_c, is_bot=not is_in, is_mentioned=is_m, msg_ts=batch_ts, image_path=saved_img_path)
                                         mark_seen(s, c, ts=batch_ts)
-                                        last_processed_ts = batch_ts
+                                        session().last_processed_ts = batch_ts
 
                                         if not is_in:
                                             log_msg(f"提取自身发送消息: {c[:25]}，已记入本地历史")
@@ -4760,8 +4443,9 @@ def monitor_loop():
                                         if is_stop_command(c):
                                             log_msg(f"检测到停用/闭嘴指令: '{c}'，立即清空连续追问会话")
                                             mark_seen(s, c)
-                                            last_replied_user = ""
-                                            last_bot_reply_ts = 0.0
+                                            state.last_replied_user = ""
+                                            state.last_bot_reply_ts = 0
+                                            session_active = False
                                             continue
 
                                         # 2. Trivial message / emoji reaction filter (显式呼叫指令和发送文件绝对不拦截)
@@ -4777,7 +4461,7 @@ def monitor_loop():
 
                                         # 4. Follow-up intent verification
                                         valid_followup = False
-                                        if session_active and (s == last_replied_user or last_replied_user in s or s in last_replied_user) and is_f:
+                                        if session_active and s == last_replied_user and is_f:
                                             if has_followup_intent(c):
                                                 valid_followup = True
                                                 log_msg(f"有效连续追问命中 (用户={s}, 30秒窗口内): '{c}'")
@@ -4796,12 +4480,7 @@ def monitor_loop():
                                                     log_msg(f"用户引用 bot 消息但仅为简短附和/闲聊: '{c}' -> 跳过回复")
 
                                         if is_in_private_chat:
-                                            is_admin = (not admin_users) or any(adm in s or s in adm for adm in admin_users)
-                                            if not is_admin:
-                                                log_msg(f"[私聊权限拦截] 私聊发送者【{s}】不在管理员白名单 {admin_users}，不予回复")
-                                                should_reply = False
-                                            else:
-                                                should_reply = True
+                                            should_reply = allowed_peer(cfg, s) and verified_key == "private:" + s
                                         else:
                                             should_reply = is_explicit or (trigger_mode == "all") or is_m or valid_followup or valid_quote_reply
 
@@ -4890,6 +4569,7 @@ def monitor_loop():
                                                 "is_explicit": is_explicit or is_in_private_chat or has_file,
                                                 "is_direct": bool(is_explicit or is_m or valid_quote_reply or is_in_private_chat or has_file),
                                                 "is_private": is_in_private_chat,
+                                                "session_key": verified_key,
                                             })
                                         else:
                                             # 不需要回复的消息，直接标记为已处理
@@ -4923,9 +4603,13 @@ def monitor_loop():
                                             if not is_in_task_queue(t["sender"], t["content"]):
                                                 if len(targets_to_enqueue) > 1 or len(reply_task_queue) > 0:
                                                     t["multi_user"] = True
+                                                if len(reply_task_queue) >= 16:
+                                                    log_msg("任务状态 队列已满，跳过新任务")
+                                                    break
+                                                t["queued_at"] = time.monotonic()
                                                 reply_task_queue.append(t)
                                                 log_msg(f"[任务队列] 新提问入队: sender={t['sender']}, content={t['content'][:25]} (当前队列长度: {len(reply_task_queue)})")
-                                    elif is_in_private_chat and not reply_task_queue:
+                                    elif is_in_private_chat and not reply_task_queue and not inflight:
                                         # 私聊窗口内无有效新提问（如未授权用户或纯表情/已读旧消息），立即切回主群聊
                                         log_msg(f"[关注点恢复] 当前私聊无待回复消息或已处理完毕，切回主关注群聊【{focus_chat}】...")
                                         switch_to_chat(focus_chat, w)
@@ -4940,115 +4624,6 @@ def monitor_loop():
                         else:
                             prev_crop = cur_crop
 
-                    # 阶段二 (Consumer)：从 FIFO 任务队列取出队首任务执行回复
-                    if reply_task_queue:
-                        if len(reply_task_queue) > 1:
-                            for item in reply_task_queue:
-                                item["multi_user"] = True
-                        target = reply_task_queue.popleft()
-                        s = target["sender"]
-                        c = target["content"]
-                        is_priv_task = bool(target.get("is_private"))
-                        log_msg(f"[任务队列] 开始处理队首任务 (剩余排队: {len(reply_task_queue)} 条): sender={s}, is_priv={is_priv_task}, content={c[:30]}")
-
-                        # 铁律防御：若当前任务是私聊任务，但窗口却不在私聊状态，绝不可在群聊中发送，先确保切回对应私聊会话
-                        if is_priv_task and not is_in_private_chat:
-                            log_msg(f"[安全防护] 待发送任务为【{s}】的私聊消息，但当前窗口未处于私聊状态，先切入【{s}】私聊会话...")
-                            switch_to_chat(s, w)
-                            is_in_private_chat = True
-                            time.sleep(0.4)
-
-                        t_img = target.get("image") or {}
-                        if isinstance(t_img, dict) and t_img.get("has_image"):
-                            try:
-                                if t_img.get("local_path") and os.path.exists(t_img["local_path"]):
-                                    # 若刚发送 (<25s) 的非表情包截图气泡宽度或高度 <230px（如细长手机看盘截图 100x254），按需从预览窗安全提取高清大图
-                                    img_tp_str = str(t_img.get("image_type", "")) + str(t_img.get("ocr_and_detail", ""))
-                                    img_age = time.time() - float(t_img.get("ts") or 0.0)
-                                    if t_img.get("_screen_pos") and 0 <= img_age <= 25 and "表情" not in img_tp_str:
-                                        try:
-                                            with Image.open(t_img["local_path"]) as chk_im:
-                                                need_hd = min(chk_im.width, chk_im.height) < 230
-                                        except Exception:
-                                            need_hd = False
-                                        if need_hd:
-                                            capture_hd_image_from_viewer(t_img["_screen_pos"], t_img["local_path"])
-                                    try:
-                                        shutil.copyfile(t_img["local_path"], "/tmp/wechat_last_photo.png")
-                                    except Exception:
-                                        pass
-                                    log_msg(f"直接使用本地持久化原图并同步最新参考图: {t_img['local_path']}")
-                                elif t_img.get("_img_bytes"):
-                                    with open("/tmp/wechat_last_photo.png", "wb") as pf:
-                                        pf.write(t_img["_img_bytes"])
-                                    log_msg(f"已从队列缓存恢复待回复消息图片至 /tmp/wechat_last_photo.png ({len(t_img['_img_bytes'])} 字节)")
-                            except Exception as ie:
-                                log_msg(f"按需提取消息图片异常: {ie}")
-
-                        def check_new_msg_during_thinking():
-                            if prev_crop is None:
-                                return False
-                            img_chk, _ = capture_screen_pil()
-                            chk_crop = img_chk.crop((rx1, ry1, rx2, ry2)).convert("L").resize((160, 120))
-                            d_chk = ImageChops.difference(chk_crop, prev_crop)
-                            if anim_mask is not None:
-                                d_chk.paste(0, mask=anim_mask)
-                            m_chk = ImageStat.Stat(d_chk).mean[0]
-                            if m_chk > 1.2:
-                                log_msg(f"检测到模型思考期间群聊有新消息插入 (diff={m_chk:.2f})，本条发送后将立即扫描入队！")
-                                return True
-                            return False
-
-                        recent_history = get_recent(limit=15)
-                        need_prefix = bool(target.get("multi_user") or len(reply_task_queue) > 0)
-                        if is_priv_task:
-                            need_prefix = False
-                        success, sent_text, had_concurrent_msg = safe_generate_and_reply(
-                            target,
-                            cfg,
-                            recent_history,
-                            prefix_sender=need_prefix,
-                            pre_send_check_fn=check_new_msg_during_thinking if not is_priv_task else None,
-                        )
-                        if success:
-                            last_recorded_text = sent_text
-                            last_reply_text = sent_text
-                            last_bot_reply_ts = time.time()
-                            last_replied_user = s
-                            log_msg(f"更新追问会话状态: 用户={last_replied_user}, 30秒追问窗口开启中")
-                            time.sleep(0.7)
-
-                            # 关注点恢复：若当前任务是私聊任务，且私聊任务队列已全部清空，才切回主关注群聊
-                            if is_priv_task or is_in_private_chat:
-                                if not reply_task_queue:
-                                    log_msg(f"[关注点恢复] 管理员私聊回复完成，私聊队列已清空，立即切回主关注群聊【{focus_chat}】...")
-                                    switch_to_chat(focus_chat, w)
-                                    is_in_private_chat = False
-                                    time.sleep(0.5)
-                                    img3, _ = capture_screen_pil()
-                                    prev_crop = img3.crop((rx1, ry1, rx2, ry2)).convert("L").resize((160, 120))
-                                    anim_mask = None
-                                    last_send_ts = time.time()
-                                    log_msg(f"[关注点恢复] 已成功从私聊切回主群聊【{focus_chat}】，主群聊监控继续运行！")
-                                else:
-                                    log_msg(f"[关注点保持] 私聊队列仍有待处理任务 ({len(reply_task_queue)} 条)，保持在私聊窗口继续处理...")
-                            elif had_concurrent_msg:
-                                # 思考期间有人发了新消息！不覆盖 prev_crop，立即在下一轮触发视觉扫描把新消息排入队列
-                                force_rescan = True
-                                last_send_ts = 0.0
-                                last_check_reply_ts = 0.0
-                            else:
-                                img3, _ = capture_screen_pil()
-                                prev_crop = img3.crop((rx1, ry1, rx2, ry2)).convert("L").resize((160, 120))
-                                anim_mask = None
-                                last_send_ts = time.time()
-                        else:
-                            log_msg("本次回复未成功，保持未标记已读状态，重置画面快照触发下轮重试")
-                            if (is_priv_task or is_in_private_chat) and not reply_task_queue:
-                                log_msg(f"[关注点恢复] 私聊重试结束，切回主关注群聊【{focus_chat}】...")
-                                switch_to_chat(focus_chat, w)
-                                is_in_private_chat = False
-                            prev_crop = None
                 else:
                     prev_crop = None
                     anim_mask = None
@@ -5798,27 +5373,7 @@ def reap_stale_appex_and_temp_files(min_appex_age_sec: int = 900):
     if reaped > 0:
         log_msg(f"🧹【内存守护】已安全回收 {reaped} 个滞留超过 {min_appex_age_sec // 60} 分钟的 WeChatAppEx 渲染子进程")
 
-    now = time.time()
-    # 清理 /tmp 下超过 24 小时的生成/网页临时图片
-    try:
-        for fn in os.listdir("/tmp"):
-            if fn.startswith(("wechat_ai_gen_", "wechat_wp_", "wechat_search_", "wechat_dl_raw_")):
-                fp = os.path.join("/tmp", fn)
-                if os.path.isfile(fp) and (now - os.path.getmtime(fp) > 86400):
-                    os.remove(fp)
-    except Exception:
-        pass
-
-    # 清理 data/images 下超过 14 天的旧切片缓存，控制根分区磁盘占用
-    try:
-        if os.path.isdir(IMAGES_DIR):
-            for fn in os.listdir(IMAGES_DIR):
-                if fn.startswith("img_") and fn.endswith(".png"):
-                    fp = os.path.join(IMAGES_DIR, fn)
-                    if os.path.isfile(fp) and (now - os.path.getmtime(fp) > 14 * 86400):
-                        os.remove(fp)
-    except Exception:
-        pass
+    cleanup_old_images(max_days=7)
 
 
 _CF_NETWORKS = tuple(ipaddress.ip_network(cidr) for cidr in (
@@ -6069,6 +5624,13 @@ class BotHTTPHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": False, "error": "Unauthorized"}, code=401)
             return
 
+        if parsed.path in ("/api/click", "/api/send", "/api/key", "/api/dismiss_popup",
+                            "/api/recover_ui", "/api/restart_wechat", "/api/restart_daemon"):
+            return self._desktop_action(parsed, body)
+        return self._settings_action(parsed, body)
+
+    @serialized
+    def _desktop_action(self, parsed, body):
         if parsed.path == "/api/click":
             x = int(body.get("x", 640))
             y = int(body.get("y", 400))
@@ -6130,8 +5692,9 @@ class BotHTTPHandler(BaseHTTPRequestHandler):
             threading.Thread(target=_restart_dm, daemon=True).start()
             log_msg("控制台指令: 触发重启 wechat-bot 服务")
             self._send_json({"ok": True, "message": "机器人服务正在重启..."})
-        elif parsed.path == "/api/config":
-            cfg = load_config()
+    def _settings_action(self, parsed, body):
+        if parsed.path == "/api/config":
+            cfg = {}
             for k in ("auto_reply", "trigger_mode", "bot_names", "system_prompt", "temperature"):
                 if k in body:
                     if k == "bot_names" and isinstance(body[k], list) and len(body[k]) == 0:
@@ -6145,7 +5708,7 @@ class BotHTTPHandler(BaseHTTPRequestHandler):
                     self._send_json({"ok": False, "error": "管理员密码长度至少需要 8 位"}, code=400)
                     return
                 cfg["admin_password"] = new_pwd
-            save_config(cfg)
+            cfg = save_config(cfg)
             log_msg(f"控制台更新配置: trigger_mode={cfg.get('trigger_mode')}, auto_reply={cfg.get('auto_reply')}, temp={cfg.get('temperature')}")
             extra = {}
             if body.get("admin_password"):
@@ -6214,6 +5777,7 @@ def supervised_monitor_loop():
 
 
 if __name__ == "__main__":
+    os.umask(0o077)
     init_db()
     start_system_watchdog()
     t = threading.Thread(target=supervised_monitor_loop, daemon=True)

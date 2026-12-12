@@ -78,6 +78,14 @@ nano ~/wechat_bot/config.json
 3. For multiple OpenAI keys, list them in priority order under `openai_api_keys`. Entries can be strings or objects with `key`, `label` and `reset_day`. Start with an empty single-key field to avoid prepending an old key. The [pool](bot/plugins/openai_pool.py) writes the primary key and reset state back to the file. Rate limits cause a short cooldown. Exhausted keys become eligible at midnight UTC+8 on their monthly reset day.
 4. Set `serper_api_key` or `serper_api_keys` for search and `amap_api_key` for maps. The template disables `box_sync_sensitive`. Keep real credentials, chat databases, screenshots and logs out of Git.
 
+#### Conversation checks and retention
+
+- The bot checks the local chat heading, focus, clipboard and editor before sending. It does not replay uncertain submissions. A UI confirmation cannot prove recipient delivery.
+- Private chats require `auto_switch_private` and unique, exact contact remarks in `admin_users`. Heading matching depends on the Linux WeChat light layout and installed fonts. Use unique remarks or turn off private automation if names collide. Font, scale or layout changes may pause recognition.
+- Upgrading adds `session_key` to SQLite. Legacy messages stay in the database and are excluded from prompts. New messages expire after 90 days by default. Set `history_retention_days` to 0 to disable pruning. Received image crops expire after 7 days and outgoing files after 24 hours. The console retains 80 redacted events. Host journal settings govern system logs.
+- FileCodeBox sharing is off by default. Enabling it requires `box_sync_sensitive`, an exact group in `box_allowed_groups`, HTTPS and guest credentials. Verify that the server supports individual 10-minute text shares before enabling. Private chats are excluded.
+- Run `python -B -m unittest discover -s tests` from the repository root for offline tests without live credentials or WeChat.
+
 ### 3. Start Service & QR Code Login
 
 Start the daemon:

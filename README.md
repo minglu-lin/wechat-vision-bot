@@ -161,6 +161,14 @@ nano ~/wechat_bot/config.json
 3. 多个 OpenAI 密钥可按优先顺序填入 `openai_api_keys`，每项可写成密钥字符串或含 `key`、`label`、`reset_day` 的对象。使用列表时将单密钥字段留空，避免旧密钥被优先插入。[密钥池](bot/plugins/openai_pool.py)会回写可用主密钥和恢复时间。短期限流触发临时冷却，额度耗尽按每月指定日期的 UTC+8 零点恢复。
 4. 搜索插件支持 `serper_api_key` 或 `serper_api_keys`，地图插件使用 `amap_api_key`。模板默认关闭 `box_sync_sensitive`。请勿提交真实配置、聊天数据库、截图或日志。
 
+#### 会话验证和数据保留
+
+- 发送前，机器人在本机核对微信标题、窗口焦点、剪贴板和输入框。未确认的发送不会自动重放。界面变化只表示客户端响应，不能证明对方已读。
+- 私聊需要开启 `auto_switch_private`，并在 `admin_users` 配置唯一、完整的联系人备注。标题识别依赖 Linux 微信的浅色布局和本机中文字体。如果有重名，请使用唯一备注或关闭自动私聊。字体、缩放或布局变化可能使识别暂停。
+- 首次升级会给 SQLite 消息表增加 `session_key`。旧消息保留在库中，不进入会话上下文。新消息默认保留 90 天，`history_retention_days` 设为 0 可关闭定期清理。接收的图片切片保留 7 天，待发送文件保留 24 小时。控制台只缓存最近 80 条脱敏事件，系统日志遵循主机的 journal 配置。
+- 默认关闭 FileCodeBox 转存。只有显式打开 `box_sync_sensitive`、将目标群完整名称加入 `box_allowed_groups` 并配置 HTTPS 服务和访客口令时，才会申请 10 分钟的独立分享。私聊不转存。启用前请确认服务端支持限时文本分享。
+- 离线回归测试在仓库根目录运行 `python -B -m unittest discover -s tests`，不需要真实密钥或微信登录。
+
 ### 第三步：启动服务与首次扫码登录
 
 1. **启动微信守护服务**：

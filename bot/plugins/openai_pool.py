@@ -4,8 +4,8 @@
 OpenAI / GPT API Key Pool Manager with Monthly Auto-Reset
 - Maintains an ordered list of OpenAI API keys in config.json (`openai_api_keys`),
   each with its own monthly `reset_day` (1..31, Beijing time UTC+8).
-- When a key hits quota exhaustion / billing limit / auth failure, marks it
-  exhausted until the next occurrence of its `reset_day` at 00:00:00+08:00
+- Hard quota exhaustion pauses a key until its configured reset day.
+- Authentication and permission errors get a separate, temporary quarantine.
   and seamlessly fails over to the next active key.
 - Distinguishes hard quota exhaustion from transient RPM/TPM rate limits
   (which only trigger a short 60s in-memory cooldown and immediate failover).
@@ -16,7 +16,8 @@ import calendar
 import hashlib
 import json
 import os
-import stat
+from .base import atomic_write_json
+from .runtime import config_lock
 import threading
 import time
 from datetime import datetime, timezone, timedelta
@@ -34,12 +35,13 @@ def mask_openai_key(k: str) -> str:
     k = str(k or "").strip()
     if len(k) <= 12:
         return "***"
-    return f"{k[:10]}...{k[-5:]}"
+    return "id:" + _key_id(k)
 
 
 def get_config_path() -> str:
+    if os.environ.get("CONFIG_PATH"):
+        return os.environ["CONFIG_PATH"]
     candidates = [
-        os.environ.get("CONFIG_PATH", ""),
         "/home/opc/wechat_bot/config.json",
         os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config.json"),
         os.path.join(os.getcwd(), "config.json"),
@@ -73,15 +75,7 @@ def compute_next_reset_dt(reset_day: int, now_dt: datetime = None) -> datetime:
     return datetime(ny, nm, min(rday, last_day_next), 0, 0, 0, tzinfo=TZ_BJ)
 
 
-def _atomic_write_config(cfg_path: str, cfg: dict):
-    tmp_path = cfg_path + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
-    try:
-        os.chmod(tmp_path, stat.S_IRUSR | stat.S_IWUSR)
-    except Exception:
-        pass
-    os.replace(tmp_path, cfg_path)
+_atomic_write_config = atomic_write_json
 
 
 def _normalize_entries_unlocked(cfg: dict) -> tuple:
@@ -177,7 +171,7 @@ def get_active_openai_keys(now_ts: float = None) -> list:
     keys = []
     revived_msg = []
 
-    with _lock:
+    with _lock, config_lock(cfg_path):
         cfg = {}
         if os.path.exists(cfg_path):
             try:
@@ -208,7 +202,8 @@ def get_active_openai_keys(now_ts: float = None) -> list:
             keys.append(e["key"])
 
         env_k = os.environ.get("OPENAI_API_KEY", "").strip()
-        if len(env_k) >= 10 and env_k not in keys and env_k not in {e["key"] for e in entries}:
+        if (len(env_k) >= 10 and env_k not in {e["key"] for e in entries}
+                and _temp_cooldowns.get(_key_id(env_k), 0) <= now_ts):
             keys.append(env_k)
 
     for r in revived_msg:
@@ -217,28 +212,24 @@ def get_active_openai_keys(now_ts: float = None) -> list:
 
 
 def classify_openai_http_error(http_code: int, err_body: str = "") -> str:
-    body_l = str(err_body or "").lower()
-    if http_code in (401, 402, 403):
-        return "quota_exhausted"
-    if http_code == 429:
-        quota_markers = (
-            "insufficient_quota",
-            "billing_hard_limit",
-            "exceeded your current quota",
-            "check your plan and billing",
-            "out of credits",
-            "credit",
-            "balance",
-            "budget",
-            "spending limit",
-            "usage limit",
-            "usage_limit",
-            "quota",
-        )
-        if any(m in body_l for m in quota_markers):
-            return "quota_exhausted"
+    try:
+        err = json.loads(err_body).get("error", {})
+        code = str(err.get("code") or err.get("type") or "").lower()
+    except (ValueError, AttributeError):
+        code = ""
+    body = str(err_body or "").lower()
+    if http_code == 401:
+        return "authentication"
+    if http_code == 403:
+        return "permission"
+    if http_code not in (402, 429):
+        return "other"
+    if code in ("rate_limit_exceeded", "rate_limit_error"):
         return "rate_limited"
-    return "other"
+    if any(tag in body for tag in ("insufficient_quota", "billing_hard_limit", "credit_balance_exhausted",
+                                   "exceeded your current quota", "out of credits", "spend_limit_exceeded")):
+        return "quota_exhausted"
+    return "rate_limited" if http_code == 429 else "billing_error"
 
 
 def mark_openai_key_exhausted(api_key: str, reason: str = "", now_dt: datetime = None) -> dict:
@@ -252,7 +243,7 @@ def mark_openai_key_exhausted(api_key: str, reason: str = "", now_dt: datetime =
     cfg_path = get_config_path()
     info = {}
 
-    with _lock:
+    with _lock, config_lock(cfg_path):
         if not os.path.exists(cfg_path):
             return {}
         with open(cfg_path, "r", encoding="utf-8") as f:
@@ -289,20 +280,11 @@ def mark_openai_key_temp_cooldown(api_key: str, seconds: int = 60):
 
 def handle_openai_http_error(api_key: str, http_code: int, err_body: str = "") -> str:
     kind = classify_openai_http_error(http_code, err_body)
-    short_reason = f"HTTP {http_code}: {str(err_body or '').strip()[:140]}"
     if kind == "quota_exhausted":
-        info = mark_openai_key_exhausted(api_key, reason=short_reason)
-        print(
-            f"[OpenAIPool] ⚠️ Key [{info.get('label', '?')} {mask_openai_key(api_key)}] 额度耗尽/失效 ({short_reason}) "
-            f"-> 暂停使用至下次刷新日 {info.get('exhausted_until_str', '?')} (每月{info.get('reset_day', '?')}日刷新)，自动切下一把 Key！",
-            flush=True,
-        )
-    elif kind == "rate_limited":
-        mark_openai_key_temp_cooldown(api_key, seconds=60)
-        print(
-            f"[OpenAIPool] ⏳ Key [{mask_openai_key(api_key)}] 触发短时并发限流 (HTTP 429)，冷却 60s 并尝试下一把 Key...",
-            flush=True,
-        )
+        mark_openai_key_exhausted(api_key, reason=f"HTTP {http_code} quota_exhausted")
+    elif kind in ("rate_limited", "authentication", "permission", "billing_error"):
+        mark_openai_key_temp_cooldown(api_key, seconds=60 if kind == "rate_limited" else 300)
+    print(f"[OpenAIPool] {_key_id(api_key)} HTTP {http_code} {kind}", flush=True)
     return kind
 
 
@@ -310,7 +292,7 @@ def get_openai_pool_status(now_ts: float = None) -> dict:
     if now_ts is None:
         now_ts = time.time()
     cfg_path = get_config_path()
-    with _lock:
+    with _lock, config_lock(cfg_path):
         cfg = {}
         if os.path.exists(cfg_path):
             with open(cfg_path, "r", encoding="utf-8") as f:
