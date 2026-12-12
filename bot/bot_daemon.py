@@ -1057,7 +1057,7 @@ def log_msg(msg):
     # Operational telemetry only. Raw message text, URLs, credentials and prompts stay out of logs.
     ts = datetime.now(TZ_BJ).strftime("%H:%M:%S")
     msg = str(msg)
-    if "模型调用 [" in msg:
+    if msg.startswith("模型调用 [") or msg.startswith("🤖 模型调用 ["):
         found = re.search(r"模型=([A-Za-z0-9_.-]+)", msg)
         msg = "模型请求 " + (found[1] if found else "other")
     elif not msg.startswith(("工作状态 ", "投递结果 ", "会话校验 ", "任务状态 ")):
@@ -5735,7 +5735,7 @@ class BotHTTPHandler(BaseHTTPRequestHandler):
 def start_system_watchdog():
     """独立看门狗后台线程：监控主循环心跳与定期回收 WeChatAppEx 孤儿渲染进程。"""
     def _watchdog_runner():
-        log_msg("【系统看门狗】守护线程已启动 (主循环停滞超时: 90s, 硬重置超时: 180s, 内存GC周期: 20m)")
+        log_msg("工作状态 看门狗已启动")
         last_gc_ts = 0.0
         while True:
             time.sleep(10)

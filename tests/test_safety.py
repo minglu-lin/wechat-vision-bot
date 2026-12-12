@@ -20,6 +20,8 @@ import bot_daemon as bot
 from plugins import image_tools as images, openai_pool as keys
 from plugins.market_chart import BuffettChartRenderer, parse_period_spec
 
+_write_log = bot.log_msg
+
 
 def tearDownModule():
     _test_env.stop()
@@ -38,6 +40,20 @@ class BotTests(unittest.TestCase):
             self.addCleanup(handle.stop)
             if connection != "bot_daemon.log_msg":
                 mock.side_effect = AssertionError("unexpected I/O")
+
+    def test_watchdog_start_and_log_redaction(self):
+        with patch.object(bot, "log_msg", _write_log), patch.object(bot, "recent_logs", []), \
+             patch("builtins.print"), patch("threading.Thread") as thread, \
+             patch("time.sleep", side_effect=StopIteration):
+            bot.start_system_watchdog()
+            with self.assertRaises(StopIteration):
+                thread.call_args.kwargs["target"]()
+            self.assertEqual(len(bot.recent_logs), 1)
+            self.assertIn("看门狗已启动", bot.recent_logs[0])
+            self.assertNotIn("异常", bot.recent_logs[0])
+            bot.log_msg("消息失败 sender=Alice 模型调用 [模型=private-data]")
+            self.assertNotIn("Alice", bot.recent_logs[-1])
+            self.assertNotIn("private-data", bot.recent_logs[-1])
 
     def test_permissions(self):
         from plugins.runtime import allowed_peer
