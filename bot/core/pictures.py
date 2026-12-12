@@ -34,10 +34,28 @@ def usable(w, h):
     return min(w, h) >= 70 or (min(w, h) >= 32 and max(w, h) >= 165)
 
 
+def _aligned_crops(im, w, h):
+    if im.size == (w, h):
+        yield im
+        return
+    # Only discard flat background. A single changed mark in a trimmed strip vetoes it.
+    bg = Image.new("RGB", im.size, im.getpixel((0, 0)))
+    ink = ImageChops.difference(im, bg).getbbox()
+    if not ink:
+        return
+    for x in range(im.width-w+1):
+        for y in range(im.height-h+1):
+            if x <= ink[0] and y <= ink[1] and x+w >= ink[2] and y+h >= ink[3]:
+                yield im.crop((x, y, x+w, y+h))
+
+
 def same_render(a, b):
     """Accept tiny compositor noise on rescans, but retain even a single changed dark digit."""
     if a.size != b.size:
-        return False
+        if max(abs(a.width-b.width), abs(a.height-b.height)) > 2:
+            return False
+        w, h = min(a.width, b.width), min(a.height, b.height)
+        return any(same_render(x, y) for x in _aligned_crops(a, w, h) for y in _aligned_crops(b, w, h))
     diff = ImageChops.difference(a, b)
     if not diff.getbbox():
         return True

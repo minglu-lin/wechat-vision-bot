@@ -290,3 +290,16 @@ class HighResolution(unittest.TestCase):
         converted = pics.load(run.call_args.kwargs["input"])
         self.assertEqual(converted.size, im.size)
         self.assertEqual(converted.getpixel((200, 200)), (255, 255, 255))
+
+    def test_only_allow_small_uniform_padding_differences(self):
+        a = self.crop.copy()
+        b = a.crop((0, 0, a.width, a.height-1))
+        b.putpixel((80, 55), tuple(c-3 if c>=3 else c for c in b.getpixel((80, 55))))
+        self.assertTrue(pics.same_render(a, b))
+        self.assertTrue(pics.same_render(b, a))
+        self.assertTrue(pics.same_render(a, a.crop((1, 2, a.width, a.height))))
+        self.assertFalse(pics.same_render(a, a.crop((0, 0, a.width, a.height-3))))
+        a.putpixel((40, a.height-1), (0, 0, 0))
+        self.assertFalse(pics.same_render(a, b))
+        b.putpixel((60, 40), (255, 0, 0))
+        self.assertFalse(pics.same_render(self.crop, b))
