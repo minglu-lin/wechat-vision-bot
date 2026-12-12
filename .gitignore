@@ -25,6 +25,8 @@ wheels/
 
 # Secrets & Local Configurations
 config.json
+config.json.tmp
+.cfg_*.tmp
 .env
 *.pem
 *.key

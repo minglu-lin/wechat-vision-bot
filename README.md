@@ -3,35 +3,37 @@
 [![Python 3.9+](https://img.shields.io/badge/python-3.9+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![WeChat Linux 4.x](https://img.shields.io/badge/WeChat-Linux%204.x-green.svg)](https://linux.weixin.qq.com/)
-[![Powered by Kimi](https://img.shields.io/badge/LLM-Moonshot%20Kimi%20Vision-purple.svg)](https://kimi.moonshot.cn/)
+[English](README_EN.md)
 
-基于**官方原生 Linux 微信 4.x** 与**多模态大模型视觉认知**构建的 7x24 小时无人值守智能微信群聊机器人。
+在 Linux VPS 上运行官方微信 4.x 客户端。机器人通过 Xvfb 和 X11 截取聊天窗口，识别消息、图片和引用，用键鼠与剪贴板发送回复。支持 x86_64 和 ARM64。
 
-无需 Hook、无内存注入、无需逆向私有协议。在无头 Linux VPS（x86_64 或 ARM64）上通过 Xvfb 虚拟显示运行官方原生客户端，像真人一样“看”屏幕识别文字/图片/引用，并模拟真实键鼠交互，具备极高的账号安全性。
+## 模型与工具
 
----
+[消息路由](bot/bot_daemon.py)根据任务、可用密钥和冷却状态选择模型。下表列出这一版使用的模型标识，实际可用性取决于接入的服务和账号。
 
-## 🌟 核心特性与创新亮点
+| 任务 | 模型与行为 | 配置字段 |
+|---|---|---|
+| 屏幕识别 | Gemini `gemini-3.1-flash-lite`，失败时可重试 `gemini-4-hydrogen` | `ocr_provider`、`ocr_model` |
+| 日常对话、看图、复杂推理 | 有可用 OpenAI 密钥时优先用 `gpt-6.2-astra`。日常任务用 low，复杂任务用 medium | `gpt_think_model` |
+| 指定模型或故障切换 | 可点名 `gemini-4-argon` 或 `gemini-4-hydrogen`。OpenAI 不可用时优先尝试 Argon，Argon 冷却时转 Hydrogen。部分异常还会触发 `kimi-for-coding-highspeed` | `gemini_api_key`、`kimi_api_key` |
+| 生图、改图 | [图片插件](bot/plugins/image_tools.py)默认用 `gpt-6.2-astra`，失败后可尝试 Gemini 图片模型和 Pollinations | `image_model` |
 
-- 🛡️ **极致安全（Zero-Hook / 零封号风险）**  
-  市面常见的 Hook 注入或逆向 iPad/Mac 协议极易触发腾讯风控封号，而网页版接口早已封死。本项目运行**腾讯官方正版 Linux 客户端**，通过 X11 截图 + 模拟键鼠输入。在风控系统视角下，表现为一个真实用户在电脑前注视屏幕并键入文本。
-- 👁️ **多模态视觉直接理解界面**  
-  通过多模态视觉大模型（Kimi Vision）实时捕捉群聊消息流，自动区分左右气泡、发送者昵称，精准识别是否被 @ 呼叫。
+只改通用字段 `model` 无法切换全部任务。截图、聊天内容和图片提示词可能发给相应服务，包括备用服务。启用前请确认聊天参与者知情，并核对各服务的数据处理方式。
+
+## 群聊功能
+
 - 📌 **微信原生“引用”与图文溯源**  
   支持识别微信的“引用”功能（`「某人: ...」`），准确抽取被引用的历史对话；遇到群友发送或引用的网页截图、搜索结果、代码报错等，自动进行 OCR 提取与画面解析，结合图文证据针对性解答。
 - 🔗 **网页链接自动抓取与正文解析（Link Reader）**  
   自动捕获消息或引用中的 HTTP/HTTPS 链接，深度解析并自动剔除脚本和页面噪音，提取网页标题与完整纯文本正文（最多提取 3500 字），直接注入上下文供大模型深度总结、评价与答疑。
-- 📰 **微信文章/新闻卡片深度研读（告别“光看标题脑补”）**  
-  视觉多模态精准识别微信图文分享卡片、标题和媒体来源（如大河报、澎湃新闻、知乎等）。群友要求“评价一下/总结下”时，自动联动全网深度检索完整新闻报道全文与判决事实，彻底告别半截标题凭空脑补。
+- **新闻卡片与网页检索**
+  识别分享卡片后，可结合标题、历史链接和 `web_search` 的搜索结果回答追问，用 `read_webpage` 读取网页正文。
 - ⏱️ **30 秒智能连续追问机制与严格防滥答引擎**  
   同一群友提问后开启 30 秒免 @ 追问窗口（如“那你再查一下”、“为什么呢”、“后来呢”）。内置严格防滥答过滤器：单纯表情（`👍`）、单纯标点（`?`）、敷衍确认（`好的`、`收到`）及第三人称讨论（“不用加bot”）自动静默入库绝不滥回；单次截帧合并去重，杜绝快刷并发连发两条回复。
-- 🔌 **模块化 API 工具库与插件系统（Dual-Track Plugin Architecture）**  
-  参考成熟群聊机器人（NoneBot2、AstrBot、CoW）架构，采用“双轨混合执行体系”：
-  1. **Fast-Path 极速直出轨（<100ms / 0 Token）**：高频确定性指令（如 `bot 掷骰子`、`bot 查ip 8.8.8.8`、`bot 100美元换多少人民币`、`bot 算一下 1024*768`、`bot 帮我选一个 A B C`）命中正则直接调用 API 秒级返回，零大模型延迟与成本。
-  2. **大模型自主工具调用轨（Function Calling / Agent Tools）**：对口语化、含复杂分析的提问（如“北京未来14天天气咋样，适不适合周末带老人去爬长城”），自动向 Kimi 注册 `get_weather`、`get_exchange_rate`、`get_crypto_price`、`lookup_ip`、`calculate`、`decision_and_roll` 等标准工具，大模型自主按需提取参数、调取实时数据后融合生成人性化回复。
-  3. **极简扩展**：在 `bot/plugins/` 目录下添加一个 `.py` 脚本即可热插拔接入新外部 API。
-- 🌐 **实时联网搜索（Live Web Search）**  
-  接入 Moonshot Kimi 原生 `$web_search` 搜索引擎，当群友询问股市行情、最新新闻、实时资讯、人物资料时，自动触发多轮网络检索并汇总分析。
+- **16 个工具与两种调用方式**
+  简单计算、掷骰子等命令可直接匹配插件。复杂请求由模型选择工具，涵盖天气、汇率、行情、搜索、地图和图片等。新增工具需在 [PluginManager](bot/plugins/__init__.py) 中注册。
+- **行情图表与数据来源**
+  [图表插件](bot/plugins/market_chart.py)用历史数据绘制单标的、同图对比或分图。对比图支持 2 至 5 个标的。机器人会在内存中保留近期工具参数和结果摘要，供追问数据来源时使用。
 - 🧹 **微信纯文本与排版净化引擎**  
   微信移动端和桌面端均不支持 Markdown 和 LaTeX 渲染。内置两道清洗管道：指令级约束 + 正则转换管道，将 LaTeX 公式转化为自然字符（如 `\frac{a}{b} -> a/b`, `\sqrt{x} -> √(x)`, `\approx -> ≈`），去除星号粗体，呈现与真人微信打字无异的清爽纯文本。
 - 🧠 **本地 SQLite 持久化多轮记忆**  
@@ -53,7 +55,7 @@
 |  | Xvfb (虚拟 X11 显示环境 :99)                                                 |  |
 |  |   +-----------------------------------------------------------------------+ |  |
 |  |   | 官方原生 Linux 微信 4.x (Tencent Official Client)                      | |  |
-|  |   | [ MAGA (7) 群聊窗口 ]   [ 左侧会话红点 ]   [ 输入框 ]                 | |  |
+|  |   | [ 目标群聊窗口 ]      [ 左侧会话红点 ]   [ 输入框 ]                    | |  |
 |  |   +-----------------------------------------------------------------------+ |  |
 |  +-----------------------------------------^-----------------------------------+  |
 |                                            |                                      |
@@ -68,7 +70,7 @@
 |  |  | 识别要素: 发送者 / 消息正文 / 是否呼叫 / 微信引用 / 关联图片与OCR识别   |  |
 |  |  +--------------------------------------------------+                      |  |
 |  |                                                      |                      |  |
-|  |  [4. 读取 SQLite 记忆] <--> [5. Kimi 对话与实时搜索] <------------------+  |  |
+|  |  [4. 读取 SQLite 记忆] <--> [5. 模型路由与工具调用] <------------------+  |  |
 |  |                                                      |                  |  |
 |  |  [6. 纯文本与 LaTeX 清洗] ---> [7. xclip 注入剪贴板] ---> [8. 发送回复] |  |
 |  +-----------------------------------------------------------------------------+  |
@@ -78,7 +80,7 @@
 +----------------------------------------v------------------------------------------+
 | 本地开发机 / 运维终端 (wechat_ctl.py)                                             |
 |   - 扫码登录 (qr)          - 状态监控 (status)      - 调整人设 (prompt)           |
-|   - 查看历史 (history)     - 视觉读取 (read)        - 模拟发信 (send)             |
+|   - 查看历史 (history)     - 近期消息 (read)        - 模拟发信 (send)             |
 +-----------------------------------------------------------------------------------+
 ```
 
@@ -95,7 +97,8 @@ wechat-vision-bot/
 ├── requirements.txt         # Python 依赖
 ├── config.example.json      # 配置文件模板 (请勿提交真实密钥)
 ├── bot/
-│   └── bot_daemon.py        # 视觉守护主进程 (X11 + Vision + Search + Memory)
+│   ├── bot_daemon.py        # 消息识别、模型路由、记忆与控制台
+│   └── plugins/             # 工具、行情图表、图片处理与密钥池
 ├── ctl/
 │   └── wechat_ctl.py        # 远程运维控制 CLI 工具
 └── scripts/
@@ -142,35 +145,21 @@ wechat-vision-bot/
 
 ---
 
-### 第二步：配置 API Key 与人设
+### 第二步：配置模型、密钥与群聊
 
-复制配置文件模板：
+部署脚本在首次安装时从 [config.example.json](config.example.json) 创建 `~/wechat_bot/config.json`，保留已有配置。用运行服务的账号编辑该文件。
+
+图片插件优先读取 `/home/opc/wechat_bot/config.json`，其次查找插件目录上两级的 `config.json`。使用其他安装目录时，请核对 [图片插件的配置读取路径](bot/plugins/image_tools.py) 与主进程是否一致。
+
 ```bash
-cp config.example.json ~/wechat_bot/config.json
+chmod 600 ~/wechat_bot/config.json
 nano ~/wechat_bot/config.json
 ```
 
-配置项说明：
-```json
-{
-  "kimi_api_key": "sk-kimi-your-actual-api-key",
-  "kimi_base_url": "https://api.kimi.com/coding/v1/chat/completions",
-  "kimi_model": "kimi-for-coding-highspeed",
-  "auto_reply": true,
-  "trigger_mode": "mention_only",
-  "bot_names": [
-    "@",
-    "bot",
-    "Bot",
-    "BOT",
-    "AIbot",
-    "aibot"
-  ],
-  "system_prompt": "你在这个群聊里的名字叫 bot。你是一个在群聊中提供帮助的朋友。说话风格自然、沉稳、客观直截了当，不用太俏皮或刻意抖机灵，严禁客服腔和AI味。回答篇幅根据问题需要自然展开。微信无法解析 Markdown 或 LaTeX，严禁使用 ** 粗体、* 斜体、反引号、LaTeX 公式（$）等符号，必须输出纯文本。"
-}
-```
-
----
+1. 更换 `admin_password`，设置 `focus_chat`、`admin_users`、`bot_names` 和 `system_prompt`。开启 `auto_switch_private` 时请填写管理员昵称，空列表会允许所有私聊发送者。
+2. 在 `gemini_api_key` 填写截图识别用的密钥，在 `openai_api_key` 填写对话和生图用的密钥。Kimi 备用通道使用独立的 `kimi_api_key`。旧字段 `api_key` 会被 Gemini 和 Kimi 共用，新配置请使用各自的专用字段。
+3. 多个 OpenAI 密钥可按优先顺序填入 `openai_api_keys`，每项可写成密钥字符串或含 `key`、`label`、`reset_day` 的对象。使用列表时将单密钥字段留空，避免旧密钥被优先插入。[密钥池](bot/plugins/openai_pool.py)会回写可用主密钥和恢复时间。短期限流触发临时冷却，额度耗尽按每月指定日期的 UTC+8 零点恢复。
+4. 搜索插件支持 `serper_api_key` 或 `serper_api_keys`，地图插件使用 `amap_api_key`。模板默认关闭 `box_sync_sensitive`。请勿提交真实配置、聊天数据库、截图或日志。
 
 ### 第三步：启动服务与首次扫码登录
 
@@ -181,10 +170,11 @@ nano ~/wechat_bot/config.json
    ```
 
 2. **在本地电脑拉取登录二维码**：
-   本地电脑打开终端（设置 VPS 的 SSH 别名或 IP）：
-   ```bash
-   # Windows PowerShell 设置环境变量:
-   $env:WECHAT_SSH_HOST="your-vps-ip"
+   CLI 通过 SSH 访问服务器的 `127.0.0.1:18890`。远端优先读取环境变量 `BOT_ADMIN_PASSWORD`，否则从 `/home/opc/wechat_bot/config.json` 读取管理密码。使用其他安装路径时，请在远端 SSH 会话中提供该环境变量。
+
+   ```powershell
+   $env:WECHAT_SSH_HOST="your-ssh-alias"
+   python ctl/wechat_ctl.py status
 
    # 拉取微信二维码至本地:
    python ctl/wechat_ctl.py qr
@@ -209,7 +199,7 @@ nano ~/wechat_bot/config.json
 | `status` | 查询当前微信登录状态、窗口尺寸与最新日志 | `python ctl/wechat_ctl.py status` |
 | `qr` | 拉取远端微信窗口最新画面（用于扫码登录） | `python ctl/wechat_ctl.py qr login.png` |
 | `screen` | 获取 Xvfb 完整桌面 1280x800 截图 | `python ctl/wechat_ctl.py screen screen.png` |
-| `read` | 调用大模型直接审视并结构化提取群聊当前可见文本 | `python ctl/wechat_ctl.py read` |
+| `read` | 查看登录状态和近期记录 | `python ctl/wechat_ctl.py read` |
 | `send` | 手动在群内模拟键盘打字并发送消息 | `python ctl/wechat_ctl.py send "测试消息"` |
 | `click` | 模拟鼠标左键点击指定坐标 `(x, y)` | `python ctl/wechat_ctl.py click 220 180` |
 | `name` | 热更新群内唤醒机器人的关键词列表 | `python ctl/wechat_ctl.py name "bot,小助手,AI"` |
@@ -238,8 +228,9 @@ sudo systemctl restart wechat-bot.service
 ### Q3: 为什么微信里不能用 Markdown 和 LaTeX？
 微信客户端不会将 `**加粗**` 渲染为粗体，而是原样显示丑陋的双星号；对于 LaTeX 公式（如 `$x^2$` 或 `\frac{a}{b}`）同样无法渲染。本项目在底层 `clean_bot_reply` 中实现了专业的纯文本清洗管道，不仅会自动剔除语法标记，还会将数学公式智能转写为符合普通人阅读习惯的纯文本（如 `a/b`, `√(x)`, `≈`）。
 
-### Q4: 如何保证 7x24 小时稳定不掉线？
-`wechat-bot.service` 提供了 `Restart=always` 守护机制；`bot_daemon.py` 会定期检查 Xvfb 虚拟显示与 WeChat 进程状态，如遇异常将自动重新拉起。同时微信原生 Linux 客户端具备长时间保持登录机制。
+### Q4: 进程运行时，怎样确认微信仍可用？
+
+`systemd` 和守护进程负责进程恢复。`status` 中的 `logged_in` 根据窗口尺寸推断，无法证明消息已经送达。必要时用 `qr` 检查窗口，确认微信登录状态和当前会话。
 
 ---
 

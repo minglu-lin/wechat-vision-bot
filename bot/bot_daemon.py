@@ -37,6 +37,11 @@ try:
     from plugins.market_chart import FinancialChartPlugin
     from plugins.image_tools import set_last_webpage_info
     from plugins.base import safe_http_get_bytes, atomic_write_json
+    from plugins.openai_pool import (
+        get_active_openai_keys,
+        handle_openai_http_error,
+        mask_openai_key,
+    )
 except Exception as _pie:
     plugin_manager = None
     register_image_sender = None
@@ -2074,7 +2079,10 @@ def call_routed_llm(provider: str, model_name: str, messages: list, tools: list 
             "User-Agent": "KimiCLI/0.77",
         }
     elif provider in ("openai", "gpt"):
-        api_key = cfg.get("openai_api_key") or cfg.get("gpt_api_key", "")
+        openai_keys = get_active_openai_keys()
+        if not openai_keys:
+            raise RuntimeError("OpenAI API Key 池当前无可用 Key（全部耗尽或处于冷却期）")
+        api_key = openai_keys[0]
         base_url = cfg.get("openai_base_url", "https://api.openai.com/v1/chat/completions")
         headers = {
             "Content-Type": "application/json",
@@ -2141,13 +2149,36 @@ def call_routed_llm(provider: str, model_name: str, messages: list, tools: list 
                 "tools": resp_tools,
                 "reasoning": {"effort": eff},
             }
-            req = urllib.request.Request(
-                resp_url,
-                data=json.dumps(resp_payload).encode("utf-8"),
-                headers=headers,
-            )
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                raw_res = json.loads(r.read().decode("utf-8"))
+            raw_res = None
+            last_oai_err = None
+            for k_idx, cur_oai_key in enumerate(openai_keys):
+                cur_headers = {
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {cur_oai_key}",
+                }
+                req = urllib.request.Request(
+                    resp_url,
+                    data=json.dumps(resp_payload).encode("utf-8"),
+                    headers=cur_headers,
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=timeout) as r:
+                        raw_res = json.loads(r.read().decode("utf-8"))
+                    break
+                except urllib.error.HTTPError as he:
+                    err_body = ""
+                    try:
+                        err_body = he.read().decode("utf-8", "ignore")
+                    except Exception:
+                        pass
+                    err_kind = handle_openai_http_error(cur_oai_key, he.code, err_body)
+                    last_oai_err = RuntimeError(f"OpenAI HTTP {he.code} ({mask_openai_key(cur_oai_key)}): {err_body[:240]}")
+                    if err_kind in ("quota_exhausted", "rate_limited") and (k_idx + 1) < len(openai_keys):
+                        log_msg(f"【OpenAI Key池切换】{mask_openai_key(cur_oai_key)} 触发 {err_kind}，立即无缝切至下一把 Key ({mask_openai_key(openai_keys[k_idx+1])}) 重试 /v1/responses...")
+                        continue
+                    raise last_oai_err
+            if raw_res is None and last_oai_err is not None:
+                raise last_oai_err
             tool_calls = []
             text_parts = []
             for item in raw_res.get("output", []):
@@ -2213,6 +2244,36 @@ def call_routed_llm(provider: str, model_name: str, messages: list, tools: list 
     if tools:
         payload["tools"] = tools
 
+    if provider in ("openai", "gpt"):
+        last_oai_err = None
+        for k_idx, cur_oai_key in enumerate(openai_keys):
+            cur_headers = {
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {cur_oai_key}",
+            }
+            req = urllib.request.Request(
+                base_url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers=cur_headers,
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as r:
+                    return json.loads(r.read().decode("utf-8"))
+            except urllib.error.HTTPError as he:
+                err_body = ""
+                try:
+                    err_body = he.read().decode("utf-8", "ignore")
+                except Exception:
+                    pass
+                err_kind = handle_openai_http_error(cur_oai_key, he.code, err_body)
+                last_oai_err = RuntimeError(f"OpenAI HTTP {he.code} ({mask_openai_key(cur_oai_key)}): {err_body[:240]}")
+                if err_kind in ("quota_exhausted", "rate_limited") and (k_idx + 1) < len(openai_keys):
+                    log_msg(f"【OpenAI Key池切换】{mask_openai_key(cur_oai_key)} 触发 {err_kind}，立即无缝切至下一把 Key ({mask_openai_key(openai_keys[k_idx+1])}) 重试...")
+                    continue
+                raise last_oai_err
+        if last_oai_err is not None:
+            raise last_oai_err
+
     req = urllib.request.Request(
         base_url,
         data=json.dumps(payload).encode("utf-8"),
@@ -2226,15 +2287,11 @@ class TaskModelRouter:
     """
     智能多模型分流路由引擎
     1. Gemini 3.1 Flash Lite (gemini-3.1-flash-lite): X11 微信窗口后台截屏视觉 OCR 感知、消息边界与多模态元素精准提取（自动降级备选 Gemini 4 Hydrogen）
-    2. 主力回答问题五五分流 (50% / 50% 负载均衡):
-       - OpenAI GPT-6.1 Sol (gpt-6.1-sol): 承担 50% 主力问答及全部深度思考推理任务
-       - Gemini 4 Argon (gemini-4-argon): 承担 50% 主力问答、长文阅读与工具查询
-    3. Gemini 4 Hydrogen (gemini-4-hydrogen): 高速多模态理解、显式指定与快速容灾降级通道
-    4. GPT-6.2 Astra (gpt-6.2-astra): 绘画/AI生图/垫图重制改图 (由 generate_ai_image 插件通过 OpenAI Responses API 独占，Gemini 3 Pro Image 兜底)
-    5. Kimi (kimi-for-coding-highspeed): 充裕额度备用容灾通道
+    2. OpenAI GPT-6.2 Astra (gpt-6.2-astra): 统一主力问答、常规多模态看图 (effort=low)、深度思考/编程数理推理 (effort=medium) 以及 AI 生图/垫图改图
+    3. Gemini 4 Argon (gemini-4-argon): 显式指定与 OpenAI 异常/冷却期一级容灾兜底通道
+    4. Gemini 4 Hydrogen (gemini-4-hydrogen): 高速显式指定与二级容灾降级通道
+    5. Kimi (kimi-for-coding-highspeed): 充裕额度三级备用容灾通道
     """
-
-    _rr_counter = 0
 
     DEEP_REASONING_PATTERNS = [
         r'(?:写一段?|编写|实现|手写|设计)(?:个|一个)?(?:代码|程序|脚本|算法|函数|类|模块)',
@@ -2242,7 +2299,7 @@ class TaskModelRouter:
         r'(?:leetcode|动态规划|二叉树|红黑树|快速排序|递归|贪心|图论)',
         r'(?:数学证明|公式推导|求导|微积分|拉格朗日|矩阵|线性代数|特征值|傅里叶|偏微分)',
         r'(?:深度思考|深度分析|底层原理|架构设计|形式化验证|博弈论|深度解读|底层逻辑|推演)',
-        r'(?:gpt|6\.1\s*sol|sol模型)',
+        r'(?:gpt|6\.2\s*astra|astra模型|6\.1\s*sol|sol模型)',
     ]
 
     MULTIMODAL_IMAGE_PATTERNS = [
@@ -2256,8 +2313,8 @@ class TaskModelRouter:
     def route(cls, content: str, quote_info: dict = None, image_info: dict = None, file_info: dict = None, card_info: dict = None) -> dict:
         c = (content or "").strip().lower()
         cfg = load_config()
-        gpt_think_model = cfg.get("gpt_think_model", "gpt-6.1-sol")
-        has_openai_key = bool(cfg.get("openai_api_key") or cfg.get("gpt_api_key"))
+        gpt_think_model = cfg.get("gpt_think_model", "gpt-6.2-astra")
+        has_openai_key = bool(get_active_openai_keys())
 
         has_img = bool(image_info and image_info.get("has_image"))
         has_code_file = False
@@ -2266,13 +2323,7 @@ class TaskModelRouter:
             if f_ext in [".py", ".ts", ".js", ".go", ".rs", ".cpp", ".c", ".java", ".sql"]:
                 has_code_file = True
 
-        is_article_task = bool(
-            (card_info and card_info.get("title")) or
-            (quote_info and any(kw in str(quote_info.get("quoted_content", "")).lower() for kw in ["《", "http", "mp.weixin.qq.com", "🔗", "分享文章卡片"])) or
-            any(kw in c for kw in ["文章", "链接", "公众号", "推文", "卡片", "新闻", "研报"])
-        )
-
-        # 1. 当用户显式点名要求使用 Gemini 4 Hydrogen (Hydro) 时分流至 gemini-4-hydrogen；常规读图/看图交由下方主力旗舰多模态模型 (gpt-6.1-sol / gemini-4-argon) 精读并联动工具！
+        # 1. 当用户显式点名要求使用 Gemini 4 Hydrogen (Hydro) 时分流至 gemini-4-hydrogen；常规读图/看图交由下方主力多模态模型 (gpt-6.2-astra) 精读并联动工具！
         if re.search(r'(?:gemini[-\s]*4?[-\s]*hydro(?:gen)?|4[-\s]*hydro(?:gen)?|(?<![a-z])hydro(?:gen)?\s*模型|(?:用|切|换|走|指定)\s*hydro(?:gen)?(?![a-z]))', c):
             log_msg("【模型分流路由】用户显式指定 -> 分流至 Gemini 4 Hydrogen")
             return {
@@ -2294,7 +2345,7 @@ class TaskModelRouter:
 
         openai_available = has_openai_key and (time.time() >= _openai_cooldown_until)
 
-        # 2. 思考问题：复杂编程/算法/数学证明/深度推理/复杂代码分析 -> 采用 GPT-6.1 Sol 模型
+        # 2. 深度思考：复杂编程/算法/数学证明/深度推理/复杂代码分析 -> 采用 GPT-6.2 Astra (effort=medium)
         if openai_available and ((has_code_file and any(kw in c for kw in ["debug", "排查", "报错", "重构", "优化", "实现", "分析", "为什么", "bug"])) or any(re.search(p, c) for p in cls.DEEP_REASONING_PATTERNS)):
             log_msg(f"【模型分流路由】深度思考/高难度编程/数理逻辑推理 -> 分流至 OpenAI {gpt_think_model} (effort=medium)")
             return {
@@ -2304,33 +2355,32 @@ class TaskModelRouter:
                 "reasoning_effort": "medium",
             }
 
-        # 3. 主力回答与高精度多模态图文理解：五五分流 (50% OpenAI gpt-6.1-sol / 50% Gemini 4 Argon，均具备旗舰视觉+工具联动能力)
+        # 3. 主力日常问答与常规多模态图文理解 -> 统一采用 OpenAI GPT-6.2 Astra (effort=low)
         if openai_available:
-            cls._rr_counter = (cls._rr_counter + 1) % 2
-            if cls._rr_counter == 1 or time.time() < _argon_cooldown_until:
-                tag_mode = "多模态图文+工具联动" if has_img else "主力问答五五分流"
-                log_msg(f"【模型分流路由】{tag_mode} [GPT] -> 分流至 OpenAI {gpt_think_model} (effort=low)")
-                return {
-                    "provider": "openai",
-                    "model": gpt_think_model,
-                    "reason": f"{tag_mode} ({gpt_think_model})",
-                    "reasoning_effort": "low",
-                }
+            tag_mode = "多模态图文+工具联动" if has_img else "主力日常问答"
+            log_msg(f"【模型分流路由】{tag_mode} -> 分流至 OpenAI {gpt_think_model} (effort=low)")
+            return {
+                "provider": "openai",
+                "model": gpt_think_model,
+                "reason": f"{tag_mode} ({gpt_think_model})",
+                "reasoning_effort": "low",
+            }
 
+        # 4. OpenAI 不可用或处于冷却期 -> 自动平滑降级至 Gemini 4 Argon / Hydrogen
         if time.time() < _argon_cooldown_until:
-            log_msg("【模型分流路由】Gemini 4 Argon 处于超时熔断冷却期 -> 自动平滑切至 Gemini 4 Hydrogen")
+            log_msg("【模型分流路由】OpenAI 冷却中且 Gemini 4 Argon 熔断冷却 -> 自动平滑切至 Gemini 4 Hydrogen")
             return {
                 "provider": "gemini",
                 "model": "gemini-4-hydrogen",
-                "reason": "Argon 熔断冷却期分流 (Gemini 4 Hydrogen)",
+                "reason": "OpenAI/Argon 冷却期降级 (Gemini 4 Hydrogen)",
                 "reasoning_effort": None,
             }
 
-        log_msg(f"【模型分流路由】主力问答五五分流 [50% Gemini] -> 分流至 Gemini 4 Argon")
+        log_msg("【模型分流路由】OpenAI 不可用或冷却中 -> 容灾分流至 Gemini 4 Argon")
         return {
             "provider": "gemini",
             "model": "gemini-4-argon",
-            "reason": "主力问答五五分流 (Gemini 4 Argon)",
+            "reason": "OpenAI 不可用容灾兜底 (Gemini 4 Argon)",
             "reasoning_effort": None,
         }
 
@@ -3078,6 +3128,81 @@ def strip_bot_mentions(text: str) -> str:
     return clean_c
 
 
+_recent_tool_audit = []
+_recent_tool_audit_lock = threading.Lock()
+
+
+def _record_tool_audit(asker: str, tool_name: str, args_obj, result_obj):
+    """Store concise metadata of recent tool executions (last 5 within 30m) so follow-up questions about chart symbols/sources can be answered accurately."""
+    try:
+        entry = {
+            "ts": time.time(),
+            "time": datetime.now(TZ_BJ).strftime("%H:%M:%S"),
+            "asker": str(asker or ""),
+            "tool": str(tool_name or ""),
+            "args": args_obj if isinstance(args_obj, (dict, list)) else str(args_obj)[:240],
+        }
+        if isinstance(result_obj, dict):
+            if result_obj.get("type") == "financial_comparison_chart" and result_obj.get("series_stats"):
+                entry["summary"] = [
+                    {
+                        "name": s.get("name"),
+                        "symbol": s.get("symbol"),
+                        "source": s.get("source"),
+                        "range": f"{s.get('anchor_date')}~{s.get('end_date')}",
+                        "start": s.get("start_value"),
+                        "latest": s.get("latest_value"),
+                        "unit": s.get("currency"),
+                        "chg_pct": s.get("period_change_pct"),
+                    }
+                    for s in result_obj.get("series_stats", [])
+                ]
+            elif result_obj.get("type") == "financial_separate_charts" and result_obj.get("charts"):
+                entry["summary"] = [
+                    {
+                        "name": c.get("name"),
+                        "symbol": c.get("symbol"),
+                        "source": c.get("source"),
+                        "start": c.get("start_value"),
+                        "latest": c.get("latest_value"),
+                        "unit": c.get("currency"),
+                        "chg_pct": c.get("period_change_pct"),
+                    }
+                    for c in result_obj.get("charts", [])
+                ]
+            elif result_obj.get("symbol") or result_obj.get("source"):
+                entry["summary"] = {
+                    k: result_obj.get(k)
+                    for k in ("name", "symbol", "source", "currency", "start_value", "latest_value", "period_change_pct", "error")
+                    if result_obj.get(k) is not None
+                }
+            elif result_obj.get("error"):
+                entry["summary"] = {"error": str(result_obj.get("error"))[:180]}
+        with _recent_tool_audit_lock:
+            _recent_tool_audit.append(entry)
+            if len(_recent_tool_audit) > 8:
+                del _recent_tool_audit[:-8]
+    except Exception:
+        pass
+
+
+def _format_recent_tool_audit(max_age_sec: int = 1800, max_items: int = 4) -> str:
+    now_t = time.time()
+    with _recent_tool_audit_lock:
+        items = [e for e in _recent_tool_audit if (now_t - e.get("ts", 0)) <= max_age_sec][-max_items:]
+    if not items:
+        return ""
+    lines = []
+    for e in items:
+        compact = {k: e[k] for k in ("time", "asker", "tool", "args", "summary") if k in e}
+        lines.append("- " + json.dumps(compact, ensure_ascii=False))
+    return (
+        "【本 bot 最近后台工具调用回执记录（仅用于准确回答群友对刚才图表/数据所用代码、参数或数据源的追问；平时闲聊不必主动提及）】:\n"
+        + "\n".join(lines)
+        + "\n\n"
+    )
+
+
 def generate_reply_with_search(sender, content, cfg, recent_history=None, quote_info=None, image_info=None, file_info=None, card_info=None, force_provider=None):
     # 0. Fast-Path Direct Execution (0 Token, <100ms ultra-low latency)
     if plugin_manager:
@@ -3108,6 +3233,25 @@ def generate_reply_with_search(sender, content, cfg, recent_history=None, quote_
 
     now_str = datetime.now(TZ_BJ).strftime("%Y年%m月%d日 %H:%M")
 
+    # 过滤掉同帧或晚于当前提问到达的其他群友插话，以及当前提问本身，避免被后续插话带偏焦点
+    if recent_history:
+        norm_sender = str(sender or "").strip()
+        raw_content_s = (content or "").strip()
+        norm_content_s = strip_bot_mentions(raw_content_s).strip()
+        cut_idx = None
+        for idx in range(len(recent_history) - 1, -1, -1):
+            h = recent_history[idx]
+            if h.get("is_bot"):
+                continue
+            h_sender = str(h.get("sender") or "").strip()
+            h_raw = str(h.get("content") or "").strip()
+            h_norm = strip_bot_mentions(h_raw).strip()
+            if h_sender == norm_sender and (h_raw == raw_content_s or (norm_content_s and h_norm == norm_content_s)):
+                cut_idx = idx
+                break
+        if cut_idx is not None:
+            recent_history = recent_history[:cut_idx]
+
     history_str = ""
     if recent_history:
         lines = [
@@ -3117,16 +3261,28 @@ def generate_reply_with_search(sender, content, cfg, recent_history=None, quote_
         history_str = "【群聊最近上下文记录（供参考理解语境、代词与话题连贯性）】：\n" + "\n".join(lines) + "\n\n"
 
     # Dynamic scene intent detection for length & style control
-    content_lower = content.lower()
+    clean_q_scene = strip_bot_mentions(content or "").strip()
+    content_lower = clean_q_scene.lower()
     is_deep_eval = any(kw in content_lower for kw in [
-        "评价", "分析", "解读", "怎么看", "如何看", "你怎么认为", "深度", "对比", "优缺点", "讲了什么", "研报", "总结", "详细说", "为什么"
+        "评价", "分析", "解读", "怎么看", "如何看", "你怎么认为", "深度", "对比", "优缺点", "讲了什么", "研报", "总结", "详细说", "为什么", "为啥",
+        "加息", "降息", "降准", "通胀", "通缩", "利率", "央行", "美联储", "fed", "cpi", "ppi", "pmi", "gdp", "非农", "宏观", "货币政策", "财政政策",
+        "股市", "大盘", "a股", "美股", "港股", "纳指", "标普", "恒科", "科创", "中证", "半导体", "板块", "估值", "基本面", "暴涨", "暴跌", "大涨", "大跌", "牛市", "熊市", "逻辑", "影响", "预期", "走势", "趋势", "原因"
     ]) or (quote_info and any(kw in str(quote_info.get("quoted_content", "")).lower() for kw in ["《", "http", "mp.weixin.qq.com"])) or bool(file_info)
+
+    is_question_or_judgment = (
+        any(kw in content_lower for kw in [
+            "是不是", "会不会", "要不要", "能不能", "有没有", "该不该", "值不值", "行不行", "对不对", "算不算",
+            "是否", "能否", "如何", "怎么", "什么", "哪些", "多少", "几个", "吗", "么", "呢"
+        ])
+        or "?" in clean_q_scene
+        or "？" in clean_q_scene
+    )
 
     is_factual_lookup = any(kw in content_lower for kw in [
         "推荐", "哪家", "哪里", "买衣服", "商场", "餐馆", "美食", "攀岩", "酒吧", "健身房", "地铁", "路线", "怎么走", "多少钱", "汇率", "天气", "价格", "报错", "怎么解决", "怎么配", "代码"
-    ])
+    ]) or is_question_or_judgment
 
-    is_chat_banter = not is_deep_eval and not is_factual_lookup and len(content.strip()) < 30
+    is_chat_banter = not is_deep_eval and not is_factual_lookup and len(clean_q_scene) < 30
 
     if is_chat_banter:
         scene_guidance = (
@@ -3136,21 +3292,23 @@ def generate_reply_with_search(sender, content, cfg, recent_history=None, quote_
         )
     elif is_deep_eval:
         scene_guidance = (
-            "- 当前对话场景：观点分析/新闻解读/深度提问。\n"
-            "- 回复篇幅：根据分析深度自然展开，说透核心逻辑。\n"
-            "- 表达要点：先给结论和关键依据，再结合真实事实展开分析，观点客观鲜明，有理有据，避免废话。"
+            "- 当前对话场景：观点分析/宏观财经/新闻解读/深度提问。\n"
+            "- 回复篇幅：根据分析深度自然展开（一般3~6句讲透核心逻辑，不敷衍也不过度水字数）。\n"
+            "- 表达要点：先给明确正面结论，再结合最新事实与核心因果链（如市场催化、政策传导机制、关键制约指标）展开拆解，客观直接、有理有据；严禁用一句玩笑梗敷衍跳过正面分析。"
         )
     else:
         scene_guidance = (
-            "- 当前对话场景：信息查询/生活推荐/技术问答。\n"
-            "- 回复篇幅：简明直接，就事论事。\n"
-            "- 表达要点：直接给出推荐结果、核心数据或解决方案与关键理由，不拖泥带水，不用客服客套。"
+            "- 当前对话场景：信息查询/判断问答/生活推荐/技术问答。\n"
+            "- 回复篇幅：简明直接，正面回应问题核心（2~4句说清结论与依据）。\n"
+            "- 表达要点：先给直接答案或判断，再补关键理由与数据，不拖泥带水，不用客服客套，也不回避问题只抖机灵。"
         )
 
+    tool_audit_str = _format_recent_tool_audit()
     system_instruction = (
         f"{sys_prompt}\n"
         f"【当前系统时间】：{now_str}（北京时间）。\n"
         f"{history_str}"
+        f"{tool_audit_str}"
         f"【实时 API 工具调用指引（高优先级）】：\n"
         f"- 系统已接入丰富实时的本地与在线 API 工具库：\n"
         f"  • 查全品类生活地点与商户 (search_local_places)：商场购物、男装/女装买衣服、攀岩馆/健身房/运动场馆、酒吧夜生活、文化场馆/博物馆，返回真实门店名、高德/口碑评分、人均消费预算与详细地址。\n"
@@ -3158,7 +3316,7 @@ def generate_reply_with_search(sender, content, cfg, recent_history=None, quote_
         f"  • 查美食推荐 (search_local_food)：城市与商圈特色餐饮、招牌好店、人均预算与口碑\n"
         f"  • 查地铁与公交路线 (get_transit_route)：城市公共交通与地铁换乘方案、几号线、换乘站点、用时与票价\n"
         f"  • 汇率与加密货币 (get_exchange_rate, get_crypto_price)：实时法币汇率与主流数字货币行情\n"
-        f"  • 全球股票与宏观经济真实数据制图 (generate_financial_chart)：结合 https://buffett.lmlu.de/ 巴菲特价值投资终端与全球行情接口，由本机脚本从真实历史数据直接绘制高清走势图（非AI生图）并发送至微信！支持单标的走势图以及 2~5 支多标的同图叠加对比走势图（传 symbols 数组如 ['上证指数','纳指'] 或逗号分隔，系统自动按共同起点 0% 归一化并对标双轴，股价 1 与 1000 也可同图对比）。支持全球股票（美股/韩股如海力士000660.KS/日股/港股/A股）、指数、黄金原油、汇率、美债收益率、加密货币及中/美 CPI、PPI、PMI、M2、GDP 等指标（支持1月~10年任意跨度）。凡群友要求发走势图、多支同图对比、股价曲线或经济数据图表时，必须优先调用 generate_financial_chart，严禁调用 AI 绘画瞎画假图，也严禁说‘合不到一张图里’或‘一次只能出一个标的’！\n"
+        f"  • 全球股票与宏观经济真实数据制图 (generate_financial_chart)：结合 https://buffett.lmlu.de/ 巴菲特价值投资终端与全球行情接口，由本机脚本从真实历史数据直接绘制高清走势图（非AI生图）并发送至微信！支持单标的走势图以及 2~5 支多标的同图叠加对比走势图（传 symbols 数组如 ['上证指数','纳指'] 或逗号分隔，系统自动按共同起点 0% 归一化并对标双轴，股价 1 与 1000 也可同图对比）。支持全球股票（美股/韩股如海力士000660.KS/日股/港股/A股）、指数、黄金原油、汇率、美债收益率、加密货币及中/美 CPI、PPI、PMI、M2、GDP 等指标（支持1月~10年任意跨度）。凡群友要求发走势图、多支同图对比、股价曲线或经济数据图表时，必须优先调用 generate_financial_chart，严禁调用 AI 绘画瞎画假图，也严禁说‘合不到一张图里’或‘一次只能出一个标的’！但注意：如果群友只是追问或质疑刚才已发出的图（如‘你画的是啥’‘用的什么代码’‘数据源是哪’），严禁再次调用 generate_financial_chart 刷屏重发，必须直接根据上方【最近后台工具调用回执记录】如实回答所用参数、代码与数据源；只有群友明确要求重画时才再次调用！\n"
         f"  • 查IP归属地 (lookup_ip)：公网IP与域名物理位置、ISP运营商\n"
         f"  • 科学计算 (calculate)：数学公式、求幂、函数计算\n"
         f"  • 随机决策与掷骰子 (decision_and_roll)：多选项决策、掷骰子、抛硬币\n"
@@ -3436,6 +3594,7 @@ def generate_reply_with_search(sender, content, cfg, recent_history=None, quote_
         if chart_intent and plugin_manager:
             log_msg(f"【前置数据制图引擎】检测到金融/经济走势图诉求: {chart_intent}，正在拉取真实数据并本机渲染图表...")
             chart_res = plugin_manager.execute_tool("generate_financial_chart", chart_intent)
+            _record_tool_audit(sender, "generate_financial_chart", chart_intent, chart_res)
             if isinstance(chart_res, dict) and not chart_res.get("error"):
                 log_msg(f"【前置数据制图引擎】成功渲染并发送 {chart_res.get('name')} ({chart_res.get('symbol')}) 走势图！")
                 image_info = None
@@ -3447,7 +3606,7 @@ def generate_reply_with_search(sender, content, cfg, recent_history=None, quote_
                     route_effort = rerouted.get("reasoning_effort")
                 if chart_res.get("type") == "financial_comparison_chart":
                     user_query += (
-                        f"\n\n【系统已通过本机真实数据脚本将多标的同图对标走势图直接绘制并发送到了微信群聊窗口中】（共同起点 0% 归一化对标轴已自动对齐，零AI生图，数据100%真实）：\n"
+                        f"\n\n【系统已通过本机真实数据脚本将多标的同图对标走势图直接绘制并发送到了微信群聊窗口中】（已按区间中位数 0% 线性对标轴自然对齐，避免首日锚定拉扯；顶部卡片与下方数据同时保留真实期初至期末累计涨跌幅，零AI生图，数据100%真实）：\n"
                         f"{json.dumps(chart_res, ensure_ascii=False, indent=2)}\n"
                         f"【回答要求】：同图对比走势图已经发在群里了！请直接结合上方各标的在共同对标区间内的真实起止点位、累计涨跌幅、强弱剪刀差（spread_pct）与阶段强弱节奏，用 2~4 句精炼自然的文字做对比解读，严禁说‘合不到一张图里’或‘发不了图’！\n"
                     )
@@ -3522,13 +3681,14 @@ def generate_reply_with_search(sender, content, cfg, recent_history=None, quote_
                 "谁", "什么事", "事迹", "是谁", "什么人", "哪位", "新闻", "最新", "最近", "怎么回事", "出了什么",
                 "为什么", "为啥", "哪家", "哪里", "多少钱", "价格", "定价", "对比", "行情", "汇率", "百科", "历史", "事件",
                 "真假", "真的吗", "搜", "查", "名人", "教授", "大学", "博士", "法院", "判决", "公司",
-                "发生", "结局", "评测", "推荐", "区别", "哪年", "什么时候", "什么梗", "来历", "出处", "死", "去世"
+                "发生", "结局", "评测", "推荐", "区别", "哪年", "什么时候", "什么梗", "来历", "出处", "死", "去世",
+                "加息", "降息", "降准", "央行", "美联储", "通胀", "非农", "大涨", "大跌", "暴涨", "暴跌", "跳水", "涨停", "跌停", "利率", "政策", "财报", "业绩"
             ]
             expand_followup_kws = ["展开", "细说", "详细", "具体", "多说", "深入", "再查", "深挖", "更多细节", "详细讲"]
-            deictic_pronouns = ["这个", "这条", "这则", "上面", "刚才", "那篇", "这篇", "那个", "此事", "这事", "这消息", "真的假的"]
+            deictic_pronouns = ["这个", "这条", "这则", "上面", "刚才", "那篇", "这篇", "那个", "此事", "这事", "这消息", "真的假的", "那是不是", "那会", "那岂不是", "这波", "这样"]
             quoted_text_clean = str((quote_info or {}).get("quoted_content", "")).strip()
             is_expand_with_quote = bool(quoted_text_clean and any(kw in clean_q for kw in expand_followup_kws))
-            has_deictic = any(dp in clean_q for dp in deictic_pronouns)
+            has_deictic = any(dp in clean_q for dp in deictic_pronouns) or clean_q.startswith(("那", "这"))
             if plugin_manager and (is_meta_search_cmd or (len(clean_q) >= 4 and any(kw in clean_q for kw in search_intent_kws)) or is_expand_with_quote):
                 search_query_str = clean_q
                 context_topic = ""
@@ -3549,8 +3709,12 @@ def generate_reply_with_search(sender, content, cfg, recent_history=None, quote_
                         if mh:
                             context_topic = mh.group(1).strip()[:55]
                             break
+                        # 跳过纯图片/截图/文件 OCR 视觉描述占位记录，避免把“代码逻辑截图...”拼进搜索词
+                        if re.match(r'^(?:\[发送文件|\[图片|\[附图|.*?(?:截图|照片|图片|表情包)[，,：:])', hc):
+                            continue
                         hc_clean = re.sub(r'^\[(?:附图|引用|分享文章卡片|文件)[^\]]*\]\s*', '', hc).strip()
-                        if len(hc_clean) >= 3:
+                        # 跳过仅1~3字的感叹词（如“夸张”“牛逼”“离谱”），继续向上找带实体的上下文句
+                        if len(hc_clean) >= 4:
                             context_topic = re.split(r'[。！？\n]', hc_clean)[0][:55].strip()
                             break
 
@@ -3662,6 +3826,7 @@ def generate_reply_with_search(sender, content, cfg, recent_history=None, quote_
                         tool_res = plugin_manager.execute_tool(fn_name, fn_args)
                     else:
                         tool_res = {"error": "Plugin manager not loaded"}
+                    _record_tool_audit(sender, fn_name, fn_args, tool_res)
                     res_str = json.dumps(tool_res, ensure_ascii=False) if isinstance(tool_res, (dict, list)) else str(tool_res)
                     log_msg(f"API 插件返回结果 ({fn_name}): {res_str[:140]}")
                     collected_tool_outputs.append(f"[{fn_name}({fn_args})]: {res_str}")
@@ -3729,7 +3894,7 @@ def generate_reply_with_search(sender, content, cfg, recent_history=None, quote_
                     elif is_high_risk:
                         final_reply = "这题涉及敏感词直接发会被夹，便签柜暂时连接超时，稍后再试下。"
                 break
-            # 如果 OpenAI (gpt-6.1-sol) 返回空内容，自动切换 Gemini 4 Argon 兜底
+            # 如果 OpenAI (gpt-6.2-astra) 返回空内容，自动切换 Gemini 4 Argon 兜底
             if provider in ("openai", "gpt"):
                 log_msg(f"OpenAI ({target_model}) 返回空内容，自动切换备用 Gemini 4 Argon 直接生成回答...")
                 provider = "gemini"
@@ -3776,9 +3941,9 @@ def generate_reply_with_search(sender, content, cfg, recent_history=None, quote_
                 continue
         except Exception as e:
             log_msg(f"模型 [{provider}/{target_model}] 请求异常 (第 {loop_idx+1} 轮): {e}")
-            # 容灾自动分流降级：如果 OpenAI (gpt-6.1-sol) 异常，记录短时 429 冷却并无缝切换至 Gemini 4 Argon
+            # 容灾自动分流降级：如果 OpenAI (gpt-6.2-astra) 异常，记录短时 429 冷却并无缝切换至 Gemini 4 Argon
             if provider in ("openai", "gpt"):
-                if any(code_s in str(e) for code_s in ("429", "401", "402", "403")):
+                if any(code_s in str(e) for code_s in ("429", "401", "402", "403", "无可用 Key")) and not get_active_openai_keys():
                     _openai_cooldown_until = time.time() + 90
                 log_msg(f"OpenAI ({target_model}) 异常，重置上下文并切换至 Gemini 4 Argon 继续重试...")
                 provider = "gemini"

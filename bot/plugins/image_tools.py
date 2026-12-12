@@ -341,38 +341,61 @@ class GenerateImagePlugin(BasePlugin):
 
         def _try_openai():
             nonlocal gen_success, used_model
-            if gen_success or not openai_key:
+            if gen_success:
+                return
+            try:
+                from .openai_pool import get_active_openai_keys, handle_openai_http_error
+                oai_keys = get_active_openai_keys()
+            except Exception:
+                oai_keys = [openai_key] if openai_key else []
+                handle_openai_http_error = None
+            if not oai_keys:
                 return
             responses_url = _resolve_openai_responses_url(cfg)
             target_openai_model = img_model if is_openai_primary else "gpt-6.2-astra"
-            try:
-                if target_openai_model.lower().startswith("gpt-image-") and not ref_b64:
-                    raw = _generate_via_openai_images_api(
-                        openai_key,
-                        responses_url,
-                        target_openai_model,
-                        p,
-                        aspect_ratio=aspect_ratio,
-                        timeout=60,
-                    )
-                else:
-                    # gpt-6.2-astra (and img2img remixes) run via /v1/responses + image_generation tool
-                    resp_model = "gpt-6.2-astra" if target_openai_model.lower().startswith("gpt-image-") else target_openai_model
-                    raw = _generate_via_openai_responses(
-                        openai_key,
-                        responses_url,
-                        resp_model,
-                        p,
-                        aspect_ratio=aspect_ratio,
-                        ref_b64=ref_b64,
-                        timeout=65,
-                    )
-                if raw:
-                    Image.open(io.BytesIO(raw)).convert("RGB").save(local_png, "PNG")
-                    gen_success = True
-                    used_model = target_openai_model
-            except Exception:
-                pass
+            for cur_k in oai_keys:
+                if gen_success:
+                    break
+                try:
+                    if target_openai_model.lower().startswith("gpt-image-") and not ref_b64:
+                        raw = _generate_via_openai_images_api(
+                            cur_k,
+                            responses_url,
+                            target_openai_model,
+                            p,
+                            aspect_ratio=aspect_ratio,
+                            timeout=60,
+                        )
+                    else:
+                        # gpt-6.2-astra (and img2img remixes) run via /v1/responses + image_generation tool
+                        resp_model = "gpt-6.2-astra" if target_openai_model.lower().startswith("gpt-image-") else target_openai_model
+                        raw = _generate_via_openai_responses(
+                            cur_k,
+                            responses_url,
+                            resp_model,
+                            p,
+                            aspect_ratio=aspect_ratio,
+                            ref_b64=ref_b64,
+                            timeout=65,
+                        )
+                    if raw:
+                        Image.open(io.BytesIO(raw)).convert("RGB").save(local_png, "PNG")
+                        gen_success = True
+                        used_model = target_openai_model
+                        break
+                except urllib.error.HTTPError as he:
+                    err_body = ""
+                    try:
+                        err_body = he.read().decode("utf-8", "ignore")
+                    except Exception:
+                        pass
+                    if handle_openai_http_error:
+                        kind = handle_openai_http_error(cur_k, he.code, err_body)
+                        if kind in ("quota_exhausted", "rate_limited"):
+                            continue
+                    break
+                except Exception:
+                    break
 
         def _try_gemini():
             nonlocal gen_success, used_model

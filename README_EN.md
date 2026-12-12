@@ -3,35 +3,37 @@
 [![Python 3.9+](https://img.shields.io/badge/python-3.9+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![WeChat Linux 4.x](https://img.shields.io/badge/WeChat-Linux%204.x-green.svg)](https://linux.weixin.qq.com/)
-[![Powered by Kimi](https://img.shields.io/badge/LLM-Moonshot%20Kimi%20Vision-purple.svg)](https://kimi.moonshot.cn/)
+[中文](README.md)
 
-An autonomous, 24/7 intelligent WeChat group chat bot built on **official native Linux WeChat 4.x** and **multimodal vision AI (Moonshot Kimi Vision)**.
+The bot runs the official Linux WeChat 4.x client on a headless x86_64 or ARM64 host. It reads chat windows through Xvfb and X11, then sends replies using the clipboard and keyboard.
 
-**Zero reverse-engineering, zero binary hooks, zero memory injection.** Runs inside a headless virtual display (`Xvfb`) on any Linux VPS (ARM64 or x86_64). Reads chat messages, images, and quotes with AI vision, and types replies using native OS-level keyboard/mouse input—behaving indistinguishably from a real human sitting in front of a computer screen.
+## Models and tools
 
----
+The [router](bot/bot_daemon.py) selects a model for each task based on key availability and cooldowns. The identifiers below reflect this revision. Your provider and account determine which models are available.
 
-## 🌟 Key Features
+| Task | Routing | Configuration |
+|---|---|---|
+| Screen OCR | Gemini `gemini-3.1-flash-lite`, with `gemini-4-hydrogen` as a fallback | `ocr_provider`, `ocr_model` |
+| Chat, image understanding and reasoning | When an OpenAI key is available, `gpt-6.2-astra` handles routine tasks at low effort and complex tasks at medium effort | `gpt_think_model` |
+| Explicit requests and failover | Users can request `gemini-4-argon` or `gemini-4-hydrogen`. If OpenAI is unavailable, the router tries Argon or switches to Hydrogen during Argon cooldown. Some errors trigger `kimi-for-coding-highspeed` | `gemini_api_key`, `kimi_api_key` |
+| Image generation and editing | The [image plugin](bot/plugins/image_tools.py) defaults to `gpt-6.2-astra` and may retry through Gemini image models and Pollinations | `image_model` |
 
-- 🛡️ **Zero Ban Risk (Zero-Hook Architecture)**  
-  Traditional WeChat bots relying on iPad/Mac protocol reverse-engineering or DLL injection are heavily penalized by Tencent's anti-cheat systems. This project runs the **official Linux WeChat client** unmodified inside Xvfb.
-- 👁️ **Multimodal Visual Screen Parsing**  
-  Directly perceives the chat window using multimodal vision LLMs. Automatically parses sender nicknames, speech bubbles, incoming vs. outgoing messages, and `@` mentions.
+Changing `model` alone does not override the task routes. Screenshots, chat content and image prompts may reach external providers, including fallbacks. Inform participants and review how each provider handles data before enabling the bot.
+
+## Chat features
+
 - 📌 **WeChat Quote & Image OCR Recognition**  
   Understands native WeChat quotations (`「User: ...」`) and extracts referenced search results, code errors, charts, and photos using AI vision OCR.
 - 🔗 **Automatic Web Link Fetching & Text Parsing (Link Reader)**  
   Automatically extracts HTTP/HTTPS URLs from messages or quotes, strips HTML noise/scripts, and parses article titles and full text (up to 3,500 characters) directly into the LLM context for in-depth analysis and summarization.
-- 📰 **WeChat Article Card Resolution (Full-Text Retrieval)**  
-  Vision model detects WeChat rich card shares, article headlines, and news sources (e.g., Dahe Daily, The Paper, Zhihu). When asked to evaluate or summarize, the bot automatically searches and retrieves the complete news reporting and legal facts instead of speculating from a truncated title.
+- **Article cards and web search**
+  The bot can combine card titles and links from chat history with `web_search` results and read page text through `read_webpage`.
 - ⏱️ **30-Second Follow-Up Window & Anti-Spam Gate**  
   Supports natural multi-turn conversations without repeatedly typing `@bot` (e.g. "look up X again", "why is that?"). Features strict anti-spam filtering: trivial reactions (👍, ?, "ok", "got it") and 3rd-person chatter ("no need to add bot") are silently memorized without spamming replies; batching guarantees at most one single reply per frame update.
-- 🔌 **Modular API Library & Dual-Track Plugin Architecture**  
-  Inspired by mature chatbot frameworks (NoneBot2, AstrBot, CoW), featuring a hybrid dual-track execution model:
-  1. **Fast-Path Direct Execution (<100ms / 0 Token)**: Deterministic commands (e.g. `bot roll dice`, `bot lookup ip 8.8.8.8`, `bot 100 USD in CNY`, `bot calc 1024*768`, `bot choose between A and B`) match regex directly to invoke APIs in milliseconds with zero LLM overhead.
-  2. **Autonomous LLM Function Calling**: For complex, conversational requests (e.g. "what's the 14-day weather in Beijing and is it good for hiking with seniors?"), automatically exposes `get_weather`, `get_exchange_rate`, `get_crypto_price`, `lookup_ip`, `calculate`, and `decision_and_roll` as OpenAI-compatible tools. The LLM extracts parameters, fetches real-time data, and synthesizes answers naturally.
-  3. **Extensible**: Drop a single `.py` file into `bot/plugins/` to plug in any custom API.
-- 🌐 **Real-time Web Search**  
-  Integrated with Moonshot Kimi native `$web_search` engine to fetch live stock prices, news, facts, and public data on the fly.
+- **16 tools and two ways to call them**
+  Simple calculations and dice rolls can go straight to a plugin. For more complex requests the model can call tools for weather, currency, markets, search, maps and images. Register new tools in [PluginManager](bot/plugins/__init__.py).
+- **Financial charts and sources**
+  The [chart plugin](bot/plugins/market_chart.py) renders historical data as a single chart, separate charts or an overlay of two to five assets. Recent tool arguments and result summaries stay in memory for follow-up questions about data sources.
 - 🧹 **Plain-Text & LaTeX Sanitizer**  
   WeChat does not render Markdown or LaTeX math formulas. The built-in pipeline converts LaTeX formulas into clean, readable text (`\frac{a}{b} -> a/b`, `\sqrt{x} -> √(x)`, `\approx -> ≈`) and strips Markdown bold/header artifacts.
 - 🧠 **Persistent SQLite Dialogue Memory**  
@@ -60,14 +62,21 @@ Install official Linux WeChat 4.x package:
 - **Ubuntu/Debian**: `sudo dpkg -i wechat-linux-*.deb`
 - **RHEL/CentOS/Oracle Linux**: `sudo rpm -ivh wechat-linux-*.rpm`
 
-### 2. Configure API Key
+### 2. Configure credentials and chat settings
 
-Copy `config.example.json` to `~/wechat_bot/config.json`:
+On first installation the deploy script creates `~/wechat_bot/config.json` from [config.example.json](config.example.json). It preserves existing settings. Edit the file as the service user.
+
+The [image plugin](bot/plugins/image_tools.py) checks `/home/opc/wechat_bot/config.json` first, then looks two levels above the plugin directory. For other installation paths, verify that the plugin and daemon read the same file.
+
 ```bash
-cp config.example.json ~/wechat_bot/config.json
+chmod 600 ~/wechat_bot/config.json
 nano ~/wechat_bot/config.json
 ```
-Enter your `kimi_api_key` and customize `bot_names` and `system_prompt`.
+
+1. Replace `admin_password` and set `focus_chat`, `admin_users`, `bot_names` and `system_prompt`. If `auto_switch_private` is enabled, an empty admin list allows every private sender.
+2. Set `gemini_api_key` for screen OCR and `openai_api_key` for chat and images. Use a separate `kimi_api_key` for Kimi failover. Both Gemini and Kimi can fall back to the legacy `api_key` field, so prefer provider-specific fields.
+3. For multiple OpenAI keys, list them in priority order under `openai_api_keys`. Entries can be strings or objects with `key`, `label` and `reset_day`. Start with an empty single-key field to avoid prepending an old key. The [pool](bot/plugins/openai_pool.py) writes the primary key and reset state back to the file. Rate limits cause a short cooldown. Exhausted keys become eligible at midnight UTC+8 on their monthly reset day.
+4. Set `serper_api_key` or `serper_api_keys` for search and `amap_api_key` for maps. The template disables `box_sync_sensitive`. Keep real credentials, chat databases, screenshots and logs out of Git.
 
 ### 3. Start Service & QR Code Login
 
@@ -76,11 +85,14 @@ Start the daemon:
 sudo systemctl start wechat-bot.service
 ```
 
-On your local computer, fetch the login QR code:
+The CLI uses SSH to access `127.0.0.1:18890` on the server. The remote process reads `BOT_ADMIN_PASSWORD` first, then checks `/home/opc/wechat_bot/config.json`. For other installation paths, supply the variable in the remote SSH environment.
+
 ```bash
+export WECHAT_SSH_HOST=your-ssh-alias
+python ctl/wechat_ctl.py status
 python ctl/wechat_ctl.py qr
 ```
-Open `wechat_latest.png` and scan it with your WeChat mobile app to log in!
+Open `wechat_latest.png` and scan the QR code with WeChat on your phone. The `logged_in` flag is inferred from window dimensions. Check the window if the session looks stale.
 
 ---
 
@@ -90,9 +102,9 @@ Open `wechat_latest.png` and scan it with your WeChat mobile app to log in!
 python ctl/wechat_ctl.py status              # Check daemon status & logs
 python ctl/wechat_ctl.py qr [path]           # Fetch latest login QR code
 python ctl/wechat_ctl.py screen [path]       # Capture full 1280x800 desktop
-python ctl/wechat_ctl.py read                # Vision read visible chat
+python ctl/wechat_ctl.py read                # Check status and recent messages
 python ctl/wechat_ctl.py send "Hello world"  # Type & send text
-python ctl/wechat_ctl.py name "bot,assistant"# Update trigger names
+python ctl/wechat_ctl.py name "bot,assistant" # Update trigger names
 python ctl/wechat_ctl.py prompt "New prompt" # Update System Prompt
 python ctl/wechat_ctl.py history             # View SQLite chat memory
 ```

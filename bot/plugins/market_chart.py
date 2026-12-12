@@ -14,6 +14,7 @@ and dispatches the PNG directly into WeChat via X11 clipboard.
 import io
 import json
 import math
+import statistics
 import os
 import re
 import time
@@ -135,8 +136,12 @@ GLOBAL_ASSET_ALIASES: Dict[str, Tuple[str, str]] = {
     "a股": ("000001.SS", "上证综合指数"),
     "沪深300": ("000300.SS", "沪深 300 指数"),
     "中证500": ("000905.SS", "中证 500 指数"),
+    "zz500": ("000905.SS", "中证 500 指数"),
+    "csi500": ("000905.SS", "中证 500 指数"),
     "中证1000": ("000852.SS", "中证 1000 指数"),
+    "zz1000": ("000852.SS", "中证 1000 指数"),
     "科创50": ("000688.SS", "科创 50 指数"),
+    "科创100": ("000698.SS", "科创 100 指数"),
     "科创板": ("000688.SS", "科创 50 指数"),
     "北证50": ("899050.BJ", "北证 50 指数"),
     "深证成指": ("399001.SZ", "深证成指"),
@@ -543,31 +548,62 @@ class MarketChartDataEngine:
                     final_name = "恒生科技 ETF (3033.HK)"
                     source_label = "Yahoo Finance"
         else:
-            yf_res = cls.fetch_yahoo_chart(yf_sym, yf_range=yf_range, yf_interval=yf_interval)
-            cn_idx_syms = {"000001.SS", "000300.SS", "000905.SS", "000852.SS", "000688.SS", "399001.SZ", "399006.SZ", "899050.BJ"}
-            if yf_res and len(yf_res.get("bars") or []) >= 2:
-                bars = yf_res["bars"]
-                if yf_sym in ("^TNX", "^TYX"):
-                    currency = "%"
-                elif yf_sym.startswith("^") or yf_sym in cn_idx_syms or yf_sym == "DX-Y.NYB":
+            cn_idx_direct_map = {
+                "000001.SS": ("sh000001", "1.000001", "上证综合指数"),
+                "000300.SS": ("sh000300", "1.000300", "沪深 300 指数"),
+                "000905.SS": ("sh000905", "1.000905", "中证 500 指数"),
+                "000852.SS": ("sh000852", "1.000852", "中证 1000 指数"),
+                "000688.SS": ("sh000688", "1.000688", "科创 50 指数"),
+                "000698.SS": ("sh000698", "1.000698", "科创 100 指数"),
+                "399001.SZ": ("sz399001", "0.399001", "深证成指"),
+                "399006.SZ": ("sz399006", "0.399006", "创业板指"),
+                "899050.BJ": ("bj899050", "0.899050", "北证 50 指数"),
+            }
+            yf_upper = (yf_sym or "").upper()
+            if yf_upper in cn_idx_direct_map:
+                # Directly fetch true A-share index points from Tencent/EastMoney (Yahoo frequently returns 1-bar or broken data for CN indices,
+                # and stripping .SS would erroneously collide 000905.SS with SZ stock sz000905!)
+                idx_kcode, idx_secid, idx_def_name = cn_idx_direct_map[yf_upper]
+                limit_n = 1500 if slice_days is None else min(1500, max(120, int(slice_days * 0.85)))
+                kl = StockDataEngine.fetch_klines(idx_kcode, idx_secid, "cn_index", limit=limit_n)
+                if kl and len(kl) >= 2:
+                    bars = kl
                     currency = "点"
+                    final_name = final_name or idx_def_name
+                    source_label = f"Tencent / EastMoney Quote ({idx_kcode})"
                 else:
-                    currency = yf_res.get("currency") or ""
-                final_name = final_name or yf_res.get("name") or yf_sym
-                source_label = "Buffett Terminal + Yahoo Finance" if bt_data else "Yahoo Finance"
+                    yf_res = cls.fetch_yahoo_chart(yf_sym, yf_range=yf_range, yf_interval=yf_interval)
+                    if yf_res and len(yf_res.get("bars") or []) >= 2:
+                        bars = yf_res["bars"]
+                        currency = "点"
+                        final_name = final_name or yf_res.get("name") or idx_def_name
+                        source_label = "Yahoo Finance"
             else:
-                if mkt_type == "unknown":
-                    q_norm_in = re.sub(r'\.(?:SS|SZ|BJ)$', '', yf_sym or raw_q, flags=re.IGNORECASE)
-                    clean_code, mkt_type, _, kline_code, secid = StockDataEngine.normalize_symbol(q_norm_in)
-                if mkt_type != "unknown" and kline_code:
-                    # Fallback to Tencent / EastMoney K-lines for CN indices / A-shares / HK / BJ-shares
-                    limit_n = min(1500, max(60, int((slice_days or 365) * 0.75)))
-                    kl = StockDataEngine.fetch_klines(kline_code, secid, mkt_type, limit=limit_n)
-                    if kl:
-                        bars = kl
-                        currency = "点" if "index" in mkt_type else ("CNY" if mkt_type == "a_share" else ("HKD" if "hk" in mkt_type else "USD"))
-                        final_name = final_name or disp_name or clean_code
-                        source_label = "Tencent / EastMoney Quote"
+                yf_res = cls.fetch_yahoo_chart(yf_sym, yf_range=yf_range, yf_interval=yf_interval)
+                if yf_res and len(yf_res.get("bars") or []) >= 2:
+                    bars = yf_res["bars"]
+                    if yf_sym in ("^TNX", "^TYX"):
+                        currency = "%"
+                    elif yf_sym.startswith("^") or yf_sym == "DX-Y.NYB":
+                        currency = "点"
+                    else:
+                        currency = yf_res.get("currency") or ""
+                    final_name = final_name or yf_res.get("name") or yf_sym
+                    source_label = "Buffett Terminal + Yahoo Finance" if bt_data else "Yahoo Finance"
+                else:
+                    if mkt_type == "unknown":
+                        # Preserve .SS/.SZ/.BJ suffix so SH codes (e.g. 000xxx.SS) never collide with SZ A-shares!
+                        q_norm_in = (yf_sym or raw_q).strip()
+                        clean_code, mkt_type, _, kline_code, secid = StockDataEngine.normalize_symbol(q_norm_in)
+                    if mkt_type != "unknown" and kline_code:
+                        # Fallback to Tencent / EastMoney K-lines for CN indices / A-shares / HK / BJ-shares
+                        limit_n = min(1500, max(60, int((slice_days or 365) * 0.75)))
+                        kl = StockDataEngine.fetch_klines(kline_code, secid, mkt_type, limit=limit_n)
+                        if kl:
+                            bars = kl
+                            currency = "点" if "index" in mkt_type else ("CNY" if mkt_type == "a_share" else ("HKD" if "hk" in mkt_type else "USD"))
+                            final_name = final_name or disp_name or clean_code
+                            source_label = f"Tencent / EastMoney Quote ({kline_code})"
         return bars, currency, final_name, source_label, bt_data
 
     @classmethod
@@ -1258,21 +1294,100 @@ class BuffettChartRenderer:
         except Exception:
             return None
 
+    @staticmethod
+    def _compute_nice_y_ticks(raw_lo: float, raw_hi: float, clamp_min: Optional[float] = None) -> Tuple[float, float, float, int, List[float]]:
+        """
+        Compute clean human-friendly major Y ticks (always including 0.0) and minor subdivisions.
+        Returns (r_min, r_max, major_step, minor_divs, major_ticks).
+        """
+        lo = min(0.0, float(raw_lo))
+        hi = max(0.0, float(raw_hi))
+        raw_span = max(2.0, hi - lo)
+        # Add gentle breathing margin before snapping to clean step boundaries
+        pad_lo = lo - raw_span * 0.06
+        pad_hi = hi + raw_span * 0.08
+        if clamp_min is not None:
+            pad_lo = max(clamp_min, pad_lo)
+
+        candidates = [
+            0.5, 1.0, 2.0, 2.5, 5.0,
+            10.0, 15.0, 20.0, 25.0, 30.0, 40.0, 50.0,
+            75.0, 100.0, 150.0, 200.0, 250.0, 500.0, 1000.0, 2000.0, 5000.0,
+        ]
+        chosen_step = candidates[-1]
+        best_score = 1e9
+        for st in candidates:
+            n_neg = int(math.ceil(max(0.0, -pad_lo) / st))
+            n_pos = int(math.ceil(max(0.0, pad_hi) / st))
+            n_int = n_neg + n_pos  # number of intervals
+            if 5 <= n_int <= 9:
+                # Prefer 6~8 intervals with clean steps (10/20/25/50 favored slightly)
+                target_pen = abs(n_int - 7.0)
+                if st in (15.0, 30.0, 40.0, 75.0, 150.0):
+                    target_pen += 0.6
+                if target_pen < best_score:
+                    best_score = target_pen
+                    chosen_step = st
+
+        if best_score >= 1e8:
+            rough = max(0.5, (pad_hi - pad_lo) / 7.0)
+            chosen_step = min(candidates, key=lambda s: abs(s - rough))
+
+        n_neg = int(math.ceil(max(0.0, -pad_lo) / chosen_step))
+        n_pos = int(math.ceil(max(0.0, pad_hi) / chosen_step))
+        r_min = -n_neg * chosen_step
+        if clamp_min is not None and r_min < clamp_min:
+            # Keep clean grid without exceeding physical clamp
+            n_neg = int(math.floor(max(0.0, -clamp_min) / chosen_step))
+            r_min = -n_neg * chosen_step
+        r_max = n_pos * chosen_step
+        if r_max - r_min < chosen_step:
+            r_max = r_min + chosen_step
+
+        major_ticks = [round(r_min + i * chosen_step, 6) for i in range(int(round((r_max - r_min) / chosen_step)) + 1)]
+        # Choose clean minor subdivisions per major interval
+        if chosen_step in (5.0, 25.0, 50.0, 250.0, 500.0):
+            minor_divs = 5
+        elif chosen_step in (20.0, 40.0, 100.0, 200.0, 2.0, 1000.0):
+            minor_divs = 4
+        elif chosen_step in (10.0, 1.0):
+            minor_divs = 2
+        elif chosen_step in (15.0, 30.0, 75.0, 150.0):
+            minor_divs = 3
+        else:
+            minor_divs = 2
+
+        return r_min, r_max, chosen_step, minor_divs, major_ticks
+
+    @staticmethod
+    def _fmt_pct_tick(val: float, step: float, is_pct: bool = True) -> str:
+        suf = "%" if is_pct else ""
+        if abs(val) < 1e-6:
+            return f"0{suf}"
+        if abs(step - round(step)) < 1e-6 and abs(val - round(val)) < 1e-6:
+            return f"{int(round(val)):+d}{suf}"
+        return f"{val:+.1f}{suf}"
+
     @classmethod
     def render_comparison(
         cls,
         series_list: List[Dict[str, Any]],
         period_label: str,
         out_path: str,
+        align_mode: str = "median",
     ) -> Dict[str, Any]:
         """
         Render 2~5 assets on a single aligned canvas:
-        - Common start date t_0 anchored at 0.00% baseline so prices of 1 and 1000 align cleanly.
+        - Default (`align_mode="median"`): Linear Median-Centered Alignment (each curve's in-window median anchored at 0%)
+          to avoid single-day anchor bias and keep curves naturally close while preserving true volatility ratios.
+        - Optional (`align_mode="origin"`): Common start date t_0 anchored at 0% baseline.
+        - Clean nice major Y ticks (always including 0%) + crisp minor tick marks & faint sub-gridlines.
         - N == 2 (positive prices): Proportional-locked Dual Y-Axis (Left = Asset 1 real price, Right = Asset 2 real price).
-        - N >= 3 (or rate diff): Unified cumulative % Y-Axis + collision-free right callout pills with real prices.
+        - N >= 3 (or rate diff): Unified % deviation Y-Axis + collision-free right callout pills.
         """
         S = 2
         W, H = 1280 * S, 860 * S
+        use_median_align = (str(align_mode or "median").lower() != "origin")
 
         prepped: List[Dict[str, Any]] = []
         for idx, item in enumerate(series_list[:5]):
@@ -1351,29 +1466,36 @@ class BuffettChartRenderer:
             s["last_date"] = active[-1][1]
             s["high_val"] = max(p[2] for p in active)
             s["low_val"] = min(p[2] for p in active)
+            s["med_val"] = float(statistics.median([p[2] for p in active]))
             s["max_dd_pct"] = max_dd
             s["active"] = active
 
         use_pct_rebase = (
-            all(s["base_val"] > 1e-9 and min(p[2] for p in s["active"]) > 0 for s in prepped)
+            all(s["base_val"] > 1e-9 and s["med_val"] > 1e-9 and min(p[2] for p in s["active"]) > 0 for s in prepped)
             and not any(s["raw"].get("is_macro") and s["currency"] == "%" for s in prepped)
         )
 
         for s in prepped:
             b0 = s["base_val"]
+            ref_val = s["med_val"] if use_median_align else b0
+            s["ref_val"] = ref_val
             rel_pts: List[Tuple[int, str, float, float]] = []
             for d_ord, d_str, cv in s["active"]:
-                rv = ((cv - b0) / b0 * 100.0) if use_pct_rebase else (cv - b0)
+                rv = ((cv - ref_val) / ref_val * 100.0) if use_pct_rebase else (cv - ref_val)
                 rel_pts.append((d_ord, d_str, cv, rv))
             s["rel_pts"] = rel_pts
-            s["ret_val"] = rel_pts[-1][3]
+            # True period cumulative return (start -> latest) for KPI cards & leader/laggard stats
+            s["ret_val"] = ((s["last_val"] - b0) / b0 * 100.0) if use_pct_rebase else (s["last_val"] - b0)
+            s["end_dev_val"] = rel_pts[-1][3]
 
         is_dual_axis = (len(prepped) == 2 and use_pct_rebase)
-        alignment_mode = (
-            "proportional_dual_axis"
-            if is_dual_axis
-            else ("rebased_pct_axis" if use_pct_rebase else "rebased_diff_axis")
-        )
+        if is_dual_axis:
+            alignment_mode = "proportional_dual_axis_median" if use_median_align else "proportional_dual_axis"
+        else:
+            if use_median_align:
+                alignment_mode = "median_linear_pct_axis" if use_pct_rebase else "median_linear_diff_axis"
+            else:
+                alignment_mode = "rebased_pct_axis" if use_pct_rebase else "rebased_diff_axis"
 
         # Canvas & Fonts
         bg_img = Image.new("RGBA", (W, H), (6, 10, 18, 255))
@@ -1407,14 +1529,17 @@ class BuffettChartRenderer:
             joined_names = joined_names[:33] + "…"
         draw.text((pad_x, y_hdr), joined_names, font=f_title, fill=(248, 250, 252, 255))
 
-        mode_txt = "双轴等比例对标 · 起点 0% 锚定" if is_dual_axis else ("多标的同图对标 · 起点 0% 归一化" if use_pct_rebase else "多标的同图变动对标")
+        if use_median_align:
+            mode_txt = "双轴等比例对标 · 中位数 0% 对齐" if is_dual_axis else ("多标的同图对标 · 中位数 0% 线性对齐" if use_pct_rebase else "多标的同图对标 · 中位数对齐")
+        else:
+            mode_txt = "双轴等比例对标 · 起点 0% 锚定" if is_dual_axis else ("多标的同图对标 · 起点 0% 归一化" if use_pct_rebase else "多标的同图变动对标")
         mb = draw.textbbox((0, 0), mode_txt, font=f_badge)
         mw = (mb[2] - mb[0]) + 22 * S
         mh = 28 * S
         mx1 = W - pad_x - mw
         my1 = y_hdr + 2 * S
-        odraw.rounded_rectangle([mx1, my1, W - pad_x, my1 + mh], radius=8 * S, fill=(30, 41, 59, 240), outline=(245, 158, 11, 155), width=1 * S)
-        odraw.text((mx1 + 11 * S, my1 + 5 * S), mode_txt, font=f_badge, fill=(252, 211, 77, 255))
+        odraw.rounded_rectangle([mx1, my1, W - pad_x, my1 + mh], radius=8 * S, fill=(30, 41, 59, 240), outline=(56, 189, 248, 175) if use_median_align else (245, 158, 11, 155), width=1 * S)
+        odraw.text((mx1 + 11 * S, my1 + 5 * S), mode_txt, font=f_badge, fill=(125, 211, 252, 255) if use_median_align else (252, 211, 77, 255))
 
         end_date_str = max(s["last_date"] for s in prepped)
         ranked = sorted(prepped, key=lambda x: x["ret_val"], reverse=True)
@@ -1423,7 +1548,7 @@ class BuffettChartRenderer:
         spread_val = leader["ret_val"] - laggard["ret_val"]
         unit_sym = "%" if use_pct_rebase else " pp"
         sub_line = (
-            f"周期: {period_label} (共同起点: {anchor_date_str} ~ {end_date_str})   ·   "
+            f"周期: {period_label} (共同区间: {anchor_date_str} ~ {end_date_str})   ·   "
             f"领跑: {leader['short_name']} ({leader['ret_val']:+.2f}{unit_sym})   ·   "
             f"强弱剪刀差: {spread_val:.2f}{unit_sym}"
         )
@@ -1441,7 +1566,6 @@ class BuffettChartRenderer:
             kx2 = kx1 + kpi_w
             col = s["color"]
             odraw.rounded_rectangle([kx1, kpi_y1, kx2, kpi_y1 + kpi_h], radius=10 * S, fill=(19, 28, 46, 232), outline=col + (135,), width=1 * S)
-            # Left color bar
             odraw.rounded_rectangle([kx1 + 2 * S, kpi_y1 + 8 * S, kx1 + 7 * S, kpi_y1 + kpi_h - 8 * S], radius=2 * S, fill=col + (255,))
 
             axis_tag = (" [左轴]" if i == 0 else " [右轴]") if is_dual_axis else ""
@@ -1459,28 +1583,29 @@ class BuffettChartRenderer:
 
             last_s = cls._fmt_num(s["last_val"], s["currency"])
             first_s = cls._fmt_num(s["base_val"], s["currency"])
+            med_s = cls._fmt_num(s["med_val"], s["currency"])
             if n_ser <= 2:
-                sub_s = f"现价 {last_s}  (期初 {first_s} · 最大回撤 {s['max_dd_pct']:.1f}%)"
+                sub_s = f"现价 {last_s}  (中位 {med_s} · 期初 {first_s} · 回撤 {s['max_dd_pct']:.1f}%)" if use_median_align else f"现价 {last_s}  (期初 {first_s} · 最大回撤 {s['max_dd_pct']:.1f}%)"
             elif n_ser == 3:
-                sub_s = f"现价 {last_s} (期初 {first_s})"
+                sub_s = f"现价 {last_s} (中位 {med_s} · 期初 {first_s})" if use_median_align else f"现价 {last_s} (期初 {first_s})"
             else:
-                sub_s = f"现 {last_s} / 初 {first_s}"
+                sub_s = f"现 {last_s} / 中 {med_s}" if use_median_align else f"现 {last_s} / 初 {first_s}"
             odraw.text((kx1 + 14 * S, kpi_y1 + 53 * S), sub_s, font=f_card_sub, fill=(148, 163, 184, 240))
 
         # 3. Plot Geometry
         plot_left = pad_x + 88 * S
-        plot_right = (W - pad_x - 94 * S) if is_dual_axis else (W - pad_x - 166 * S)
+        plot_right = (W - pad_x - 94 * S) if is_dual_axis else (W - pad_x - 186 * S)
         plot_top = kpi_y1 + kpi_h + 28 * S
         footer_top = H - 46 * S
         price_bot = footer_top - 28 * S
 
         odraw.rounded_rectangle([plot_left, plot_top, plot_right, price_bot], radius=8 * S, fill=(8, 13, 24, 215), outline=(38, 52, 75, 195), width=1 * S)
 
-        # Axis Unit Headers above plot (avoid ◀/▶ glyphs which render as boxes in some CJK fonts)
+        # Axis Unit Headers above plot
         if is_dual_axis:
             c0, c1 = prepped[0]["color"], prepped[1]["color"]
-            lh_txt = f"左轴刻度: {prepped[0]['short_name']} ({prepped[0]['currency'] or '价格'})"
-            rh_txt = f"右轴刻度: {prepped[1]['short_name']} ({prepped[1]['currency'] or '价格'})"
+            lh_txt = f"左轴: {prepped[0]['short_name']} ({prepped[0]['currency'] or '价格'})"
+            rh_txt = f"右轴: {prepped[1]['short_name']} ({prepped[1]['currency'] or '价格'})"
             odraw.ellipse([plot_left, plot_top - 17 * S, plot_left + 10 * S, plot_top - 7 * S], fill=c0 + (255,))
             odraw.text((plot_left + 15 * S, plot_top - 21 * S), lh_txt, font=f_axis_hdr, fill=c0 + (245,))
             rb = odraw.textbbox((0, 0), rh_txt, font=f_axis_hdr)
@@ -1488,52 +1613,70 @@ class BuffettChartRenderer:
             odraw.text((rx_txt, plot_top - 21 * S), rh_txt, font=f_axis_hdr, fill=c1 + (245,))
             odraw.ellipse([plot_right - 10 * S, plot_top - 17 * S, plot_right, plot_top - 7 * S], fill=c1 + (255,))
         else:
-            lh_txt = "▲ 区间累计涨跌幅 (共同起点 = 0.00%)" if use_pct_rebase else "▲ 相对期初变动值 (起点 = 0.00)"
+            if use_median_align:
+                lh_txt = "▲ 相对各自区间中位数偏离 (线性刻度，中位数 = 0%)" if use_pct_rebase else "▲ 相对各自区间中位数变动值 (中位数 = 0)"
+            else:
+                lh_txt = "▲ 区间累计涨跌幅 (共同起点 = 0%)" if use_pct_rebase else "▲ 相对期初变动值 (起点 = 0)"
             odraw.text((plot_left, plot_top - 21 * S), lh_txt, font=f_axis_hdr, fill=(148, 163, 184, 235))
 
-        # Y-range envelope (always contains 0.0 baseline; clamp > -100% for positive prices)
+        # Nice Y-range & clean major/minor ticks (always contains 0.0)
         raw_lo = min(0.0, min(min(p[3] for p in s["rel_pts"]) for s in prepped))
         raw_hi = max(0.0, max(max(p[3] for p in s["rel_pts"]) for s in prepped))
-        r_span_raw = max(2.0, raw_hi - raw_lo)
-        bottom_pad = min(r_span_raw * 0.09, 18.0) if (use_pct_rebase and raw_lo >= -5.0) else (r_span_raw * 0.10)
-        r_min = raw_lo - bottom_pad
-        if use_pct_rebase:
-            r_min = max(-96.0, r_min)
-        r_max = raw_hi + r_span_raw * 0.12
-        r_span = max(1.0, r_max - r_min)
+        clamp_floor = -95.0 if use_pct_rebase else None
+        r_min, r_max, major_step, minor_divs, major_ticks = cls._compute_nice_y_ticks(raw_lo, raw_hi, clamp_min=clamp_floor)
+        r_span = max(1e-6, r_max - r_min)
 
         def val_to_y(rv: float) -> int:
             ratio = (rv - r_min) / r_span
-            return int(price_bot - ratio * (price_bot - plot_top))
+            return int(round(price_bot - ratio * (price_bot - plot_top)))
 
         min_ord = anchor_ord
         max_ord = max(s["rel_pts"][-1][0] for s in prepped)
         ord_span = max(1, max_ord - min_ord)
-        right_inner_pad = (86 * S) if is_dual_axis else (14 * S)
+        right_inner_pad = (96 * S) if is_dual_axis else (14 * S)
         pw_inner = plot_right - plot_left - 12 * S - right_inner_pad
 
         def ord_to_x(d_ord: int) -> int:
             return int(plot_left + 12 * S + ((d_ord - min_ord) / ord_span) * pw_inner)
 
-        # Horizontal Grid & Proportional-Locked Y-Axis Labels
-        grid_steps = 5
-        for g in range(grid_steps + 1):
-            rg = r_min + (g / grid_steps) * r_span
+        # Minor Ticks & Faint Sub-Gridlines (rendered underneath major lines & curves)
+        minor_step = major_step / float(minor_divs)
+        total_minor_steps = int(round((r_max - r_min) / minor_step))
+        for mi in range(1, total_minor_steps):
+            if mi % minor_divs == 0:
+                continue  # skip major tick positions
+            mv = r_min + mi * minor_step
+            my = val_to_y(mv)
+            if plot_top + 4 * S < my < price_bot - 4 * S:
+                # Subtle sub-gridline
+                odraw.line([(plot_left + 1 * S, my), (plot_right - 1 * S, my)], fill=(51, 65, 85, 36), width=1 * S)
+                # Crisp minor tick marks on Y-axis spine(s)
+                odraw.line([(plot_left - 4 * S, my), (plot_left, my)], fill=(148, 163, 184, 140), width=1 * S)
+                if is_dual_axis:
+                    odraw.line([(plot_right, my), (plot_right + 4 * S, my)], fill=(148, 163, 184, 140), width=1 * S)
+
+        # Major Horizontal Grid, Spine Tick Marks & Clean Y-Axis Labels
+        for rg in major_ticks:
             gy = val_to_y(rg)
-            if plot_top + 4 * S < gy < price_bot - 4 * S:
-                odraw.line([(plot_left, gy), (plot_right, gy)], fill=(51, 65, 85, 88), width=1 * S)
+            is_zero = (abs(rg) < 1e-6)
+            if plot_top + 3 * S < gy < price_bot - 3 * S and not is_zero:
+                odraw.line([(plot_left, gy), (plot_right, gy)], fill=(51, 65, 85, 96), width=1 * S)
+            # Crisp major tick mark on Y-axis spine(s)
+            odraw.line([(plot_left - 7 * S, gy), (plot_left, gy)], fill=(186, 200, 218, 210), width=1 * S)
             if is_dual_axis:
-                p0_v = max(0.0, prepped[0]["base_val"] * (1.0 + rg / 100.0))
-                p1_v = max(0.0, prepped[1]["base_val"] * (1.0 + rg / 100.0))
+                odraw.line([(plot_right, gy), (plot_right + 7 * S, gy)], fill=(186, 200, 218, 210), width=1 * S)
+                p0_v = max(0.0, prepped[0]["ref_val"] * (1.0 + rg / 100.0))
+                p1_v = max(0.0, prepped[1]["ref_val"] * (1.0 + rg / 100.0))
                 l_lbl = cls._fmt_num(p0_v, prepped[0]["currency"])
                 r_lbl = cls._fmt_num(p1_v, prepped[1]["currency"])
                 lb = odraw.textbbox((0, 0), l_lbl, font=f_axis)
-                odraw.text((plot_left - (lb[2] - lb[0]) - 10 * S, gy - 8 * S), l_lbl, font=f_axis, fill=(125, 211, 252, 235))
-                odraw.text((plot_right + 10 * S, gy - 8 * S), r_lbl, font=f_axis, fill=(252, 211, 77, 235))
+                odraw.text((plot_left - (lb[2] - lb[0]) - 11 * S, gy - 8 * S), l_lbl, font=f_axis, fill=(125, 211, 252, 240))
+                odraw.text((plot_right + 11 * S, gy - 8 * S), r_lbl, font=f_axis, fill=(252, 211, 77, 240))
             else:
-                l_lbl = f"{rg:+.1f}%" if use_pct_rebase else f"{rg:+.2f}"
+                l_lbl = cls._fmt_pct_tick(rg, major_step, is_pct=use_pct_rebase)
                 lb = odraw.textbbox((0, 0), l_lbl, font=f_axis)
-                odraw.text((plot_left - (lb[2] - lb[0]) - 10 * S, gy - 8 * S), l_lbl, font=f_axis, fill=(186, 200, 218, 230))
+                lbl_col = (248, 250, 252, 250) if is_zero else (186, 200, 218, 232)
+                odraw.text((plot_left - (lb[2] - lb[0]) - 11 * S, gy - 8 * S), l_lbl, font=f_axis, fill=lbl_col)
 
         # X-Axis Calendar Ticks
         tick_count = 6
@@ -1543,17 +1686,18 @@ class BuffettChartRenderer:
             tx = ord_to_x(t_ord)
             if 0 < t_i < tick_count - 1:
                 odraw.line([(tx, plot_top), (tx, price_bot)], fill=(51, 65, 85, 60), width=1 * S)
+            odraw.line([(tx, price_bot), (tx, price_bot + 4 * S)], fill=(148, 163, 184, 175), width=1 * S)
             dlbl = datetime.fromordinal(t_ord).strftime("%Y-%m-%d" if ord_span <= 120 else "%Y-%m")
             db = odraw.textbbox((0, 0), dlbl, font=f_axis)
             dw = db[2] - db[0]
             dx = max(plot_left, min(plot_right - dw, tx - dw // 2))
             odraw.text((dx, y_xtick), dlbl, font=f_axis, fill=(148, 163, 184, 230))
 
-        # 0.00% Common Origin Baseline (line first; pill badge rendered on top of curves below)
+        # 0% Reference Baseline (dashed)
         y_zero = val_to_y(0.0)
         if plot_top + 4 * S <= y_zero <= price_bot - 4 * S:
             for sx in range(plot_left + 4 * S, plot_right - 8 * S, 14 * S):
-                odraw.line([(sx, y_zero), (min(plot_right - 4 * S, sx + 8 * S), y_zero)], fill=(226, 232, 240, 175), width=2 * S)
+                odraw.line([(sx, y_zero), (min(plot_right - 4 * S, sx + 8 * S), y_zero)], fill=(226, 232, 240, 185), width=2 * S)
 
         # Draw All Series Curves
         end_markers: List[Dict[str, Any]] = []
@@ -1569,16 +1713,16 @@ class BuffettChartRenderer:
             odraw.ellipse([ex - 5 * S, ey - 5 * S, ex + 5 * S, ey + 5 * S], fill=col + (255,), outline=(248, 250, 252, 255), width=2 * S)
             end_markers.append({"s": s, "ex": ex, "ey": ey, "adj_y": float(ey)})
 
-        # Render 0% origin tag in a crisp pill so curves never strike through text
+        # Render 0% baseline tag in a crisp pill
         if plot_top + 12 * S <= y_zero <= price_bot - 12 * S:
-            z_lbl = "0% 起点"
+            z_lbl = "中位数 0%" if use_median_align else "0% 起点"
             zb = odraw.textbbox((0, 0), z_lbl, font=f_card_sub)
             zw = (zb[2] - zb[0]) + 10 * S
             zh = 17 * S
-            zx = plot_left + 16 * S
+            zx = plot_left + 14 * S
             zy = max(plot_top + 6 * S, y_zero - zh - 5 * S)
-            odraw.rounded_rectangle([zx, zy, zx + zw, zy + zh], radius=4 * S, fill=(15, 23, 42, 225), outline=(148, 163, 184, 140), width=1 * S)
-            odraw.text((zx + 5 * S, zy + 1 * S), z_lbl, font=f_card_sub, fill=(226, 232, 240, 235))
+            odraw.rounded_rectangle([zx, zy, zx + zw, zy + zh], radius=4 * S, fill=(15, 23, 42, 228), outline=(148, 163, 184, 150), width=1 * S)
+            odraw.text((zx + 5 * S, zy + 1 * S), z_lbl, font=f_card_sub, fill=(226, 232, 240, 240))
 
         # 1D Repulsion Anti-Overlap for Endpoint Callout Pills
         end_markers.sort(key=lambda m: m["adj_y"])
@@ -1600,33 +1744,37 @@ class BuffettChartRenderer:
             col = s["color"]
             ex, ey = m["ex"], m["ey"]
             ay = int(round(m["adj_y"]))
-            rv = s["ret_val"]
-            rv_txt = f"{rv:+.2f}%" if use_pct_rebase else f"{rv:+.2f}"
+            dv = s["end_dev_val"]
+            if use_median_align:
+                val_txt = f"距中位{dv:+.1f}%" if use_pct_rebase else f"距中位{dv:+.2f}"
+            else:
+                val_txt = f"{s['ret_val']:+.2f}%" if use_pct_rebase else f"{s['ret_val']:+.2f}"
+
             if is_dual_axis:
-                # Dedicated right-inner lane [ex + 8*S, plot_right - 5*S]: never overlaps curves or right axis ticks
-                pill_txt = rv_txt
+                pill_txt = val_txt
                 tb = odraw.textbbox((0, 0), pill_txt, font=f_pin)
                 pw_p = (tb[2] - tb[0]) + 12 * S
-                ph_p = 22 * S
-                px1 = min(plot_right - pw_p - 5 * S, ex + 9 * S)
+                ph_p = 21 * S
+                px1 = min(plot_right - pw_p - 4 * S, ex + 10 * S)
+                px2 = px1 + pw_p
                 py1 = ay - ph_p // 2
-                odraw.line([(ex + 5 * S, ey), (px1, ay)], fill=col + (180,), width=1 * S)
-                odraw.rounded_rectangle([px1, py1, px1 + pw_p, py1 + ph_p], radius=6 * S, fill=(15, 23, 42, 238), outline=col + (210,), width=1 * S)
+                odraw.line([(ex + 5 * S, ey), (px1 - 1 * S, ay)], fill=col + (165,), width=1 * S)
+                odraw.rounded_rectangle([px1, py1, px2, py1 + ph_p], radius=6 * S, fill=(15, 23, 42, 238), outline=col + (215,), width=1 * S)
                 odraw.text((px1 + 6 * S, py1 + 2 * S), pill_txt, font=f_pin, fill=col + (255,))
             else:
-                sn = s["short_name"][:6]
-                pill_txt = f"{sn} {rv_txt}"
+                pill_txt = f"{s['short_name']} {val_txt}"
                 tb = odraw.textbbox((0, 0), pill_txt, font=f_pin)
-                pw_p = min(154 * S, (tb[2] - tb[0]) + 14 * S)
+                pw_p = (tb[2] - tb[0]) + 14 * S
                 ph_p = 22 * S
                 px1 = plot_right + 10 * S
+                px2 = min(W - pad_x + 12 * S, px1 + pw_p)
                 py1 = ay - ph_p // 2
-                odraw.line([(ex + 4 * S, ey), (px1, ay)], fill=col + (175,), width=1 * S)
-                odraw.rounded_rectangle([px1, py1, px1 + pw_p, py1 + ph_p], radius=6 * S, fill=(15, 23, 42, 238), outline=col + (210,), width=1 * S)
+                odraw.line([(ex + 5 * S, ey), (px1 - 2 * S, ay)], fill=col + (150,), width=1 * S)
+                odraw.rounded_rectangle([px1, py1, px2, py1 + ph_p], radius=6 * S, fill=(15, 23, 42, 238), outline=col + (210,), width=1 * S)
                 odraw.text((px1 + 7 * S, py1 + 2 * S), pill_txt, font=f_pin, fill=col + (255,))
 
         # Footer attribution
-        wm = "Buffett Terminal Multi-Asset Rebase Engine · https://buffett.lmlu.de  |  Real-Data Script Render (Zero-AI)"
+        wm = "Buffett Terminal Multi-Asset Median-Align Engine · https://buffett.lmlu.de  |  Real-Data Script Render (Zero-AI)"
         wb = odraw.textbbox((0, 0), wm, font=f_card_sub)
         odraw.text((W - pad_x - (wb[2] - wb[0]), H - 34 * S), wm, font=f_card_sub, fill=(100, 116, 139, 220))
 
@@ -1642,12 +1790,14 @@ class BuffettChartRenderer:
                 "symbol": s["symbol"],
                 "name": s["name"],
                 "currency": s["currency"],
-                "axis": ("left_price" if i == 0 else "right_price") if is_dual_axis else "rebased_pct",
+                "axis": ("left_price" if i == 0 else "right_price") if is_dual_axis else "median_rebased_pct",
                 "anchor_date": anchor_date_str,
                 "end_date": s["last_date"],
                 "start_value": round(s["base_val"], 4),
+                "median_value": round(s["med_val"], 4),
                 "latest_value": round(s["last_val"], 4),
                 "period_change_pct": round(s["ret_val"], 2),
+                "deviation_from_median_pct": round(s["end_dev_val"], 2),
                 "period_high": round(s["high_val"], 4),
                 "period_low": round(s["low_val"], 4),
                 "max_drawdown_pct": round(s["max_dd_pct"], 2),
@@ -1665,12 +1815,12 @@ class BuffettChartRenderer:
             "alignment_mode": alignment_mode,
             "period_label": period_label,
             "date_range": f"{anchor_date_str} ~ {end_date_str}",
+            "y_axis_grid": {"min": r_min, "max": r_max, "major_step": major_step, "minor_divs": minor_divs, "major_ticks": major_ticks},
             "leader": {"name": leader["name"], "symbol": leader["symbol"], "period_change_pct": round(leader["ret_val"], 2)},
             "laggard": {"name": laggard["name"], "symbol": laggard["symbol"], "period_change_pct": round(laggard["ret_val"], 2)},
             "spread_pct": round(spread_val, 2),
             "series_stats": series_stats,
         }
-
 
 class FinancialChartPlugin(BasePlugin):
     name = "generate_financial_chart"
