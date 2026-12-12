@@ -14,9 +14,9 @@ The [router](bot/bot_daemon.py) selects a model for each task based on key avail
 | Task | Routing | Configuration |
 |---|---|---|
 | Screen OCR | Gemini `gemini-3.1-flash-lite`, with `gemini-4-hydrogen` as a fallback | `ocr_provider`, `ocr_model` |
-| Chat, image understanding and reasoning | When an OpenAI key is available, `gpt-6.2-astra` handles routine tasks at low effort and complex tasks at medium effort | `gpt_think_model` |
+| Chat, image understanding and reasoning | When an OpenAI key is available, `gpt-6.3-astra` handles routine tasks at low effort and complex tasks at medium effort | `gpt_think_model` |
 | Explicit requests and failover | Users can request `gemini-4-argon` or `gemini-4-hydrogen`. If OpenAI is unavailable, the router tries Argon or switches to Hydrogen during Argon cooldown. Some errors trigger `kimi-for-coding-highspeed` | `gemini_api_key`, `kimi_api_key` |
-| Image generation and editing | The [image plugin](bot/plugins/image_tools.py) defaults to `gpt-6.2-astra` and may retry through Gemini image models and Pollinations | `image_model` |
+| Image generation and editing | The [image plugin](bot/plugins/image_tools.py) defaults to `gpt-6.3-astra` and may retry through Gemini image models and Pollinations | `image_model` |
 
 Changing `model` alone does not override the task routes. Screenshots, chat content and image prompts may reach external providers, including fallbacks. Inform participants and review how each provider handles data before enabling the bot.
 

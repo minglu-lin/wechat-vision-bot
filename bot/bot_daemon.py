@@ -2287,7 +2287,7 @@ class TaskModelRouter:
     """
     智能多模型分流路由引擎
     1. Gemini 3.1 Flash Lite (gemini-3.1-flash-lite): X11 微信窗口后台截屏视觉 OCR 感知、消息边界与多模态元素精准提取（自动降级备选 Gemini 4 Hydrogen）
-    2. OpenAI GPT-6.2 Astra (gpt-6.2-astra): 统一主力问答、常规多模态看图 (effort=low)、深度思考/编程数理推理 (effort=medium) 以及 AI 生图/垫图改图
+    2. OpenAI GPT-6.3 Astra (gpt-6.3-astra): 统一主力问答、常规多模态看图 (effort=low)、深度思考/编程数理推理 (effort=medium) 以及 AI 生图/垫图改图
     3. Gemini 4 Argon (gemini-4-argon): 显式指定与 OpenAI 异常/冷却期一级容灾兜底通道
     4. Gemini 4 Hydrogen (gemini-4-hydrogen): 高速显式指定与二级容灾降级通道
     5. Kimi (kimi-for-coding-highspeed): 充裕额度三级备用容灾通道
@@ -2313,7 +2313,7 @@ class TaskModelRouter:
     def route(cls, content: str, quote_info: dict = None, image_info: dict = None, file_info: dict = None, card_info: dict = None) -> dict:
         c = (content or "").strip().lower()
         cfg = load_config()
-        gpt_think_model = cfg.get("gpt_think_model", "gpt-6.2-astra")
+        gpt_think_model = cfg.get("gpt_think_model", "gpt-6.3-astra")
         has_openai_key = bool(get_active_openai_keys())
 
         has_img = bool(image_info and image_info.get("has_image"))
@@ -2323,7 +2323,7 @@ class TaskModelRouter:
             if f_ext in [".py", ".ts", ".js", ".go", ".rs", ".cpp", ".c", ".java", ".sql"]:
                 has_code_file = True
 
-        # 1. 当用户显式点名要求使用 Gemini 4 Hydrogen (Hydro) 时分流至 gemini-4-hydrogen；常规读图/看图交由下方主力多模态模型 (gpt-6.2-astra) 精读并联动工具！
+        # 1. 当用户显式点名要求使用 Gemini 4 Hydrogen (Hydro) 时分流至 gemini-4-hydrogen；常规读图/看图交由下方主力多模态模型 (gpt-6.3-astra) 精读并联动工具！
         if re.search(r'(?:gemini[-\s]*4?[-\s]*hydro(?:gen)?|4[-\s]*hydro(?:gen)?|(?<![a-z])hydro(?:gen)?\s*模型|(?:用|切|换|走|指定)\s*hydro(?:gen)?(?![a-z]))', c):
             log_msg("【模型分流路由】用户显式指定 -> 分流至 Gemini 4 Hydrogen")
             return {
@@ -2345,7 +2345,7 @@ class TaskModelRouter:
 
         openai_available = has_openai_key and (time.time() >= _openai_cooldown_until)
 
-        # 2. 深度思考：复杂编程/算法/数学证明/深度推理/复杂代码分析 -> 采用 GPT-6.2 Astra (effort=medium)
+        # 2. 深度思考：复杂编程/算法/数学证明/深度推理/复杂代码分析 -> 采用 GPT-6.3 Astra (effort=medium)
         if openai_available and ((has_code_file and any(kw in c for kw in ["debug", "排查", "报错", "重构", "优化", "实现", "分析", "为什么", "bug"])) or any(re.search(p, c) for p in cls.DEEP_REASONING_PATTERNS)):
             log_msg(f"【模型分流路由】深度思考/高难度编程/数理逻辑推理 -> 分流至 OpenAI {gpt_think_model} (effort=medium)")
             return {
@@ -2355,7 +2355,7 @@ class TaskModelRouter:
                 "reasoning_effort": "medium",
             }
 
-        # 3. 主力日常问答与常规多模态图文理解 -> 统一采用 OpenAI GPT-6.2 Astra (effort=low)
+        # 3. 主力日常问答与常规多模态图文理解 -> 统一采用 OpenAI GPT-6.3 Astra (effort=low)
         if openai_available:
             tag_mode = "多模态图文+工具联动" if has_img else "主力日常问答"
             log_msg(f"【模型分流路由】{tag_mode} -> 分流至 OpenAI {gpt_think_model} (effort=low)")
@@ -3328,7 +3328,7 @@ def generate_reply_with_search(sender, content, cfg, recent_history=None, quote_
         f"- 当群友提出绘画、作图、生图、重制照片、改图等诉求时，请优先调用 generate_ai_image；当群友要求找真实照片、看图、要某类表情包或壁纸时，调用 search_image；当群友要求发送网页/文章内的照片时，调用 send_webpage_image。\n"
         f"- 仅当本轮已实际调用制图/生图/搜图/网页发图工具且返回 image_sent_to_wechat=true（或下方明确注入了【系统已通过本机真实数据脚本绘制并将高清走势图直接发送到了微信群聊窗口中】）时，才可自然告知对方‘图已发’并用一两句话简要解读；若本轮上下文未包含上述真实发图成功回执，绝对严禁模仿历史聊天记录谎称‘图已发’、‘走势图发群里了’或‘这次真发了’！若尚未发图且工具可用，请直接调用对应发图工具。\n"
         f"  • 全网双语搜索与网页深读 (web_search, read_webpage)：\n"
-        f"    - web_search 支持单条 query 或并发多条 queries（查科技/AI模型如 GPT-6.2 Astra 官方定价、海外美股异动时，务必传入英文一手关键词获取官方准确数据！）。\n"
+        f"    - web_search 支持单条 query 或并发多条 queries（查科技/AI模型如 GPT-6.3 Astra 官方定价、海外美股异动时，务必传入英文一手关键词获取官方准确数据！）。\n"
         f"    - 当搜索摘要因字数截断未能完整展示价格表、参数表或原文细节时，请立即调用 read_webpage(url=...) 直接读取搜索结果中的官方文档或权威报道全文！\n"
         f"【时效性与事实搜索指引】：如果对方询问了需要时效性、实时事实、新发布产品/API定价、当天股市/行情、最新新闻、具体人物或资料查询等，请务必使用 web_search / read_webpage 获取最新一手真实数据。\n"
         f"【链接与新闻文章卡片深度阅读指引（核心能力）】：\n"
@@ -3894,7 +3894,7 @@ def generate_reply_with_search(sender, content, cfg, recent_history=None, quote_
                     elif is_high_risk:
                         final_reply = "这题涉及敏感词直接发会被夹，便签柜暂时连接超时，稍后再试下。"
                 break
-            # 如果 OpenAI (gpt-6.2-astra) 返回空内容，自动切换 Gemini 4 Argon 兜底
+            # 如果 OpenAI (gpt-6.3-astra) 返回空内容，自动切换 Gemini 4 Argon 兜底
             if provider in ("openai", "gpt"):
                 log_msg(f"OpenAI ({target_model}) 返回空内容，自动切换备用 Gemini 4 Argon 直接生成回答...")
                 provider = "gemini"
@@ -3941,7 +3941,7 @@ def generate_reply_with_search(sender, content, cfg, recent_history=None, quote_
                 continue
         except Exception as e:
             log_msg(f"模型 [{provider}/{target_model}] 请求异常 (第 {loop_idx+1} 轮): {e}")
-            # 容灾自动分流降级：如果 OpenAI (gpt-6.2-astra) 异常，记录短时 429 冷却并无缝切换至 Gemini 4 Argon
+            # 容灾自动分流降级：如果 OpenAI (gpt-6.3-astra) 异常，记录短时 429 冷却并无缝切换至 Gemini 4 Argon
             if provider in ("openai", "gpt"):
                 if any(code_s in str(e) for code_s in ("429", "401", "402", "403", "无可用 Key")) and not get_active_openai_keys():
                     _openai_cooldown_until = time.time() + 90

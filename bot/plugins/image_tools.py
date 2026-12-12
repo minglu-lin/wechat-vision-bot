@@ -4,7 +4,7 @@
 Image Tools Plugin: AI Image Generation, Photo Remixing (img2img) & Web Image Search
 Supports:
 1. generate_ai_image:
-   - Text-to-Image (文生图) & Image-to-Image (垫图重制/改图/风格迁移) using OpenAI GPT-6.2 Astra (/v1/responses image_generation)
+   - Text-to-Image (文生图) & Image-to-Image (垫图重制/改图/风格迁移) using OpenAI GPT-6.3 Astra (/v1/responses image_generation)
    - High-fidelity output, zero watermarks
    - Seamless fallback to Gemini (gemini-3-pro-image / gemini-2.5-flash-image) and Pollinations.ai if primary API unavailable
 2. search_image: Live photo, wallpaper & meme search via Bing Async Image API
@@ -145,7 +145,7 @@ def _generate_via_openai_responses(
     ref_b64: str = "",
     timeout: int = 65,
 ):
-    """Generate or remix an image using OpenAI Responses API (e.g. gpt-6.2-astra + image_generation tool)."""
+    """Generate or remix an image using OpenAI Responses API (e.g. gpt-6.3-astra + image_generation tool)."""
     size_map = {
         "16:9": "1536x1024",
         "9:16": "1024x1536",
@@ -326,7 +326,7 @@ class GenerateImagePlugin(BasePlugin):
         cfg = _get_config()
         openai_key = cfg.get("openai_api_key") or cfg.get("gpt_api_key") or os.environ.get("OPENAI_API_KEY", "")
         api_key = cfg.get("api_key") or cfg.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY", "")
-        img_model = (cfg.get("image_model") or "gpt-6.2-astra").strip()
+        img_model = (cfg.get("image_model") or "gpt-6.3-astra").strip()
         gen_success = False
         used_model = ""
         ref_b64 = ""
@@ -352,7 +352,7 @@ class GenerateImagePlugin(BasePlugin):
             if not oai_keys:
                 return
             responses_url = _resolve_openai_responses_url(cfg)
-            target_openai_model = img_model if is_openai_primary else "gpt-6.2-astra"
+            target_openai_model = img_model if is_openai_primary else "gpt-6.3-astra"
             for cur_k in oai_keys:
                 if gen_success:
                     break
@@ -367,8 +367,8 @@ class GenerateImagePlugin(BasePlugin):
                             timeout=60,
                         )
                     else:
-                        # gpt-6.2-astra (and img2img remixes) run via /v1/responses + image_generation tool
-                        resp_model = "gpt-6.2-astra" if target_openai_model.lower().startswith("gpt-image-") else target_openai_model
+                        # gpt-6.3-astra (and img2img remixes) run via /v1/responses + image_generation tool
+                        resp_model = "gpt-6.3-astra" if target_openai_model.lower().startswith("gpt-image-") else target_openai_model
                         raw = _generate_via_openai_responses(
                             cur_k,
                             responses_url,
@@ -437,7 +437,7 @@ class GenerateImagePlugin(BasePlugin):
                 except Exception:
                     continue
 
-        # 1. Primary Engine: OpenAI GPT-6.2 Astra (default) -> Fallback: Gemini Image -> Pollinations
+        # 1. Primary Engine: OpenAI GPT-6.3 Astra (default) -> Fallback: Gemini Image -> Pollinations
         if is_openai_primary:
             _try_openai()
             _try_gemini()

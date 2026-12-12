@@ -128,7 +128,7 @@ class WebSearchPlugin(BasePlugin):
     name = "web_search"
     description = (
         "全网 Google 联网搜索工具：当需要查询实时事实、最新发布的模型/产品参数与官方定价、当天新闻、股票异动原因或未知资料时调用。"
-        "支持单条 query 或并发多条 queries（建议对科技/AI/海外资讯同时传入英文一手关键词，如 ['GPT-6.2 Astra API pricing per million tokens', 'GPT-6.2 Astra 官方定价']）。"
+        "支持单条 query 或并发多条 queries（建议对科技/AI/海外资讯同时传入英文一手关键词，如 ['GPT-6.3 Astra API pricing per million tokens', 'GPT-6.3 Astra 官方定价']）。"
     )
     parameters = {
         "type": "object",
@@ -402,7 +402,7 @@ class ReadWebpagePlugin(BasePlugin):
             },
             "focus_keyword": {
                 "type": "string",
-                "description": "可选：重点定位关键词（如 'gpt-6.2-astra' 或 'pricing'），优先截取包含该词的正文与表格段落",
+                "description": "可选：重点定位关键词（如 'gpt-6.3-astra' 或 'pricing'），优先截取包含该词的正文与表格段落",
             },
         },
         "required": ["url"],

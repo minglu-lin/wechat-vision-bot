@@ -14,9 +14,9 @@
 | 任务 | 模型与行为 | 配置字段 |
 |---|---|---|
 | 屏幕识别 | Gemini `gemini-3.1-flash-lite`，失败时可重试 `gemini-4-hydrogen` | `ocr_provider`、`ocr_model` |
-| 日常对话、看图、复杂推理 | 有可用 OpenAI 密钥时优先用 `gpt-6.2-astra`。日常任务用 low，复杂任务用 medium | `gpt_think_model` |
+| 日常对话、看图、复杂推理 | 有可用 OpenAI 密钥时优先用 `gpt-6.3-astra`。日常任务用 low，复杂任务用 medium | `gpt_think_model` |
 | 指定模型或故障切换 | 可点名 `gemini-4-argon` 或 `gemini-4-hydrogen`。OpenAI 不可用时优先尝试 Argon，Argon 冷却时转 Hydrogen。部分异常还会触发 `kimi-for-coding-highspeed` | `gemini_api_key`、`kimi_api_key` |
-| 生图、改图 | [图片插件](bot/plugins/image_tools.py)默认用 `gpt-6.2-astra`，失败后可尝试 Gemini 图片模型和 Pollinations | `image_model` |
+| 生图、改图 | [图片插件](bot/plugins/image_tools.py)默认用 `gpt-6.3-astra`，失败后可尝试 Gemini 图片模型和 Pollinations | `image_model` |
 
 只改通用字段 `model` 无法切换全部任务。截图、聊天内容和图片提示词可能发给相应服务，包括备用服务。启用前请确认聊天参与者知情，并核对各服务的数据处理方式。
 
