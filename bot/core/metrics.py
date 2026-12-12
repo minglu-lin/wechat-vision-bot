@@ -61,7 +61,8 @@ class Monitor:
         finally:
             _role.reset(token)
             error = outcome.get("error", "")
-            self.event(name, not error, (time.monotonic()-t)*1000, error, detail)
+            with self.lock:
+                self.event(name, not error, (time.monotonic()-t)*1000, error, self.stages[name]["detail"])
 
     def backlog(self, pending, active):
         now = time.monotonic()
@@ -99,8 +100,11 @@ class Monitor:
             except Exception:
                 self.failures += 1  # A statistics write must never repeat a paid call.
 
-    def request(self, req, timeout, model, stage=None):
+    def request(self, req, timeout, model, stage=None, *, validate=None):
         stage = stage or _role.get()
+        if stage == "ocr":
+            with self.lock:
+                self.stages[stage]["detail"] = model
         started = time.monotonic()
         error, usage = "", {}
         try:
@@ -111,9 +115,12 @@ class Monitor:
             usage = payload.get("usage") or payload.get("usageMetadata") or {}
             if payload.get("error") or payload.get("status") == "failed":
                 error = "provider"
+                raise RuntimeError("Provider returned an error")
+            if validate:
+                validate(payload, stage)
             return payload
         except Exception as exc:
-            error = category(exc)
+            error = error or category(exc)
             raise
         finally:
             self.record(model, stage, (time.monotonic()-started)*1000, not error,

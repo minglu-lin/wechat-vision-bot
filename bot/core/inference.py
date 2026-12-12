@@ -7,6 +7,37 @@ import urllib.request
 from plugins.openai_pool import get_active_openai_keys, handle_openai_http_error, mask_openai_key
 from plugins.runtime import remaining_timeout
 from .metrics import monitor
+from .vision import decode_messages
+
+
+def _check_chat(payload, stage):
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise ValueError("Missing choices")
+    message = choices[0].get("message")
+    if not isinstance(message, dict):
+        raise ValueError("Missing message")
+    content = message.get("content")
+    if stage == "ocr":
+        decode_messages(content)
+    elif not (isinstance(content, str) and content.strip()) and not message.get("tool_calls"):
+        raise ValueError("Empty chat response")
+
+
+def _check_output(payload, stage):
+    items = payload.get("output")
+    if not isinstance(items, list):
+        raise ValueError("Missing output")
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError("Invalid output")
+        if item.get("type") == "function_call" and item.get("name"):
+            return
+        if item.get("type") == "message" and any(
+                isinstance(c, dict) and c.get("type") in ("text", "output_text")
+                and isinstance(c.get("text"), str) and c["text"].strip() for c in item.get("content") or []):
+            return
+    raise ValueError("Empty response")
 
 
 def request_model(load_config, log_msg, provider: str, model_name: str, messages: list, tools: list = None, timeout: int = 65, temperature: float = None, reasoning_effort: str = None, response_format: dict = None):
@@ -106,7 +137,7 @@ def request_model(load_config, log_msg, provider: str, model_name: str, messages
                     headers=cur_headers,
                 )
                 try:
-                    raw_res = monitor.request(req, remaining_timeout(timeout), model_name)
+                    raw_res = monitor.request(req, remaining_timeout(timeout), model_name, validate=_check_output)
                     break
                 except urllib.error.HTTPError as he:
                     err_body = ""
@@ -200,7 +231,7 @@ def request_model(load_config, log_msg, provider: str, model_name: str, messages
                 headers=cur_headers,
             )
             try:
-                return monitor.request(req, remaining_timeout(timeout), model_name)
+                return monitor.request(req, remaining_timeout(timeout), model_name, validate=_check_chat)
             except urllib.error.HTTPError as he:
                 err_body = ""
                 try:
@@ -221,4 +252,4 @@ def request_model(load_config, log_msg, provider: str, model_name: str, messages
         data=json.dumps(payload).encode("utf-8"),
         headers=headers,
     )
-    return monitor.request(req, remaining_timeout(timeout), model_name)
+    return monitor.request(req, remaining_timeout(timeout), model_name, validate=_check_chat)

@@ -132,6 +132,21 @@ def _encode_ref_image_b64(ref_path: str, max_side: int = 1536) -> str:
         return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
+def _check_image(payload, stage):
+    for item in payload.get("output") or []:
+        if item.get("type") == "image_generation_call" and item.get("result"):
+            return
+    data = payload.get("data") or []
+    if data and (data[0].get("b64_json") or data[0].get("url")):
+        return
+    candidates = payload.get("candidates") or []
+    if candidates:
+        for part in candidates[0].get("content", {}).get("parts", []):
+            if (part.get("inlineData") or {}).get("data"):
+                return
+    raise ValueError("Missing generated image")
+
+
 def _generate_via_openai_responses(
     openai_key: str,
     responses_url: str,
@@ -183,7 +198,7 @@ def _generate_via_openai_responses(
             "User-Agent": "WeChatBot/2.0",
         },
     )
-    res = monitor.request(req, remaining_timeout(timeout), model_name, "image")
+    res = monitor.request(req, remaining_timeout(timeout), model_name, "image", validate=_check_image)
 
     for item in res.get("output", []):
         if item.get("type") == "image_generation_call" and item.get("result"):
@@ -221,7 +236,7 @@ def _generate_via_openai_images_api(
             "User-Agent": "WeChatBot/2.0",
         },
     )
-    res = monitor.request(req, remaining_timeout(timeout), model_name, "image")
+    res = monitor.request(req, remaining_timeout(timeout), model_name, "image", validate=_check_image)
 
     data_items = res.get("data") or []
     if data_items and data_items[0].get("b64_json"):
@@ -393,7 +408,7 @@ class GenerateImagePlugin(BasePlugin):
                         data=json.dumps(payload).encode("utf-8"),
                         headers={"Content-Type": "application/json"},
                     )
-                    res = monitor.request(req, remaining_timeout(40), target_model, "image")
+                    res = monitor.request(req, remaining_timeout(40), target_model, "image", validate=_check_image)
 
                     cand = res.get("candidates", [{}])[0].get("content", {}).get("parts", [])
                     for part in cand:

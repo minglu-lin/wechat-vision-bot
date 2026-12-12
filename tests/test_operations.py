@@ -32,6 +32,104 @@ class Workflows(unittest.TestCase):
         from core import storage
         self.store = storage.Store(self.db)
 
+    def test_ocr_arrays_empty_frames_and_invalid_shapes(self):
+        from core.vision import recognize
+        from PIL import Image
+        def read(value):
+            return recognize(lambda: self.settings, lambda *_: None,
+                             lambda *a, **kw: {"choices": [{"message": {"content": json.dumps(value)}}]},
+                             lambda _: False, Image.new("RGB", (64, 64)), ["bot"])
+        rows = [{"sender": "A", "content": "one"}, {"sender": "B", "content": "two"}]
+        self.assertEqual(read(rows), rows)
+        self.assertEqual(read(rows[0]), rows[:1])
+        self.assertEqual(read({"messages": [dict(rows[0], is_top_clipped=True), rows[1]]}), rows[1:])
+        self.assertEqual(read({"messages": []}), [])
+        for invalid in ({}, [None], {"messages": [dict(content=56)]}, {"messages": "no"}):
+            with self.assertRaises(ValueError):
+                read(invalid)
+
+    def test_bad_provider_payloads_are_failed_attempts_with_usage(self):
+        import io
+        import bot_daemon as bot
+        from core.metrics import Monitor
+        m = Monitor()
+        m.store = self.store
+        with patch("core.inference.monitor", m), patch.object(bot, "load_config", return_value=self.settings), \
+                patch("urllib.request.urlopen") as api:
+            for payload, tools, role in [
+                ({"choices": [{"message": {"content": " "}}]}, None, "model"),
+                ({"output": []}, [{"type": "function", "function": {"name": "demo"}}], "model"),
+                ({"choices": [{"message": {"content": "{}"}}]}, None, "ocr"),
+                ({"error": {"message": "unavailable"}}, None, "model"),
+            ]:
+                payload["usage"] = {"input_tokens": 12, "output_tokens": 1}
+                api.return_value = io.BytesIO(json.dumps(payload).encode())
+                with self.assertRaises((ValueError, RuntimeError)), m.phase(role, "example"):
+                    bot.call_routed_llm("openai", "gpt-6.3-astra", [{"role": "user", "content": "test"}],
+                                        tools=tools)
+        info = self.store.stats(1, {})
+        self.assertEqual({r["category"]: r["n"] for r in info["errors"]}, {"format": 3, "provider": 1})
+        self.assertEqual(info["models"][0]["input"], 48)
+        self.assertEqual(info["models"][0]["success"], 0)
+
+    def test_reminder_history_only_on_confirmed_delivery(self):
+        from core.alerts import Alerts
+        import bot_daemon as bot
+        from plugins.runtime import current_chat
+        saved = []
+        alarms = Alerts(self.store, lambda: self.settings, bot.send_reminder)
+        now = time.time()
+        def save(sender, content, **kw):
+            saved.append((current_chat(), sender, content, kw["is_bot"]))
+        with patch.object(bot, "x11_send_text", side_effect=[(False, "draft"), (True, "UI confirmed"),
+                                                            (False, "unconfirmed")]), \
+                patch.object(bot, "save_msg", side_effect=save), patch.object(bot, "mark_seen") as seen:
+            for n in (1, 2):
+                alarms.add(dict(chat="group:Team", kind="time", due=now+30, text=str(n)))
+            alarms.check(now+31)
+            for result in ("pending", "confirmed", "uncertain", None):
+                self.assertEqual(alarms.deliver("group:Team", now+32), result)
+            self.assertEqual(saved, [("group:Team", "bot", "提醒 · 1", True)])
+            seen.assert_called_once_with("bot", "提醒 · 1")
+
+    def test_usage_cutoff_is_consistent_across_dashboard_tables(self):
+        with self.store.db() as db:
+            for t in (6399, 6400, 9999, 10001):
+                db.execute("INSERT INTO api_usage VALUES(?,?,?,?,?,?,?,?)", (t, "sample", "model", 1, 0, 5, 1, "format"))
+        with patch("time.time", return_value=10000):
+            data = self.store.stats(1, {})
+        self.assertEqual(data["models"][0]["calls"], 2)
+        self.assertEqual([r["bucket"] for r in data["trend"]], [0, 23])
+        self.assertEqual(len(data["recent"]), 2)
+        self.assertEqual(data["errors"], [dict(category="format", n=2)])
+
+    def test_image_without_result_is_not_counted_as_success(self):
+        import io
+        from core.metrics import Monitor
+        from plugins import image_tools
+        m = Monitor()
+        m.store = self.store
+        with patch.object(image_tools, "monitor", m), patch("urllib.request.urlopen") as api:
+            api.return_value = io.BytesIO(b'{"output":[{"type":"message"}]}')
+            with self.assertRaises(ValueError):
+                image_tools._generate_via_openai_responses("example", "https://example.invalid/v1/responses",
+                                                            "sample", "test")
+        self.assertEqual(self.store.stats(1, {})["errors"], [dict(category="format", n=1)])
+
+    def test_ocr_cooldown_applies_only_to_unchanged_failed_crop(self):
+        from core.vision import ScanRetry
+        retry = ScanRetry()
+        self.assertFalse(retry.waiting("chat", b"frame", 10))
+        retry.failed("chat", b"frame", 10)
+        self.assertTrue(retry.waiting("chat", b"frame", 12))
+        self.assertFalse(retry.waiting("chat", b"new", 12))
+        self.assertFalse(retry.waiting("other", b"frame", 12))
+        self.assertFalse(retry.waiting("chat", b"frame", 15))
+        retry.failed("chat", b"frame", 15)
+        self.assertTrue(retry.waiting("chat", b"frame", 23))
+        retry.clear()
+        self.assertFalse(retry.waiting("chat", b"frame", 23))
+
     def test_import_has_no_provider_side_effect(self):
         p = ROOT / "bot/test_plugins_live.py"
         spec = importlib.util.spec_from_file_location("live_probe", p)

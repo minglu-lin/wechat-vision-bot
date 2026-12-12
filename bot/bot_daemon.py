@@ -33,7 +33,7 @@ except ImportError:
 import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from core.inference import request_model
-from core.vision import recognize
+from core.vision import ScanRetry, recognize
 from core.paths import base_dir, config_path, received_dir
 from core.attachments import parse_file_content
 from core.metrics import monitor
@@ -873,6 +873,8 @@ def log_msg(msg):
     if msg.startswith("模型调用 [") or msg.startswith("🤖 模型调用 ["):
         found = re.search(r"模型=([A-Za-z0-9_.-]+)", msg)
         msg = "模型请求 " + (found[1] if found else "other")
+    elif msg in ("管理登录 密码验证失败", "管理登录 失败过多，暂时限流"):
+        pass
     elif not msg.startswith(("工作状态 ", "投递结果 ", "会话校验 ", "任务状态 ")):
         failure = re.search(r"(?:HTTP (?:Error )?)\d{3}|异常|失败|超时|error|报警|硬重置", msg, re.I)
         if not failure:
@@ -3738,9 +3740,18 @@ def _process_batch(raw_msgs, chat_img, verified_key, is_in_private_chat, cfg, st
 operations = None
 
 
+def send_reminder(message):
+    ok, reason = x11_send_text(message)
+    if ok:
+        text = clean_bot_reply(message).strip()
+        save_msg("bot", text, is_bot=True)
+        mark_seen("bot", text)
+    return ok, reason
+
+
 def start_operations():
     global operations
-    alerts = Alerts(monitor.store, load_config, x11_send_text)
+    alerts = Alerts(monitor.store, load_config, send_reminder)
     operations = Operations(monitor, load_config, alerts, cleanup_history)
     alerts.start(log_msg)
 
@@ -3761,6 +3772,7 @@ def monitor_loop():
 
     is_in_private_chat = False
     pending_scan = None
+    scan_retry = ScanRetry()
     initial_focus_done = False
     last_heal_check_ts = 0.0
     last_cleanup_ts = 0.0
@@ -3993,6 +4005,9 @@ def monitor_loop():
                                 diff.paste(0, mask=anim_mask)
                             mean_diff = ImageStat.Stat(diff).mean[0]
                             if force_rescan or (mean_diff > 1.2 and (time.time() - last_check_reply_ts > 1.8)):
+                                if pending_scan is None and scan_retry.waiting(verified_key, cur_crop.tobytes(), time.monotonic()):
+                                    time.sleep(.5)
+                                    continue
                                 log_msg(f"检测到聊天窗口新动态 (diff={mean_diff:.2f}, force={force_rescan})，分析最新消息...")
                                 force_rescan = False
                                 time.sleep(0.25)
@@ -4034,6 +4049,7 @@ def monitor_loop():
                                         raw_msgs, chat_img, verified_key, is_in_private_chat, cfg, state, bot_names,
                                         session_active, last_replied_user, trigger_mode, is_in_task_queue)
 
+                                    scan_retry.clear()
                                     # 仅在视觉解析成功后才更新 prev_crop，防止超时/503报错吞掉群友消息
                                     if new_msg_count == 0:
                                         raw_diff = ImageChops.difference(new_crop, prev_crop)
@@ -4079,7 +4095,8 @@ def monitor_loop():
                                         anim_mask = None
                                         force_rescan = False
                                 except Exception as ke:
-                                    log_msg(f"消息处理异常 (保留 prev_crop 以便下轮立即重试): {ke}")
+                                    scan_retry.failed(verified_key, new_crop.tobytes(), time.monotonic())
+                                    log_msg(f"消息处理异常 (相同画面延迟重试): {ke}")
                         else:
                             prev_crop = cur_crop
 
@@ -4411,7 +4428,7 @@ class BotHTTPHandler(BaseHTTPRequestHandler):
                 recent_fails = [t for t in _login_failures.get(client_ip, []) if now_ts - t < 600]
                 _login_failures[client_ip] = recent_fails
                 if len(recent_fails) >= 8:
-                    log_msg(f"🚨 [安全拦截] 登录失败次数过多，临时封禁 IP 10 分钟: {client_ip}")
+                    log_msg("管理登录 失败过多，暂时限流")
                     self._send_json({"ok": False, "error": "尝试次数过多，请 10 分钟后再试"}, code=429)
                     return
 
@@ -4431,7 +4448,7 @@ class BotHTTPHandler(BaseHTTPRequestHandler):
             else:
                 with _login_lock:
                     _login_failures.setdefault(client_ip, []).append(now_ts)
-                log_msg(f"⚠️ [安全审计] Web 控制台密码验证失败 (IP={client_ip})")
+                log_msg("管理登录 密码验证失败")
                 self._send_json({"ok": False, "error": "密码错误，请重新输入"}, code=403)
             return
 

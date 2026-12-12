@@ -72,9 +72,10 @@ class Operations:
         hours = hours if hours in (1, 24, 168, 720) else 24
         prices = cfg.get("model_prices") or {}
         keys = get_openai_pool_status()
-        return dict(ok=True, now=time.time(), hours=hours, live=self.monitor.snapshot(),
+        now = time.time()
+        return dict(ok=True, now=now, hours=hours, live=self.monitor.snapshot(),
                     system=self.checks, policy=policy(cfg), keys=keys, search=len(get_serper_keys()),
-                    prices=prices, usage=store.stats(hours, prices), inventory=store.inventory(),
+                    prices=prices, usage=store.stats(hours, prices, now), inventory=store.inventory(),
                     alerts=self.alerts.list(), targets=targets(cfg), markets=store.markets())
 
     def command(self, body):

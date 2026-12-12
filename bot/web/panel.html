@@ -62,7 +62,7 @@ section{display:none;gap:18px;min-width:0}section.active{display:grid}article,.s
 'use strict';
 const $=id=>document.getElementById(id), html=(id,value)=>{$(id).innerHTML=value}, txt=(id,value)=>{$(id).textContent=value};
 const esc=x=>String(x??'—').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const num=x=>x==null?'—':Number(x).toLocaleString('zh-CN'), pct=x=>x==null?'—':num(x)+'%', ms=x=>x==null?'—':x>=1000?(x/1000).toFixed(1)+' 秒':num(x)+' ms';
+const num=x=>x==null?'—':Number(x).toLocaleString('zh-CN',{maximumFractionDigits:8}), pct=x=>x==null?'—':num(x)+'%', ms=x=>x==null?'—':x>=1000?(x/1000).toFixed(1)+' 秒':num(x)+' ms';
 const at=(x,short=false)=>x?new Date(x*1000).toLocaleString('zh-CN',{...(short?{}:{month:'2-digit',day:'2-digit'}),hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}):'—';
 const duration=s=>s>=86400?Math.floor(s/86400)+' 天 '+Math.floor(s%86400/3600)+' 小时':s>=3600?Math.floor(s/3600)+' 小时 '+Math.floor(s%3600/60)+' 分':s>=60?Math.floor(s/60)+' 分 '+Math.floor(s%60)+' 秒':Math.floor(s)+' 秒';
 const nav=[['overview','运行概览','M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z'],['models','模型与用量','M3 20V4m0 16h18M8 15v-4m5 4V5m5 10V8'],['keys','密钥管理','M14 13a6 6 0 1 0-3-3l-8 8v3h4v-3h3v-2zM16 8h.1'],['library','记忆与文件','M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v10H3zM3 10h18'],['alerts','主动提醒','M5 10a7 7 0 0 1 14 0v5l2 3H3l2-3zM10 21h4'],['finance','行情分析','M3 17l6-6 4 4 8-10m-6 0h6v6'],['console','远程控制','M3 4h18v13H3zM12 17v4M8 21h8']];
@@ -76,7 +76,8 @@ function navigate(){
  window.scrollTo(0,0);
 }
 addEventListener('hashchange',navigate);navigate();
-let current=null,initial=true,loading=false,busy=false,toastTimer;
+let current=null,policyDirty=false,loading=false,busy=false,refreshPending=false,toastTimer;
+$('policy').oninput=()=>{policyDirty=true};
 function toast(message,bad=false){clearTimeout(toastTimer);txt('toast',message);$('toast').className=bad?'bad':'ok';$('toast').hidden=false;toastTimer=setTimeout(()=>$('toast').hidden=true,4200)}
 const tag=(s,k='')=>'<span class="tag '+k+'">'+esc(s)+'</span>';
 const label={capture:'桌面采集',session:'会话校验',ocr:'截图识别',model:'模型推理',send:'客户端确认',image:'图片生成',armed:'等待触发',pending:'待匹配会话',confirmed:'已确认',uncertain:'结果未知',expired:'已过期',cancelled:'已取消',sending:'提交中',ok:'正常',running:'处理中',idle:'暂无样本',failed:'失败',stalled:'停滞',paused:'已暂停',file:'文件索引',summary:'主题摘要',preference:'偏好',exhausted:'额度用尽',temp_cooldown:'冷却中',active:'可用',rate_or_quota:'限流或额度',authentication:'认证失败',permission:'权限受限',billing:'账务异常',timeout:'超时',format:'响应格式',provider:'服务端异常',transport:'网络异常',request:'请求错误',target:'会话不匹配',no_window:'未发现窗口',clipboard:'剪贴板异常',unconfirmed:'未确认',draft:'已有草稿','target changed':'目标改变','desktop unavailable':'桌面不可用','paste unconfirmed':'粘贴未确认'};
@@ -129,8 +130,8 @@ function render(d){
  html('failures',d.usage.errors.map(r=>tag((label[r.category]||r.category)+' × '+r.n,'bad')).join(' '));
  html('modelslist',[...new Set([d.policy.gpt_think_model,d.policy.image_model,d.policy.ocr_model,...rows.map(r=>r.model)])].map(m=>'<option value="'+esc(m)+'"></option>').join(''));
  table('pricetable',['模型','输入','输出'],Object.entries(d.prices).map(([k,v])=>[esc(k),num(v[0]),num(v[1])]),'暂未配置计费单价');
- if(initial){const form=$('policy').elements; for(const k of ['adaptive_routing','memory_enabled','knowledge_enabled'])form[k].checked=d.policy[k];
- form.seconds.value=d.policy.route_slow_ms/1000;form.reserve_openai_keys.value=d.policy.reserve_openai_keys;form.history_retention_days.value=d.policy.history_retention_days;initial=false}
+ if(!policyDirty){const form=$('policy').elements; for(const k of ['adaptive_routing','memory_enabled','knowledge_enabled'])form[k].checked=d.policy[k];
+ form.seconds.value=d.policy.route_slow_ms/1000;form.reserve_openai_keys.value=d.policy.reserve_openai_keys;form.history_retention_days.value=d.policy.history_retention_days}
  txt('keytotal','可用 '+d.keys.active_count+' / '+d.keys.total);
  table('keytable',['密钥标识','状态','每月重置','预计恢复','优先级'],d.keys.keys.map(k=>[esc(k.masked),status(k.status),k.reset_day+' 日',at(k.resume),k.is_primary?tag('首选','blue'):k.status==='active'?btn('select',k.id,'设为首选'):'—']),'密钥池为空');
  table('librarytable',['会话','用户','类型','名称','字符数','更新','管理'],d.inventory.map(r=>[chat(r.chat),esc(r.sender),tag(label[r.kind]),'<div class="break">'+esc(r.title)+'</div>',num(r.size),at(r.ts),btn('forget',r.id,'删除','class="danger" data-ts="'+r.ts+'"')]),'还没有个人记忆或文件索引');
@@ -145,14 +146,15 @@ async function request(payload){
  const d=await res.json();if(!res.ok||!d.ok)throw Error(d.error||'请求失败');return d
 }
 async function refresh(){
- if(loading||busy)return;loading=true;
- try{render(await request())}catch(e){$('error').hidden=false;txt('error','暂时无法刷新，以下为上次读取的数据。'+e.message);$('online').className='tag dot bad';txt('online','连接中断')}
- finally{loading=false}
+ if(loading||busy){refreshPending=true;return}
+ loading=true;refreshPending=false;
+ try{const data=await request();if(!refreshPending&&!busy)render(data)}catch(e){$('error').hidden=false;txt('error','暂时无法刷新，以下为上次读取的数据。'+e.message);$('online').className='tag dot bad';txt('online','连接中断')}
+ finally{loading=false;if(refreshPending&&!busy)await refresh()}
 }
 async function command(body,element){
  if(busy)return;busy=true;if(element)element.disabled=true;
  try{const result=await request(body);if(body.action==='preview')txt('previewcount','预计清理 '+result.count+' 条归属记录，未执行删除');
- else{toast('已保存并刷新');if(['add','remind'].includes(body.action)){ $(body.action).reset();kindChanged() }}
+ else{if(body.action==='policy')policyDirty=false;toast('已保存');if(['add','remind'].includes(body.action)){ $(body.action).reset();kindChanged() }}
  }catch(e){toast(e.message,true)}finally{busy=false;if(element)element.disabled=false;await refresh()}
 }
 $('toggle').onclick=()=>{if(current&&confirm(current.policy.auto_reply?'暂停自动回复及提醒发送？':'开启自动回复及已授权提醒？'))command({action:'reply',enabled:!current.policy.auto_reply},$('toggle'))};

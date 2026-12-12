@@ -51,14 +51,16 @@ class Store:
             db.execute("INSERT INTO api_usage VALUES(?,?,?,?,?,?,?,?)",
                        (time.time(), model[:100], stage, int(elapsed), int(ok), inp, out, category))
 
-    def stats(self, hours, prices):
+    def stats(self, hours, prices, now=None):
         with self.db() as db:
-            start = time.time() - hours * 3600
+            db.execute("BEGIN")
+            end = time.time() if now is None else now
+            start = end - hours * 3600
             rows = db.execute("""SELECT model,COUNT(*) calls,SUM(ok) success,ROUND(AVG(elapsed)) latency,
                 SUM(input) input,SUM(output) output,COUNT(input+output) known,
                 SUM(CASE WHEN output IS NOT NULL THEN input END) bill_in,
                 SUM(CASE WHEN input IS NOT NULL THEN output END) bill_out, MAX(ts) last
-                FROM api_usage WHERE ts>=? GROUP BY model ORDER BY calls DESC""", (start,))
+                FROM api_usage WHERE ts>=? AND ts<? GROUP BY model ORDER BY calls DESC""", (start, end))
             models = []
             for row in rows:
                 item = dict(row)
@@ -68,12 +70,12 @@ class Store:
                     item["cost"] = (rates[0]*item["bill_in"] + rates[1]*item["bill_out"])/1e6
                 models.append(item)
             trend = [dict(r) for r in db.execute("""SELECT CAST((ts-?)/? AS INTEGER) bucket,
-                count(*) calls,sum(ok) success FROM api_usage WHERE ts>=? GROUP BY bucket ORDER BY bucket""",
-                                                (start, hours*150, start))]
+                count(*) calls,sum(ok) success FROM api_usage WHERE ts>=? AND ts<? GROUP BY bucket ORDER BY bucket""",
+                                                (start, hours*150, start, end))]
             failures = [dict(r) for r in db.execute("""SELECT category, COUNT(*) n FROM api_usage
-                WHERE ts>=? AND ok=0 GROUP BY category ORDER BY n DESC""", (start,))]
+                WHERE ts>=? AND ts<? AND ok=0 GROUP BY category ORDER BY n DESC""", (start, end))]
             recent = [dict(r) for r in db.execute("""SELECT ts,model,stage,elapsed,ok,category FROM api_usage
-                WHERE ts>=? ORDER BY ts DESC LIMIT 12""", (start,))]
+                WHERE ts>=? AND ts<? ORDER BY ts DESC LIMIT 12""", (start, end))]
             return dict(models=models, trend=trend, errors=failures, recent=recent)
 
     def congested(self, model, slow_ms):

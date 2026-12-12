@@ -7,6 +7,49 @@ import re
 import time
 
 
+class ScanRetry:
+    """Slow repeated failures without blocking new messages or another conversation."""
+    def __init__(self):
+        self.clear()
+
+    def clear(self):
+        self.frame = None
+        self.delay = self.until = 0
+
+    def failed(self, key, crop, now):
+        frame = key, crop
+        self.delay = min(60, 2*self.delay) if frame == self.frame else 5
+        self.frame = frame
+        self.until = now + self.delay
+
+    def waiting(self, key, crop, now):
+        return now < self.until and (key, crop) == self.frame
+
+
+def decode_messages(text):
+    if not isinstance(text, str):
+        raise ValueError("Missing OCR text")
+    text = text.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.I).removesuffix("```").strip()
+    # Keep complete arrays intact, including fenced output and prose around the JSON.
+    start = re.search(r"[\[{]", text)
+    if not start:
+        raise ValueError("Missing OCR result")
+    data, _ = json.JSONDecoder().raw_decode(text, start.start())
+    if isinstance(data, dict):
+        data = data.get("messages", [data] if "content" in data else None)
+    if not isinstance(data, list):
+        raise ValueError("Expected OCR messages")
+    for row in data:
+        if (not isinstance(row, dict) or not isinstance(row.get("content"), str)
+                or not isinstance(row.get("sender", ""), str)
+                or any(row.get(k) is not None and not isinstance(row[k], dict)
+                       for k in ("quote", "article_card", "file_attachment", "referenced_image"))):
+            raise ValueError("Invalid OCR message")
+    return [m for m in data if not m.get("is_top_clipped")]
+
+
 def recognize(load_config, log_msg, call_routed_llm, is_explicit_bot_invocation,
               chat_img, bot_names, last_replied_user="", session_active=False, chat_box=None, is_private_chat=False):
     buf = io.BytesIO()
@@ -165,88 +208,60 @@ def recognize(load_config, log_msg, call_routed_llm, is_explicit_bot_invocation,
     if res is None:
         raise last_v_err
 
-    text = res["choices"][0]["message"]["content"].strip()
-    if text.startswith("```"):
-        text = text.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-
-    try:
-        if "{" in text and "}" in text:
-            json_str = text[text.find("{"):text.rfind("}")+1]
-            data = json.loads(json_str)
-        else:
-            data = json.loads(text)
-
-        if isinstance(data, dict):
-            msgs = data.get("messages", [])
-            if not isinstance(msgs, list) or any(not isinstance(m, dict) for m in msgs):
-                raise ValueError("Expected a list of messages")
-            filtered_msgs = []
-            for m in msgs:
-                if bool(m.get("is_top_clipped")):
-                    continue
-                filtered_msgs.append(m)
-            msgs = filtered_msgs
-            for m in msgs:
-                ref_img = m.get("referenced_image")
-                if ref_img and ref_img.get("has_image") and ref_img.get("box_2d"):
-                    box = ref_img["box_2d"]
-                    if isinstance(box, list) and len(box) == 4:
-                        try:
-                            ymin, xmin, ymax, xmax = box
-                            cw, ch = chat_img.size
-                            raw_w = int(xmax * cw / 1000) - int(xmin * cw / 1000)
-                            raw_h = int(ymax * ch / 1000) - int(ymin * ch / 1000)
-                            if raw_w >= 70 and raw_h >= 70:
-                                # 向外留出 5px 安全边距，防止视觉模型 box_2d 偏紧裁掉截图右侧边缘数字或顶栏标题
-                                crop_box = (
-                                    max(0, int(xmin * cw / 1000) - 4),
-                                    max(0, int(ymin * ch / 1000) - 4),
-                                    min(cw, int(xmax * cw / 1000) + 6),
-                                    min(ch, int(ymax * ch / 1000) + 4),
-                                )
-                                ref_img["_crop_box"] = list(crop_box)
-                                if xmin >= 380 and xmax >= 820 and not is_explicit_bot_invocation(m.get("content", "")):
-                                    # 紧贴右侧自身头像发出的大图/走势图气泡，强制归属 bot 防止回声误认为群友发图
-                                    m["is_incoming"] = False
-                                    m["sender"] = "bot"
-                                if chat_box:
-                                    screen_cx = chat_box[0] + int(((xmin + xmax) / 2) * (chat_box[2] - chat_box[0]) / 1000)
-                                    screen_cy = chat_box[1] + int(((ymin + ymax) / 2) * (chat_box[3] - chat_box[1]) / 1000)
-                                    ref_img["_screen_pos"] = [screen_cx, screen_cy]
-                            else:
-                                # 尺寸过小 (< 70x70)，判定为引用气泡右侧微缩图、小头像或小表情，严禁作为独立大图
-                                ref_img["has_image"] = False
-                                ref_img["is_thumbnail"] = True
-                        except Exception as ce:
-                            log_msg(f"计算图片坐标失败: {ce}")
-
-                file_att = m.get("file_attachment")
-                art_card = m.get("article_card") or {}
-                if file_att and file_att.get("has_file"):
-                    fn = file_att.get("file_name", "").strip()
-                    fn_ext = os.path.splitext(fn)[1].lower()
-                    # 微信分享图文卡片常被 OCR 误标为无扩展名文件（如 'Astra6.2初体验'），严格校验合法文件扩展名且非文章卡片
-                    if bool(art_card.get("is_card")) or not re.fullmatch(r'\.[a-z0-9]{1,8}', fn_ext):
-                        file_att["has_file"] = False
-                        file_att["file_name"] = ""
+    msgs = decode_messages(res["choices"][0]["message"].get("content"))
+    for m in msgs:
+        ref_img = m.get("referenced_image")
+        if ref_img and ref_img.get("has_image") and ref_img.get("box_2d"):
+            box = ref_img["box_2d"]
+            if isinstance(box, list) and len(box) == 4:
+                try:
+                    ymin, xmin, ymax, xmax = box
+                    cw, ch = chat_img.size
+                    raw_w = int(xmax * cw / 1000) - int(xmin * cw / 1000)
+                    raw_h = int(ymax * ch / 1000) - int(ymin * ch / 1000)
+                    if raw_w >= 70 and raw_h >= 70:
+                        # 向外留出 5px 安全边距，防止视觉模型 box_2d 偏紧裁掉截图右侧边缘数字或顶栏标题
+                        crop_box = (
+                            max(0, int(xmin * cw / 1000) - 4),
+                            max(0, int(ymin * ch / 1000) - 4),
+                            min(cw, int(xmax * cw / 1000) + 6),
+                            min(ch, int(ymax * ch / 1000) + 4),
+                        )
+                        ref_img["_crop_box"] = list(crop_box)
+                        if xmin >= 380 and xmax >= 820 and not is_explicit_bot_invocation(m.get("content", "")):
+                            # 紧贴右侧自身头像发出的大图/走势图气泡，强制归属 bot 防止回声误认为群友发图
+                            m["is_incoming"] = False
+                            m["sender"] = "bot"
+                        if chat_box:
+                            screen_cx = chat_box[0] + int(((xmin + xmax) / 2) * (chat_box[2] - chat_box[0]) / 1000)
+                            screen_cy = chat_box[1] + int(((ymin + ymax) / 2) * (chat_box[3] - chat_box[1]) / 1000)
+                            ref_img["_screen_pos"] = [screen_cx, screen_cy]
                     else:
-                        if not m.get("content") or m.get("content").strip() == "":
-                            m["content"] = f"[发送文件: {fn}]" if fn else "[发送文件]"
-                        box = file_att.get("box_2d")
-                        if isinstance(box, list) and len(box) == 4 and chat_box:
-                            try:
-                                ymin, xmin, ymax, xmax = box
-                                screen_cx = chat_box[0] + int(((xmin + xmax) / 2) * (chat_box[2] - chat_box[0]) / 1000)
-                                screen_cy = chat_box[1] + int(((ymin + ymax) / 2) * (chat_box[3] - chat_box[1]) / 1000)
-                                file_att["_screen_pos"] = [screen_cx, screen_cy]
-                            except Exception as ce:
-                                log_msg(f"计算文件卡片坐标失败: {ce}")
-            if isinstance(msgs, list):
-                return msgs
-            elif "content" in data:
-                return [data]
-        elif isinstance(data, list):
-            return data
-        return []
-    except (ValueError, TypeError, KeyError, IndexError) as exc:
-        raise ValueError("Malformed recognition result") from exc
+                        # 尺寸过小 (< 70x70)，判定为引用气泡右侧微缩图、小头像或小表情，严禁作为独立大图
+                        ref_img["has_image"] = False
+                        ref_img["is_thumbnail"] = True
+                except Exception as ce:
+                    log_msg(f"计算图片坐标失败: {ce}")
+
+        file_att = m.get("file_attachment")
+        art_card = m.get("article_card") or {}
+        if file_att and file_att.get("has_file"):
+            fn = file_att.get("file_name", "").strip()
+            fn_ext = os.path.splitext(fn)[1].lower()
+            # 微信分享图文卡片常被 OCR 误标为无扩展名文件（如 'Astra6.2初体验'），严格校验合法文件扩展名且非文章卡片
+            if bool(art_card.get("is_card")) or not re.fullmatch(r'\.[a-z0-9]{1,8}', fn_ext):
+                file_att["has_file"] = False
+                file_att["file_name"] = ""
+            else:
+                if not m.get("content") or m.get("content").strip() == "":
+                    m["content"] = f"[发送文件: {fn}]" if fn else "[发送文件]"
+                box = file_att.get("box_2d")
+                if isinstance(box, list) and len(box) == 4 and chat_box:
+                    try:
+                        ymin, xmin, ymax, xmax = box
+                        screen_cx = chat_box[0] + int(((xmin + xmax) / 2) * (chat_box[2] - chat_box[0]) / 1000)
+                        screen_cy = chat_box[1] + int(((ymin + ymax) / 2) * (chat_box[3] - chat_box[1]) / 1000)
+                        file_att["_screen_pos"] = [screen_cx, screen_cy]
+                    except Exception as ce:
+                        log_msg(f"计算文件卡片坐标失败: {ce}")
+    return msgs
