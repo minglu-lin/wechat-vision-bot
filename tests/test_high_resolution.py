@@ -132,6 +132,7 @@ class HighResolution(unittest.TestCase):
         self.assertNotIn("数字待核对", r.prefix())
         item = self.snapshot()["items"][0]
         self.assertEqual((item["conflicts"], item["status"]), (1, "ok"))
+        self.assertEqual((item["numeric_count"], item["gpt_matched"], item["final_matched"]), (2, 1, 2))
         self.assertGreater(item["zooms"], 0)
         self.assertNotIn("12345.90", str(self.snapshot()))
 
@@ -227,3 +228,65 @@ class HighResolution(unittest.TestCase):
         self.assertTrue(response.direct)
         self.model.assert_not_called()
         self.assertEqual(self.snapshot()["saved"]["n"], 0)
+
+    def test_render_noise_is_not_a_new_upload(self):
+        other = self.crop.copy()
+        for y in range(20, 130):
+            other.putpixel((5, y), (250, 250, 250))
+        self.assertTrue(pics.same_render(self.crop, other))
+        other.putpixel((10, 10), (255, 40, 40))
+        self.assertFalse(pics.same_render(self.crop, other))
+        self.assertFalse(pics.same_render(self.crop, self.original))
+
+    def test_popup_label_must_be_unique_and_exact(self):
+        from plugins.reading_desktop import image_copy_position
+        frame = Image.new("RGB", (169, 385), "white")
+        copy = [("复", 94, (39, 15, 52, 30)), ("制", 96, (53, 15, 67, 30))]
+        with patch.object(ocr, "scan") as scan:
+            scan.return_value = (copy+[("删除", 95, (40, 70, 68, 85))], "ok")
+            self.assertEqual(image_copy_position(frame), (53, 22))
+            for extra in ([("链接", 95, (68, 15, 97, 30))], [("Copy", 92, (40, 50, 66, 65))]):
+                scan.return_value = (copy+extra, "ok")
+                self.assertIsNone(image_copy_position(frame))
+            scan.return_value = ([("复制", 60, (39, 15, 67, 30))], "ok")
+            self.assertIsNone(image_copy_position(frame))
+
+    def test_jitter_allowed_only_from_fresh_copy_or_scoped_cache(self):
+        thumb = self.original.resize((240, 150), pics.FILTER)
+        self.crop.paste("white", (0, 0, 250, 158))
+        self.crop.paste(thumb, (6, 5))
+        self.info["_img_bytes"] = pics.png(self.crop)
+        self.assertFalse(pics.visual_match(self.crop, self.original))
+        self.assertTrue(pics.copied_match(self.crop, self.original))
+        wrong = self.original.copy()
+        ImageDraw.Draw(wrong).rectangle((410, 310, 485, 387), fill="black")
+        self.assertFalse(pics.copied_match(self.crop, wrong))
+        self.assertFalse(pics.copied_match(self.crop, self.crop))
+
+        def menu(info, crop, link):
+            info["_acquisition"] = "bubble_copy"
+            return self.original
+        self.inspect.side_effect = menu
+        self.run_image()
+        row = self.snapshot()["items"][0]
+        self.assertEqual((row["acquisition"], row["source"], row["width"]), ("bubble_copy", "copied", 960))
+        self.inspect.side_effect = AssertionError("must reuse scoped copy")
+        self.run_image("再看")
+        self.assertEqual(self.snapshot()["items"][0]["acquisition"], "reused")
+
+    def test_empty_text_does_not_imply_numeric_confirmation(self):
+        with patch.object(ocr, "scan", return_value=([], "empty")):
+            self.run_image(reading_ocr=True)
+        row = self.snapshot()["items"][0]
+        self.assertEqual((row["ocr"], row["numeric_count"]), ("empty", 0))
+
+    def test_dark_document_ocr_uses_light_background_and_native_resolution(self):
+        im = Image.new("RGB", (960, 600), "black")
+        ImageDraw.Draw(im).rectangle((50, 50, 145, 145), fill="white")
+        with patch.object(ocr, "languages", return_value="chi_sim+eng"), patch.object(ocr.subprocess, "run") as run:
+            run.return_value.stdout = b""
+            self.assertEqual(ocr.scan(im, 3), ([], "empty"))
+        self.assertIn("11", run.call_args.args[0])
+        converted = pics.load(run.call_args.kwargs["input"])
+        self.assertEqual(converted.size, im.size)
+        self.assertEqual(converted.getpixel((200, 200)), (255, 255, 255))

@@ -7,9 +7,10 @@ import tempfile
 from urllib.parse import unquote, urlsplit
 
 from PIL import Image, ImageChops
+from core import ocr
 from core.articles import urls
 from core.paths import clipboard
-from core.pictures import load, received_image, visual_match
+from core.pictures import copied_match, load, received_image, visual_match
 from .desktop import serialized
 from .runtime import current_chat, expired
 from .title_guard import identify, score
@@ -70,8 +71,30 @@ def _selection(d):
     return getattr(owner, "id", 0)
 
 
-def _copy_image(d, active, crop, xtest, X, XK):
-    """Copy from a focused, verified viewer. Reject stale, ambiguous or unrelated data."""
+def image_copy_position(frame):
+    """Read only the new client popup. Never guess an action by menu row number."""
+    words, status = ocr.scan(frame, 2)
+    if status != "ok":
+        return None
+    lines = []
+    for word, confidence, (x, y, r, b) in sorted(words, key=lambda v: v[2][1]):
+        cy = (y+b)//2
+        if not lines or cy-lines[-1][0] >= 9:
+            lines.append((cy, []))
+        lines[-1][1].append((x, r, word, confidence))
+    targets = []
+    for cy, items in lines:
+        items.sort()
+        label = "".join(q[2] for q in items).replace(" ", "")
+        if label in ("复制", "复制图片", "复制原图", "Copy", "CopyImage", "Copyimage"):
+            if min(q[3] for q in items) < 82:
+                return None
+            targets.append(((items[0][0]+items[-1][1])//2, cy))
+    return targets[0] if len(targets) == 1 else None
+
+
+def _copy_image(d, active, crop, xtest, X, XK, action=None):
+    """Copy from a verified viewer or bubble menu. Reject stale, ambiguous or unrelated data."""
     binary = clipboard()
     if not binary:
         return None
@@ -95,15 +118,19 @@ def _copy_image(d, active, crop, xtest, X, XK):
     old_stamp = read("TIMESTAMP", 64) if old else b""
     if not active():
         return None
-    ctrl = d.keysym_to_keycode(XK.XK_Control_L)
-    key = d.keysym_to_keycode(XK.XK_c)
-    xtest.fake_input(d, X.KeyPress, ctrl)
-    try:
-        xtest.fake_input(d, X.KeyPress, key)
-        xtest.fake_input(d, X.KeyRelease, key)
-    finally:
-        xtest.fake_input(d, X.KeyRelease, ctrl)
-        d.sync()
+    if action:
+        if not action():
+            return None
+    else:
+        ctrl = d.keysym_to_keycode(XK.XK_Control_L)
+        key = d.keysym_to_keycode(XK.XK_c)
+        xtest.fake_input(d, X.KeyPress, ctrl)
+        try:
+            xtest.fake_input(d, X.KeyPress, key)
+            xtest.fake_input(d, X.KeyRelease, key)
+        finally:
+            xtest.fake_input(d, X.KeyRelease, ctrl)
+            d.sync()
     for _ in range(10):
         time.sleep(.06)
         current = _selection(d)
@@ -130,7 +157,7 @@ def _copy_image(d, active, crop, xtest, X, XK):
             else:
                 raw = read(mime, 16*1024*1024)
                 candidate = load(raw) if raw else None
-            if candidate and visual_match(crop, candidate):
+            if candidate and (copied_match if action else visual_match)(crop, candidate):
                 return candidate
         except (ValueError, OSError, Image.DecompressionBombError):
             continue
@@ -158,6 +185,7 @@ def inspect_bubble(info, crop, config, capture, link=False):
     d = None
     info["_acquisition"] = "unverified"
     opened = None
+    popup = link
     try:
         from Xlib import display, X, XK
         from Xlib.ext import xtest
@@ -259,13 +287,74 @@ def inspect_bubble(info, crop, config, capture, link=False):
                     except (OSError, ValueError, subprocess.SubprocessError):
                         pass
                 return result
+        # Some Linux WeChat builds have no independent viewer. The bubble
+        # menu still exports a full-sized file and image via the X selection.
+        if link or opened or not cfg.get("reading_original", True) or not clipboard():
+            return None
+
+        def unchanged():
+            nonlocal frame, cfg
+            frame, live = capture()
+            cfg = config()
+            return (live and live[0]["id"] == w["id"] and same() and not expired()
+                    and cfg.get("auto_reply") is True and cfg.get("reading_desktop", True)
+                    and cfg.get("reading_original", True) and time.time()-info["_captured"] <= 45
+                    and hashlib.sha256(frame.crop(info["_bounds"]).tobytes()).hexdigest() == info["_stamp"])
+
+        def new_windows():
+            return [v for v in root.query_tree().children if v.id not in existing
+                    and v.get_attributes().map_state == X.IsViewable]
+
+        if not unchanged() or new_windows():
+            return None
+        click(*pos, 3)
+        for _ in range(8):
+            time.sleep(.08)
+            wins = new_windows()
+            if wins:
+                break
+        if len(wins) != 1 or focused() != main:
+            return None
+        win = wins[0]
+        g = win.get_geometry()
+        label = " ".join(win.get_wm_class() or ()).lower()
+        if ("wechat" not in label or "appex" in label or not win.get_attributes().override_redirect
+                or not 90 <= g.width <= 440 or not 65 <= g.height <= 850
+                or not g.x-12 <= pos[0] <= g.x+g.width+12 or not g.y-12 <= pos[1] <= g.y+g.height+12):
+            return None
+        popup, opened = True, win.id
+        info["_acquisition"] = "menu_unverified"
+        time.sleep(.22)
+        raw = win.get_image(0, 0, g.width, g.height, X.ZPixmap, 0xffffffff)
+        coord = image_copy_position(Image.frombytes("RGB", (g.width, g.height), raw.data, "raw", "BGRX"))
+        if not coord:
+            return None
+
+        def menu_active():
+            return focused() == main and not expired() and current_chat() and config().get("auto_reply") is True
+
+        def copy_action():
+            if not menu_active() or [v.id for v in new_windows()] != [opened]:
+                return False
+            check = win.get_image(0, 0, g.width, g.height, X.ZPixmap, 0xffffffff)
+            point = root.translate_coords(win, *coord)
+            if check.data != raw.data or (point.x, point.y) != (g.x+coord[0], g.y+coord[1]):
+                return False
+            click(point.x, point.y, 1)
+            info["_acquisition"] = "copy_unverified"
+            return True
+
+        copied = _copy_image(d, menu_active, crop, xtest, X, XK, action=copy_action)
+        if copied and not new_windows() and unchanged():
+            info["_acquisition"] = "bubble_copy"
+            return copied
         return None
     except Exception:
         return None
     finally:
         if d:
             try:
-                if opened and (focused() == opened or (link and focused() == main and any(
+                if opened and (focused() == opened or (popup and focused() == main and any(
                         w.id == opened and w.get_attributes().map_state == X.IsViewable for w in root.query_tree().children))):
                     code = d.keysym_to_keycode(XK.XK_Escape)
                     xtest.fake_input(d, X.KeyPress, code)

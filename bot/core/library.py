@@ -24,7 +24,7 @@ CREATE INDEX IF NOT EXISTS picture_time ON picture_stats(ts);
 TTL = 7*86400
 FIELDS = ("title", "author", "date", "status", "source", "chars", "image_count", "read_images",
           "width", "height", "quality", "parts", "model", "reason", "type", "length",
-          "clarity", "ocr", "ocr_confidence", "conflicts", "zooms", "acquisition", "original_size")
+          "numeric_count", "gpt_matched", "final_matched", "clarity", "ocr", "ocr_confidence", "conflicts", "zooms", "acquisition", "original_size")
 
 
 def reference(value):

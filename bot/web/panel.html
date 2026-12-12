@@ -134,8 +134,15 @@ const chat=x=>esc(x.replace(/^group:/,'群聊 · ').replace(/^private:/,'私聊 
 const btn=(action,id,s,attr='')=>'<button type="button" data-op="'+action+'" data-id="'+esc(id)+'" '+attr+'>'+s+'</button>';
 let readingDirty=false;
 $('reading_policy').oninput=()=>{readingDirty=true};
-const acquisitionLabels={matched:'接收目录匹配',attachment:'图片附件',downloaded:'打开后取得文件',copied:'查看器复制',reused:'高清缓存',viewer_only:'仅查看器截图',no_location:'缺少位置',desktop_off:'桌面读取已关',no_viewer:'未取得大图',stale:'定位已过期',unverified:'窗口未核实',mismatch:'画面未匹配',timeout:'时间不足',skipped:'未请求高清',preview:'仅预览',mixed:'多图'};
+const acquisitionLabels={matched:'接收目录匹配',attachment:'图片附件',downloaded:'打开后取得文件',copied:'查看器复制',bubble_copy:'气泡复制大图',menu_unverified:'未确认复制菜单',copy_unverified:'未核实复制结果',reused:'高清缓存',viewer_only:'仅查看器截图',no_location:'缺少位置',desktop_off:'桌面读取已关',no_viewer:'未取得大图',stale:'定位已过期',unverified:'窗口未核实',mismatch:'画面未匹配',timeout:'时间不足',skipped:'未请求高清',preview:'仅预览',mixed:'多图'};
 const localLabels={ok:'已识别',partial:'部分识别',cached:'沿用结果',off:'未启用',unavailable:'不可用',timeout:'超时',error:'失败',empty:'无文字',mixed:'多图'};
+function numericCheck(r){
+ if(r.numeric_count==null)return r.ocr==='empty'?'无文字，未核对数字':'未记录数字比对';
+ if(!r.numeric_count)return '无高置信数字可比对';
+ const scope=r.image_count>1?'多图合并 · ':'';
+ const count=v=>v==null?'未比对':num(v)+'/'+num(r.numeric_count);
+ return scope+'GPT 数字匹配 '+count(r.gpt_matched)+(r.final_matched!==r.gpt_matched?' · 复读后 '+count(r.final_matched):'');
+}
 function pictureQuality(group,d){
  const rows=(group.detail||[]).filter(r=>!['video','preview','article'].includes(r.source));
  const total=(key,items=rows)=>items.reduce((n,r)=>n+(r[key]||0),0);
@@ -155,6 +162,7 @@ function pictureQuality(group,d){
  html('quality_checks',kv([
   ['平均清晰度 / 低于 45 分',(n?num(Math.round(total('clarity')/n))+' 分':'—')+' / '+num(total('low'))+' 张'],
   ['本地 OCR 有文字 / 超时或失败',num(hits('ok'))+' / '+num(hits('timeout')+hits('error')+hits('unavailable'))],
+  ['OCR 无文字 / 部分识别',num(hits('empty'))+' / '+num(hits('partial'))],
   ['未对应的数字 / 局部复读',num(total('conflicts'))+' 项 / '+num(total('zooms'))+' 次'],
   ['分区总数 / 高清复用',num(total('parts'))+' 片 / '+num(total('n',rows.filter(r=>r.result==='reused')))+' 次'],
   ['高清缓存 · 当前',num(saved.n)+' 张 · '+(saved.bytes/1048576).toFixed(1)+' / 96 MB']
@@ -196,7 +204,7 @@ function readingPanel(d){
   if(pics)table('picture_rows',['更新 / 会话','图片','来源 / 首图像素','清晰度 / 获取方式','本地 OCR / 复核','识别状态','模型 / 提示','管理'],group.items.map(r=>[
    at(r.ts)+'<br>'+who(r),esc(r.type)+'<br><small>'+num(r.image_count)+' 张 · '+num(r.parts)+' 片</small>',source(r)+'<br>'+num(r.width)+' × '+num(r.height),
    (r.clarity==null?'—':tag(num(r.clarity)+' 分',r.clarity<45?'warn':'ok'))+'<br><small>'+esc(acquisitionLabels[r.acquisition])+'</small>',
-   esc(localLabels[r.ocr])+(r.ocr_confidence==null?'':' · '+pct(r.ocr_confidence))+'<br><small>'+num(r.conflicts)+' 项差异 · '+num(r.zooms)+' 次放大</small>',badge(r.status),esc(r.model)+'<br><small>'+esc(readLabels[r.reason]||'')+'</small>',tools(r,false)]),'尚无图片识别缓存');
+   esc(localLabels[r.ocr])+(r.ocr_confidence==null?'':' · '+pct(r.ocr_confidence))+'<br><small>'+numericCheck(r)+'<br>'+num(r.conflicts)+' 项差异 · '+num(r.zooms)+' 次放大</small>',badge(r.status),esc(r.model)+'<br><small>'+esc(readLabels[r.reason]||'')+'</small>',tools(r,false)]),'尚无图片识别缓存');
   else table('article_rows',['更新 / 会话','文章与作者','来源','状态','字数 / 配图取用','管理'],group.items.map(r=>[
    at(r.ts)+'<br>'+who(r),'<div class="break">'+esc(r.title)+'</div><small>'+esc(r.author||'作者未知')+' '+esc(r.date||'')+'</small>',source(r),badge(r.status),
    num(r.chars)+' 字<br><small>'+num(r.read_images||0)+' / '+num(r.image_count||0)+' 张</small>',tools(r,r.reloadable)]),'尚无文章阅读缓存');

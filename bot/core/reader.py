@@ -75,7 +75,7 @@ class Reader:
             if saved:
                 try:
                     large = pics.load(saved["data"])
-                    if pics.visual_match(crop, large):
+                    if (pics.copied_match if saved["source"] == "copied" else pics.visual_match)(crop, large):
                         return large, saved["source"], "reused", None
                 except (ValueError, OSError, pics.Image.DecompressionBombError):
                     pass
@@ -101,8 +101,10 @@ class Reader:
         probe = dict(info)
         viewer = self.inspect(probe, crop, False)
         outcome = probe.get("_acquisition", "no_viewer")
-        if viewer and not pics.visual_match(crop, viewer):
+        if viewer and not (pics.copied_match if outcome == "bubble_copy" else pics.visual_match)(crop, viewer):
             viewer, outcome = None, "mismatch"
+        if viewer and outcome == "bubble_copy" and (not large or viewer.width >= large.width):
+            return acquired(viewer, "copied", outcome)
         if large and (not viewer or viewer.width <= large.width or outcome != "copied"):
             return acquired(large, "file", "matched")
         # WeChat can materialize the original only after the viewer is opened.
@@ -147,7 +149,7 @@ class Reader:
                     self.labels.append("查看器截图")
                 frames.append(im)
                 labels.append("图%d %s %d×%d，%s" % (i, kind, im.width, im.height,
-                              {"file": "匹配文件", "copied": "查看器复制大图", "viewer": "查看器截图", "crop": "聊天缩略图",
+                              {"file": "匹配文件", "copied": "微信复制大图", "viewer": "查看器截图", "crop": "聊天缩略图",
                                "video": "视频封面", "preview": "卡片截图"}[source]))
                 sources.append((source, kind))
             except (OSError, ValueError, TypeError, pics.Image.DecompressionBombError):
@@ -167,13 +169,13 @@ class Reader:
             self.labels.append("仅取得 %d/%d 张" % (len(frames), len(infos)))
 
     def _prepare_images(self, frames, labels, sources, blocks, metrics):
-        deadline = time.monotonic()+8
+        deadline = time.monotonic()+22
         readings = []
         for im, label, (source, typ), row in zip(frames, labels, sources, metrics):
             boxes = pics.regions(im, 8//len(frames), smart=self.cfg.get("reading_tiles", True))
             words, status = [], "off"
             if source not in ("article", "preview", "video") and self.cfg.get("reading_ocr", True):
-                budget = min(5, deadline-time.monotonic(), remaining_timeout(60)-35)
+                budget = min(18 if max(im.size) >= 900 else 5, deadline-time.monotonic(), remaining_timeout(60)-35)
                 words, status = ocr.scan_regions(im, boxes, budget)
             readings.append(words)
             row.update(ocr=status, ocr_confidence=round(sum(w[1] for w in words)/len(words)) if words else None)
@@ -234,6 +236,8 @@ class Reader:
             choices = [primary]
         else:
             choices = [primary, backup]
+        numeric = {value for words in readings for text, conf, _ in words if conf >= 82 for value in ocr.numbers(text)}
+        gpt_matched = final_matched = None
         evidence, quality, reason = "", "low", ""
         with meter("visual") as usage:
             for attempt, (provider, model) in enumerate(choices):
@@ -249,6 +253,9 @@ class Reader:
                     raw = json.loads(answer[answer.index("{"):answer.rindex("}")+1])
                     if isinstance(raw.get("evidence"), str) and raw["evidence"].strip():
                         evidence = raw["evidence"][:6000]
+                        final_matched = len(numeric & ocr.numbers(evidence))
+                        if provider == "openai":
+                            gpt_matched = final_matched
                         reported = set(re.findall(r"\d{2,}(?:\.\d+)?", evidence))
                         prior = set(re.findall(r"\d{2,}(?:\.\d+)?", " ".join(hints or [])))
                         conflict = bool(prior and reported and prior.isdisjoint(reported))
@@ -292,7 +299,8 @@ class Reader:
                     parts=sum(b["type"] == "image_url" for b in blocks), evidence=evidence if status == "ok" else "")
         if track:
             valid_conf = [r["ocr_confidence"] for r in metrics if r.get("ocr_confidence") is not None]
-            item.update(clarity=min(r["clarity"] for r in metrics),
+            item.update(numeric_count=len(numeric), gpt_matched=gpt_matched, final_matched=final_matched,
+                        clarity=min(r["clarity"] for r in metrics),
                         ocr=metrics[0]["ocr"] if len({r["ocr"] for r in metrics}) == 1 else "mixed",
                         ocr_confidence=min(valid_conf) if valid_conf else None, parts=sum(r["parts"] for r in metrics),
                         conflicts=sum(r["conflicts"] for r in metrics), zooms=sum(r["zooms"] for r in metrics),

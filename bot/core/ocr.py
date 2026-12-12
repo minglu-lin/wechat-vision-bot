@@ -56,12 +56,22 @@ def scan(im, timeout):
     # A bounded overview is only used to locate regions. The visual model gets native-resolution tiles.
     scale = min(2, 3400/max(im.size), (2900000/(im.width*im.height))**.5)
     gray = ImageOps.grayscale(im)
+    # Dense dark-mode screenshots otherwise consume the entire budget trying
+    # to segment the background. Keep native glyphs and use sparse text mode.
+    hist = gray.histogram()
+    dark = sum(hist[:64]) > gray.width*gray.height*.65 and sum(hist[130:]) > gray.width*gray.height*.005
+    if dark and max(im.size) >= 900:
+        scale = min(1, scale)
     if abs(scale-1) > .001:
         gray = gray.resize(tuple(max(1, round(n*scale)) for n in im.size), pics.FILTER)
     try:
+        if dark:
+            gray = gray.point(lambda p: 255 if p < 105 else 0)
+            if lang == "chi_sim+eng":
+                lang = "eng+chi_sim"
         raw = pics.png(ImageOps.autocontrast(gray))
         result = subprocess.run([shutil.which("tesseract") or "tesseract", "stdin", "stdout",
-                                 "-l", lang, "--psm", "6", "tsv"], input=raw, capture_output=True, check=True,
+                                 "-l", lang, "--psm", "11" if dark else "6", "tsv"], input=raw, capture_output=True, check=True,
                                 timeout=max(.1, deadline-time.monotonic()), env=_env())
         words = parse_tsv(result.stdout, im.width, im.height, scale)
         return words, "ok" if words else "empty"

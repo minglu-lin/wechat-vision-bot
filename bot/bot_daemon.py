@@ -178,7 +178,7 @@ def match_seen_image_ts(sender, img_info, chat_img=None, min_ts=0.0, max_age=720
         try:
             old = pictures.load(Path(rec["image_path"]).read_bytes())
             new = pictures.load(data)
-            if old.size == new.size and not ImageChops.difference(old, new).getbbox():
+            if pictures.same_render(old, new):
                 return rec["ts"]
             if not img_info.get("_similar"):
                 img_info["_similar"] = True
@@ -3073,10 +3073,11 @@ def _process_batch(raw_msgs, chat_img, verified_key, is_in_private_chat, cfg, st
                             if rec["sender"] != m_s or rec["ts"] != matched_t or rec.get("_attachment"):
                                 continue
                             try:
-                                if Path(rec["image_path"]).read_bytes() == r_img["_img_bytes"]:
+                                if pictures.same_render(pictures.load(Path(rec["image_path"]).read_bytes()),
+                                                        pictures.load(r_img["_img_bytes"])):
                                     rec.update({k: r_img.get(k) for k in ("_stamp", "_captured", "_bounds", "_screen_pos")})
                                     break
-                            except OSError:
+                            except (OSError, ValueError, Image.DecompressionBombError):
                                 continue
                     Library(monitor.store).record("picture", "duplicate")
             else:

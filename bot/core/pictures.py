@@ -34,6 +34,16 @@ def usable(w, h):
     return min(w, h) >= 70 or (min(w, h) >= 32 and max(w, h) >= 165)
 
 
+def same_render(a, b):
+    """Accept tiny compositor noise on rescans, but retain even a single changed dark digit."""
+    if a.size != b.size:
+        return False
+    diff = ImageChops.difference(a, b)
+    if not diff.getbbox():
+        return True
+    return max(hi for lo, hi in diff.getextrema()) <= 6 and max(ImageStat.Stat(diff).mean) <= .05
+
+
 def visual_match(crop, large):
     """Require matching geometry, colour and spatial detail, not just one hash."""
     if not usable(*crop.size) or large.width < crop.width*1.12 or large.height < crop.height*1.12:
@@ -51,6 +61,34 @@ def visual_match(crop, large):
         # Local changes (e.g. corrected digits) can be invisible to a global hash.
         if diff.convert("L").resize((24, 24), getattr(Image, "Resampling", Image).BOX).getextrema()[1] <= 24:
             return True
+    return False
+
+
+def copied_match(crop, large):
+    """Also allow Qt resampling jitter for a freshly copied or scope-cached image only."""
+    if visual_match(crop, large):
+        return True
+    w, h = crop.size
+    if (min(w, h) < 72 or max(w, h) > 520 or large.width < 1.12*w or large.height < 1.12*h
+            or max(ImageStat.Stat(crop).stddev) < 12):
+        return False
+    # The detector pads the left/right by 4/6 px and the top/bottom by 4/4.
+    # Match the interior without chat padding or rounded corners, never stretch by >2%.
+    blurred = crop.filter(ImageFilter.GaussianBlur(1))
+    for dx, dy in ((0, 0), (-1, 2), (-1, 0), (1, 0), (0, 2), (0, -2), (2, 2), (-2, -2), (2, 0), (-2, 0)):
+        width, height = w-10+dx, h-8+dy
+        if abs(width * large.height / (height * large.width) - 1) > .02:
+            continue
+        thumb = large.resize((width, height), FILTER).filter(ImageFilter.GaussianBlur(1))
+        thumb = thumb.crop((6, 6, width-6, height-6))
+        for left in (4, 5, 3, 6, 2):
+            for top in (4, 5, 3, 6, 2):
+                reg = (left+6, top+6, left+width-6, top+height-6)
+                diff = ImageChops.difference(blurred.crop(reg), thumb)
+                if max(ImageStat.Stat(diff).mean) > 5:
+                    continue
+                if diff.convert("L").resize((24, 24), getattr(Image, "Resampling", Image).BOX).getextrema()[1] <= 18:
+                    return True
     return False
 
 
