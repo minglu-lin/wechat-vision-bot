@@ -34,32 +34,63 @@ def usable(w, h):
     return min(w, h) >= 70 or (min(w, h) >= 32 and max(w, h) >= 165)
 
 
-def _aligned_crops(im, w, h):
-    if im.size == (w, h):
-        yield im
-        return
-    # Only discard flat background. A single changed mark in a trimmed strip vetoes it.
-    bg = Image.new("RGB", im.size, im.getpixel((0, 0)))
-    ink = ImageChops.difference(im, bg).getbbox()
-    if not ink:
-        return
-    for x in range(im.width-w+1):
-        for y in range(im.height-h+1):
-            if x <= ink[0] and y <= ink[1] and x+w >= ink[2] and y+h >= ink[3]:
-                yield im.crop((x, y, x+w, y+h))
+def _same_pixels(a, b):
+    diff = ImageChops.difference(a, b)
+    peak = max(hi for lo, hi in diff.getextrema())
+    if not peak:
+        return True
+    if peak > 10 or max(ImageStat.Stat(diff).mean) > .12:
+        return False
+    # Qt can move the anti-aliased frame by a shade. Keep the stricter limit
+    # on the actual content, so even an isolated changed stroke is preserved.
+    if min(a.size) > 32:
+        diff = diff.crop((10, 10, a.width-10, a.height-10))
+    return max(hi for lo, hi in diff.getextrema()) <= 6 and max(ImageStat.Stat(diff).mean) <= .05
+
+
+def _ink(image):
+    return ImageChops.difference(image, Image.new("RGB", image.size, image.getpixel((0, 0)))).getbbox()
 
 
 def same_render(a, b):
-    """Accept tiny compositor noise on rescans, but retain even a single changed dark digit."""
-    if a.size != b.size:
-        if max(abs(a.width-b.width), abs(a.height-b.height)) > 2:
-            return False
-        w, h = min(a.width, b.width), min(a.height, b.height)
-        return any(same_render(x, y) for x in _aligned_crops(a, w, h) for y in _aligned_crops(b, w, h))
-    diff = ImageChops.difference(a, b)
-    if not diff.getbbox():
+    """Align the bubble edges. Never discard a non-background pixel to fit a full frame."""
+    if a.size == b.size and _same_pixels(a, b):
         return True
-    return max(hi for lo, hi in diff.getextrema()) <= 6 and max(ImageStat.Stat(diff).mean) <= .05
+    if max(abs(a.width-b.width), abs(a.height-b.height)) > 2:
+        return False
+    first, second = _ink(a), _ink(b)
+    if not first or not second:
+        return False
+    dx, dy = first[0]-second[0], first[1]-second[1]
+    if max(abs(dx), abs(dy), abs(a.width-b.width-dx), abs(a.height-b.height-dy)) > 3:
+        return False
+    x, y = max(0, dx), max(0, dy)
+    r, bottom = min(a.width, b.width+dx), min(a.height, b.height+dy)
+    if first[2] > r or first[3] > bottom or second[2]+dx > r or second[3]+dy > bottom:
+        return False
+    return _same_pixels(a.crop((x, y, r, bottom)), b.crop((x-dx, y-dy, r-dx, bottom-dy)))
+
+
+def scrolled_fragment(full, visible):
+    """A header-clipped rescan must match the bottom of a larger, recent bubble."""
+    w, h = visible.size
+    if (w < 70 or abs(w-full.width) > 4 or h < max(54, full.height*.45)
+            or h > full.height-3 or max(full.size) > 720):
+        return False
+    # Exclude only the detector padding and header seam. Compare at native
+    # scale within a few pixels of bottom alignment, never an arbitrary crop.
+    inner = visible.crop((6, 6, w-6, h-6))
+    if max(ImageStat.Stat(inner).stddev) < 12:
+        return False
+    for dx in range(-3, 4):
+        if abs(full.width-w-dx) > 3:
+            continue
+        for offset in range(-3, 4):
+            dy = full.height-h+offset
+            region = full.crop((6+dx, 6+dy, w-6+dx, h-6+dy))
+            if _same_pixels(region, inner):
+                return True
+    return False
 
 
 def visual_match(crop, large):

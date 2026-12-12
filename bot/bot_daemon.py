@@ -141,51 +141,97 @@ def hamming_distance_64(h1: int, h2: int) -> int:
     return bin(int(h1) ^ int(h2)).count("1")
 
 
-def register_seen_image_hash(dhash, sender, ts_val, image_path=""):
+# Fuzzy comparisons are only valid across adjacent scans, never an old re-post.
+IMAGE_RESCAN_SECONDS = 180
+
+
+def register_seen_image_hash(dhash, sender, ts_val, image_path="", *, attachment=False):
     if dhash is None or not image_path:
         return
     try:
-        digest = hashlib.sha256(Path(image_path).read_bytes()).digest()
-    except OSError:
+        data = Path(image_path).read_bytes()
+        with Image.open(io.BytesIO(data)) as header:
+            size = header.size
+    except (OSError, ValueError, Image.DecompressionBombError):
         return
-    session().seen_image_hashes.append(dict(dhash=dhash, sender=sender.strip(), ts=ts_val,
-                                           image_path=image_path, digest=digest))
+    session().seen_image_hashes.append(dict(dhash=dhash, sender=sender.strip(), ts=ts_val, size=size,
+                                           image_path=image_path, digest=hashlib.sha256(data).digest(),
+                                           attachment=attachment))
 
 
-def match_seen_image_ts(sender, img_info, chat_img=None, min_ts=0.0, max_age=7200.0):
-    if not isinstance(img_info, dict) or not sender:
-        return None
+def _seen_image(sender, img_info, chat_img=None, min_ts=0.0, max_age=7200.0, *, top_clip=False, restore_ts=None):
+    """Return the actual record (batch timestamps can tie) and whether only its bottom was seen."""
+    if not isinstance(img_info, dict) or not sender or img_info.get("_attachment"):
+        return None, False
     data = img_info.get("_img_bytes")
     if not data and img_info.get("_crop_box") and chat_img is not None:
         data = pictures.png(chat_img.crop(tuple(img_info["_crop_box"])))
     if not data:
-        return None
+        return None, False
     digest = hashlib.sha256(data).digest()
-    now = time.time()
+    now = time.time() if restore_ts is None else restore_ts
+    new = None
+    similar = False
+    fragments = []
     for rec in reversed(tuple(session().seen_image_hashes)):
-        if rec["sender"] != sender.strip() or now-rec["ts"] >= max_age or rec["ts"] < min_ts-1.5:
+        age = now-rec["ts"]
+        if (rec["sender"] != sender.strip() or rec.get("attachment")
+                or age >= max_age or rec["ts"] < min_ts-1.5):
             continue
-        if rec.get("digest") == digest:
-            return rec["ts"]
-        # A dHash hit is only a candidate. Confirm pixel identity even for the same sender.
-        if "_dhash" not in img_info:
-            try:
-                img_info["_dhash"] = compute_pil_dhash(pictures.load(data))
-            except (OSError, ValueError):
-                return None
-        if img_info.get("_dhash") is None or hamming_distance_64(img_info["_dhash"], rec["dhash"]) > 6:
+        if restore_ts is not None and age <= 0:
+            continue
+        if rec["digest"] == digest:
+            return rec, False
+        if sender != "bot" and not 0 <= age <= IMAGE_RESCAN_SECONDS:
             continue
         try:
+            if new is None:
+                new = pictures.load(data)
+                if "_dhash" not in img_info:
+                    img_info["_dhash"] = compute_pil_dhash(new)
+            near = img_info["_dhash"] is not None and hamming_distance_64(img_info["_dhash"], rec["dhash"]) <= 6
+            # A small shift in a table can invert many dHash bits. Use dimensions
+            # for candidate selection and reserve the hash for similarity metrics.
+            w, h = rec["size"]
+            full = abs(w-new.width) <= 2 and abs(h-new.height) <= 2
+            clipped = top_clip and abs(w-new.width) <= 4 and new.height < h-2
+            similar |= near
+            if not full and not clipped:
+                continue
             old = pictures.load(Path(rec["image_path"]).read_bytes())
-            new = pictures.load(data)
-            if pictures.same_render(old, new):
-                return rec["ts"]
-            if not img_info.get("_similar"):
-                img_info["_similar"] = True
-                Library(monitor.store).record("picture", "similar")
-        except (OSError, ValueError, sqlite3.Error):
+            if full and pictures.same_render(old, new):
+                return rec, False
+            if clipped and pictures.scrolled_fragment(old, new):
+                fragments.append(rec)
+        except (OSError, ValueError, Image.DecompressionBombError):
             continue
-    return None
+    # Never pick between distinct images with a common footer.
+    if len(fragments) == 1:
+        return fragments[0], True
+    if similar and restore_ts is None and not img_info.get("_similar"):
+        img_info["_similar"] = True
+        try:
+            Library(monitor.store).record("picture", "similar")
+        except sqlite3.Error:
+            pass
+    return None, False
+
+
+def match_seen_image_ts(sender, img_info, chat_img=None, min_ts=0.0, max_age=7200.0):
+    match, _ = _seen_image(sender, img_info, chat_img, min_ts, max_age)
+    return match["ts"] if match else None
+
+
+def _refresh_image_location(match, info, clipped):
+    for rec in reversed(session().recent_image_records):
+        if rec["image_path"] != match["image_path"] or rec.get("_attachment"):
+            continue
+        for name in ("_stamp", "_captured", "_bounds", "_screen_pos"):
+            if clipped:
+                rec.pop(name, None)
+            elif info.get("_stamp"):
+                rec[name] = info.get(name)
+        break
 
 
 def is_bot_sent_image(img_info, chat_img=None, max_age=1800.0):
@@ -649,9 +695,12 @@ def init_db():
             if not key:
                 continue
             with chat(key) as state:
-                rows = conn.execute("""SELECT ts,sender,content,is_bot,image_path FROM messages
+                state.duplicate_image_ids.clear()
+                state.recent_image_records.clear()
+                state.seen_image_hashes.clear()
+                rows = conn.execute("""SELECT id,ts,sender,content,is_bot,image_path,is_mentioned FROM messages
                     WHERE session_key=? ORDER BY id DESC LIMIT 100""", (key,)).fetchall()
-                for ts, sender, content, bot, image_path in reversed(rows):
+                for ident, ts, sender, content, bot, image_path, mentioned in reversed(rows):
                     ts = float(ts or 0)
                     state.last_processed_ts = max(state.last_processed_ts, ts)
                     if bot:
@@ -660,13 +709,23 @@ def init_db():
                         if value:
                             mark_seen(sender, value, ts=ts)
                     if image_path and _is_within_dir(image_path, IMAGES_DIR) and os.path.isfile(image_path):
-                        state.recent_image_records.append(dict(ts=ts, sender=sender, image_path=image_path,
-                                                               content=content, session_key=key))
+                        attachment = (content or "").startswith("[文件:")
                         try:
+                            # Legacy scans have no coordinates. Only infer a clipped
+                            # bottom immediately following a reply that scrolled the chat.
+                            if not bot and not mentioned and (content or "").startswith("[附图:"):
+                                after_reply = 0 < state.last_bot_db_ts <= ts <= state.last_bot_db_ts+30
+                                match, _ = _seen_image(sender, {"_img_bytes": Path(image_path).read_bytes()},
+                                                       max_age=IMAGE_RESCAN_SECONDS, top_clip=after_reply, restore_ts=ts)
+                                if match:
+                                    state.duplicate_image_ids.add(ident)
+                                    continue
                             with Image.open(image_path) as im:
-                                register_seen_image_hash(compute_pil_dhash(im), sender, ts, image_path)
-                        except OSError:
-                            pass
+                                register_seen_image_hash(compute_pil_dhash(im), sender, ts, image_path, attachment=attachment)
+                        except (OSError, ValueError, Image.DecompressionBombError):
+                            continue
+                        state.recent_image_records.append(dict(ts=ts, sender=sender, image_path=image_path,
+                                                               content=content, session_key=key, _attachment=attachment))
     finally:
         conn.close()
     if os.name == "posix":
@@ -708,8 +767,12 @@ def get_recent(limit=15):
         conn = sqlite3.connect(DB_PATH, timeout=10.0)
         cur = conn.cursor()
         key = current_chat() or "group:" + (load_config().get("focus_chat") or "")
-        cur.execute("SELECT time_str,sender,content,is_bot,ts FROM messages WHERE session_key=? ORDER BY id DESC LIMIT ?", (key,limit))
-        rows = cur.fetchall()
+        # Keep historical rows intact on disk, but use the same deduplicated
+        # history for the dashboard and reply context as for picture selection.
+        hidden = session(key).duplicate_image_ids
+        cur.execute("SELECT id,time_str,sender,content,is_bot,ts FROM messages WHERE session_key=? ORDER BY id DESC LIMIT ?",
+                    (key, limit+len(hidden)))
+        rows = [row[1:] for row in cur if row[0] not in hidden][:limit]
         rows.reverse()
         return [{"time": r[0], "sender": r[1], "content": r[2], "is_bot": bool(r[3]), "ts": float(r[4] or 0.0)} for r in rows]
     except Exception as e:
@@ -1247,7 +1310,7 @@ def save_incoming_image(sender, img_info, chat_img, msg_ts=None):
                     img_info["_dhash"] = dhash
             except Exception:
                 pass
-        register_seen_image_hash(dhash, sender, ts, local_path)
+        register_seen_image_hash(dhash, sender, ts, local_path, attachment=bool(img_info.get("_attachment")))
         record = {
             "ts": ts, "session_key": current_chat(),
             "sender": sender,
@@ -3065,20 +3128,13 @@ def _process_batch(raw_msgs, chat_img, verified_key, is_in_private_chat, cfg, st
             r_img = m_item.get("referenced_image") or {}
             identified_image = r_img.get("has_image") and r_img.get("_img_bytes")
             if identified_image:
-                matched_t = match_seen_image_ts(m_s, r_img, chat_img, min_ts=floor_ts)
-                if matched_t is not None:
-                    # On a repeated scan the bubble may have scrolled. Only refresh an exact same-owner match.
-                    if r_img.get("_stamp"):
-                        for rec in reversed(tuple(session().recent_image_records)):
-                            if rec["sender"] != m_s or rec["ts"] != matched_t or rec.get("_attachment"):
-                                continue
-                            try:
-                                if pictures.same_render(pictures.load(Path(rec["image_path"]).read_bytes()),
-                                                        pictures.load(r_img["_img_bytes"])):
-                                    rec.update({k: r_img.get(k) for k in ("_stamp", "_captured", "_bounds", "_screen_pos")})
-                                    break
-                            except (OSError, ValueError, Image.DecompressionBombError):
-                                continue
+                box = r_img.get("_crop_box")
+                top_clip = (idx == 0 and box and box[1] <= 80 and not m_item.get("is_mentioned")
+                            and not is_explicit_bot_invocation(m_c))
+                match, clipped = _seen_image(m_s, r_img, chat_img, min_ts=floor_ts, top_clip=top_clip)
+                matched_t = match["ts"] if match else None
+                if match:
+                    _refresh_image_location(match, r_img, clipped)
                     Library(monitor.store).record("picture", "duplicate")
             else:
                 matched_t = match_and_consume_seen_ts(m_s, m_c, floor_ts, consumed_counts)

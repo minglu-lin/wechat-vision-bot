@@ -25,6 +25,7 @@ def allowed_peer(cfg, name):
 class Conversation:
     recent_image_records: deque = field(default_factory=lambda: deque(maxlen=60))
     seen_image_hashes: deque = field(default_factory=lambda: deque(maxlen=80))
+    duplicate_image_ids: set = field(default_factory=set)
     seen_msg_timestamps: dict = field(default_factory=dict)
     seen_content_timestamps: dict = field(default_factory=dict)
     audit: list = field(default_factory=list)
