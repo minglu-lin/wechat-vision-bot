@@ -52,18 +52,26 @@ def _outgoing_thumbnail(previous, current, source):
         return False
     sample = (8, 8)
     target = source.resize(sample, Image.BILINEAR).crop((1, 1, 7, 7)).tobytes()
+    detail = source.resize((16, 16), Image.BILINEAR).tobytes()
     width, height = size
+    # Compare in 8 px position steps. A coarser search needs a loose color tolerance
+    # that can mistake a similar earlier image for a newly generated variant.
     for w in range(min(32, width-4), 8, -1):
         h = round(w * source.height/source.width)
         if not 8 <= h <= height:
             continue
-        for right in range(width-4, max(w-1, width-11), -2):
-            for y in range(height-h, max(-1, height-h-14), -2):
+        for right in range(width-4, max(w-1, width-11), -1):
+            for y in range(height-h, max(-1, height-h-14), -1):
                 box = (right-w, y, right, y+h)
                 if sum(delta.crop(box).histogram()[18:]) < w*h*.23:
                     continue
                 candidate = after.crop(box).resize(sample, Image.BILINEAR).crop((1, 1, 7, 7)).tobytes()
-                if sum(abs(a-b) for a, b in zip(candidate, target)) < len(target)*19:
+                if sum(abs(a-b) for a, b in zip(candidate, target)) >= len(target)*13:
+                    continue
+                # Check the whole frame too. A matching interior can be part of a different picture.
+                bounds = tuple(round(v*scale) for v, scale in zip(box, (current.width/width, current.height/height)*2))
+                full = current.crop(bounds).resize((16, 16), Image.BILINEAR).tobytes()
+                if sum(abs(a-b) for a, b in zip(full, detail)) < len(detail)*12:
                     return True
     return False
 

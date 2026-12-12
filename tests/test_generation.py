@@ -236,6 +236,18 @@ class ImageDelivery(unittest.TestCase):
         incoming.paste(source, (12, 290))
         self.assertFalse(_outgoing_thumbnail(before, incoming, source))
 
+    def test_nearby_variant_is_not_a_confirmation(self):
+        from plugins.desktop import _outgoing_thumbnail
+        before = Image.new("RGB", (422, 411), "#f5f5f5")
+        old = Image.new("RGB", (128, 128), (76, 116, 176))
+        new = Image.new("RGB", (128, 128), (60, 100, 160))
+        for source in (old, new):
+            source.paste(tuple(c-45 for c in source.getpixel((0, 0))), (12, 24, 79, 105))
+        after = before.copy()
+        after.paste(old.resize((172, 172)), (195, 223))
+        self.assertTrue(_outgoing_thumbnail(before, after, old))
+        self.assertFalse(_outgoing_thumbnail(before, after, new))
+
     def test_delayed_png_clipboard_focus_and_enter(self):
         from types import SimpleNamespace
         from unittest.mock import MagicMock
