@@ -621,7 +621,7 @@ def _reader(sender, cfg):
     def inspect(info, crop, link):
         return inspect_bubble(info, crop, load_config, capture_screen_pil, link)
     def search(query):
-        return plugin_manager.execute_tool("web_search", {"query": query})
+        return plugin_manager.execute_tool("web_search", {"queries": query} if isinstance(query, list) else {"query": query})
     return Reader(monitor.store, owner, cfg, call_routed_llm, inspect,
                   search if plugin_manager else None, set_last_webpage_info or (lambda *a: None))
 
@@ -1267,6 +1267,20 @@ def image_matches(text, quote, asker, max_age=3600):
         return []
     return pictures.choose(tuple(session().recent_image_records), asker, strip_bot_mentions(text or ""),
                            quote, time.time(), max_age)
+
+
+def _recent_preview(sender, selected):
+    """Use a newer card only for a single, explicit request about visible pixels."""
+    now = time.time()
+    for card in reversed(tuple(session().cards)):
+        if card["owner"] != sender or not 0 <= now-card["seen"] <= 120:
+            continue
+        if selected and (selected[-1]["ts"], selected[-1].get("_order", 0)) >= (card["seen"], card.get("_order", 0)):
+            return None
+        kind = "视频号预览" if card.get("_video") else "卡片预览"
+        return {"has_image": True, "_preview": True, "_img_bytes": card.get("_preview_bytes"),
+                "image_type": kind, "ocr_and_detail": card.get("title", "")[:180]}
+    return None
 
 
 def find_image_for_query(query_text="", quote_info=None, session_key="", max_age_sec=3600, asker=""):
@@ -2410,7 +2424,8 @@ def _complete_turn(sender, content, image_info, system_instruction, user_query, 
 def generate_reply_with_search(sender, content, cfg, recent_history=None, quote_info=None, image_info=None, file_info=None, card_info=None, force_provider=None):
     # 0. Fast-Path Direct Execution (0 Token, <100ms ultra-low latency)
     if image_info and image_info.get("missing"):
-        return "没能唯一定位这次引用的图片，请重发图片或注明要看哪一张。"
+        Library(monitor.store).record("picture", "failed", "missing")
+        return "没能定位到这次要读的图片，请引用那张图片或以文件形式发送原图。"
     if image_info and image_info.get("ambiguous"):
         return "我找到了多张可能的图片。请指明第几张，或重新发送要看的那张图片。"
     question = strip_bot_mentions(content)
@@ -2419,8 +2434,10 @@ def generate_reply_with_search(sender, content, cfg, recent_history=None, quote_
         if card.get("title") and not card.get("url") and not card.get("_stamp"):
             owner = (quote_info or {}).get("quoted_sender") or sender
             for saved in reversed(tuple(session().cards)):
-                if saved["owner"] == owner and saved["title"] == card["title"] and time.time()-saved["seen"] < 120:
-                    cards[idx] = saved
+                if (saved["owner"] == owner and saved["title"] == card["title"] and not saved.get("_video")
+                        and (not card.get("source") or saved.get("source") == card["source"])
+                        and time.time()-saved["seen"] < 120):
+                    cards[idx] = dict(saved)
                     break
     if file_info and not (card_info or extract_urls(content)):
         cards = []
@@ -3007,6 +3024,9 @@ def _process_batch(raw_msgs, chat_img, verified_key, is_in_private_chat, cfg, st
     reply_candidates = []
     new_msg_count = 0
     batch_ts = time.time()
+    for saved in tuple(session().cards):
+        if batch_ts-saved["seen"] > 120:
+            saved.pop("_preview_bytes", None)
 
     # 1. 逐条单调递增时间戳水位线与已见索引定位 (floor_ts + seen_indices)：
     # 微信窗口自上而下严格按时间由旧到新排列 (t_0 <= t_1 <= ... <= t_n)。
@@ -3052,6 +3072,15 @@ def _process_batch(raw_msgs, chat_img, verified_key, is_in_private_chat, cfg, st
                 matched_t = match_and_consume_seen_ts(m_s, m_c, floor_ts, consumed_counts)
                 if matched_t is None and idx == 0:
                     matched_t = match_scrolled_top_fragment_ts(m_c, min_ts=floor_ts)
+            # The next message moves the card. Refresh its geometry without renewing its lifetime.
+            card = m_item["article_card"]
+            if matched_t is not None and card.get("is_card") and card.get("_stamp"):
+                for saved in reversed(tuple(session().cards)):
+                    if (saved["owner"] == m_s and saved["title"] == card.get("title")
+                            and saved.get("source") == card.get("source") and batch_ts-saved["seen"] <= 120):
+                        for field in ("_stamp", "_bounds", "_screen_pos", "_captured", "_preview_bytes"):
+                            saved[field] = card.get(field)
+                        break
             if matched_t is not None or (not identified_image and is_in_task_queue(m_s, m_c)) or (not state.last_processed_ts and idx < last_bot_idx):
                 seen_indices.add(idx)
                 if matched_t is not None:
@@ -3078,6 +3107,8 @@ def _process_batch(raw_msgs, chat_img, verified_key, is_in_private_chat, cfg, st
             if m_s not in ["我们自己", "bot", "AIbot", "Albot", "aibot"] and not is_unknown_placeholder_sender(m_s):
                 pre_saved = save_incoming_image(m_s, r_img, chat_img, msg_ts=batch_ts)
                 if pre_saved:
+                    if session().recent_image_records and session().recent_image_records[-1]["image_path"] == pre_saved:
+                        session().recent_image_records[-1]["_order"] = idx
                     r_img["local_path"] = pre_saved
                     msg_item["_pre_saved_img_path"] = pre_saved
                 r_img["ts"] = batch_ts
@@ -3167,8 +3198,10 @@ def _process_batch(raw_msgs, chat_img, verified_key, is_in_private_chat, cfg, st
             c_src = card_info.get("source", "").strip()
             c_url = card_info.get("url", "").strip()
             if is_in and not is_unknown_placeholder_sender(s):
-                session().cards.append(dict(card_info, owner=s, seen=time.time()))
+                session().cards.append(dict(card_info, owner=s, seen=batch_ts, _order=idx))
             card_prefix = f"[分享文章卡片: 《{c_title}》" + (f" 来源: {c_src}" if c_src else "") + (f" 链接: {c_url}" if c_url else "") + "]"
+            if card_info.get("_video"):
+                card_prefix = f"[视频号预览: {c_title}]"
             clean_tail = re.sub(r'^\[(?:发送文件|分享卡片|分享文章卡片)[:：][^\]]*\]\s*', '', rec_c).strip()
             rec_c = card_prefix + (" " + clean_tail if clean_tail and clean_tail != c_title else "")
         if has_q and q_info.get("quoted_content"):
@@ -3263,7 +3296,9 @@ def _process_batch(raw_msgs, chat_img, verified_key, is_in_private_chat, cfg, st
             target_file_info = file_info
             article_intent = bool(has_card or extract_urls(c) or articles.FOLLOW.search(c)
                                   or (has_q and re.search(r"🔗|《|http|分享文章卡片", str(q_info.get("quoted_content", "")))))
-            if (not article_intent and not has_img and not has_file and not target_file_info and monitor.store and cfg.get("knowledge_enabled", True)
+            visual = bool(not (article_intent or has_q or has_file) and pictures.VISIBLE.search(c)
+                          and not pictures.MULTI.search(c) and not re.search(r"上一张|第[一二三四1-4]张", c))
+            if (not visual and not article_intent and not has_img and not has_file and not target_file_info and monitor.store and cfg.get("knowledge_enabled", True)
                     and not is_unknown_placeholder_sender(s)):
                 target_file_info = monitor.store.lookup(session_key, s, c)
 
@@ -3275,12 +3310,16 @@ def _process_batch(raw_msgs, chat_img, verified_key, is_in_private_chat, cfg, st
                     target_img_info = img_info
                 else:
                     selected = image_matches(c, q_info, s)
-                    if selected and selected[0].get("ambiguous"):
+                    preview = _recent_preview(s, selected) if visual and not is_unknown_placeholder_sender(s) else None
+                    if preview:
+                        target_img_info = preview
+                    elif selected and selected[0].get("ambiguous"):
                         target_img_info = {"ambiguous": True}
                     elif selected:
                         attached = [dict(r, local_path=r["image_path"], has_image=True) for r in selected]
                         target_img_info = dict(attached[-1], batch=attached)
-                    elif has_q and re.search(r"\[图片\]|截图|照片", q_info.get("quoted_content", "")):
+                    elif (visual and re.search(r"提取|识别|读图|长图|图里|截图里", c)) or (
+                            has_q and re.search(r"\[图片\]|截图|照片", q_info.get("quoted_content", ""))):
                         target_img_info = {"missing": True}
 
             reply_candidates.append({

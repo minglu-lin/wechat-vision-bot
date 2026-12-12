@@ -168,6 +168,12 @@ def recognize(load_config, log_msg, call_routed_llm, is_explicit_bot_invocation,
             f'}}\n'
         )
 
+    prompt += (
+        "视频号分享、视频封面是独立预览卡片，article_card.is_card=true，media_type=video，"
+        "source 保留视频号字样，title 抄录可见标题。若是用户发来的截图，按图片处理。"
+        "每条图片和卡片必须给出该条完整边界 box_2d，排除头像、昵称和相邻气泡。"
+        "后面的文字提问单独成条，不把前一条的图片或卡片字段复制给提问。"
+    )
     messages = [
         {
             "role": "user",
@@ -220,6 +226,13 @@ def recognize(load_config, log_msg, call_routed_llm, is_explicit_bot_invocation,
 
     msgs = decode_messages(res["choices"][0]["message"].get("content"))
     for m in msgs:
+        art_card = m.get("article_card") or {}
+        ref_img = m.get("referenced_image")
+        video = bool(art_card.get("is_card") and (art_card.get("media_type") == "video" or
+                     re.search(r"视频号|视频分享|视频预览", art_card.get("source", "")) or
+                     re.match(r"^\[?(?:分享)?视频号", m["content"])))
+        if video and not art_card.get("box_2d") and ref_img and ref_img.get("has_image"):
+            art_card["box_2d"] = ref_img.get("box_2d")
         for field in ("referenced_image", "article_card", "file_attachment", "quote"):
             obj = m.get(field) or {}
             for name in list(obj):
@@ -234,11 +247,17 @@ def recognize(load_config, log_msg, call_routed_llm, is_explicit_bot_invocation,
                 y, x, b, r = box
                 rect = (int(cw*x/1000), int(ch*y/1000), int(cw*r/1000), int(ch*b/1000))
                 if min(rect[2]-rect[0], rect[3]-rect[1]) >= 70:
-                    obj["_stamp"] = hashlib.sha256(chat_img.crop(rect).tobytes()).hexdigest()
+                    region = chat_img.crop(rect)
+                    obj["_stamp"] = hashlib.sha256(region.tobytes()).hexdigest()
+                    if (field == "article_card" and obj.get("is_card") and m.get("is_incoming", True)
+                            and x < 380 and r < 940 and region.width * region.height <= 550000):
+                        buf = io.BytesIO()
+                        region.save(buf, format="PNG")
+                        if buf.tell() <= 768000:
+                            obj["_preview_bytes"] = buf.getvalue()
                     obj["_captured"] = captured
                     obj["_bounds"] = tuple(v + chat_box[k%2] for k, v in enumerate(rect))
                     obj["_screen_pos"] = [chat_box[0]+(rect[0]+rect[2])//2, chat_box[1]+(rect[1]+rect[3])//2]
-        ref_img = m.get("referenced_image")
         if ref_img and ref_img.get("has_image") and ref_img.get("box_2d"):
             box = ref_img["box_2d"]
             if isinstance(box, list) and len(box) == 4:
@@ -272,7 +291,11 @@ def recognize(load_config, log_msg, call_routed_llm, is_explicit_bot_invocation,
                     log_msg(f"计算图片坐标失败: {ce}")
 
         file_att = m.get("file_attachment")
-        art_card = m.get("article_card") or {}
+        if video:
+            art_card["_video"] = True
+            art_card["title"] = art_card.get("title") or m["content"][:180] or "视频号预览"
+            if ref_img:
+                ref_img["has_image"] = False
         if file_att and file_att.get("has_file"):
             fn = file_att.get("file_name", "").strip()
             fn_ext = os.path.splitext(fn)[1].lower()

@@ -124,7 +124,7 @@ const chat=x=>esc(x.replace(/^group:/,'群聊 · ').replace(/^private:/,'私聊 
 const btn=(action,id,s,attr='')=>'<button type="button" data-op="'+action+'" data-id="'+esc(id)+'" '+attr+'>'+s+'</button>';
 let readingDirty=false;
 $('reading_policy').oninput=()=>{readingDirty=true};
-const readLabels={full:'正文完整',partial:'部分正文',blocked:'访问受限',title:'仅标题',search:'搜索摘要',empty:'无正文',failed:'读取失败',images:'仅配图',mismatch:'来源未核实',unclear:'待确认',cleared:'已清缓存',ok:'已识别',crop:'气泡截图',file:'高清文件',viewer:'查看器',mixed:'多来源',article:'文章配图',link:'分享链接',clipboard:'复制链接',verified_search:'检索后核验',reload:'手动重读',card:'分享卡片',provider:'接口异常',missing:'缺少图像',timeout:'剩余时间不足'};
+const readLabels={full:'正文完整',partial:'部分正文',blocked:'访问受限',title:'仅标题',search:'搜索摘要',empty:'无正文',failed:'读取失败',images:'仅配图',mismatch:'来源未核实',unclear:'待确认',cleared:'已清缓存',ok:'已识别',preview:'卡片预览',video:'视频号预览',publisher:'发布方官网',crop:'气泡截图',file:'高清文件',viewer:'查看器',mixed:'多来源',article:'文章配图',link:'分享链接',clipboard:'复制链接',verified_search:'检索后核验',reload:'手动重读',card:'分享卡片',provider:'接口异常',missing:'缺少图像',timeout:'剩余时间不足'};
 function readingPanel(d){
  const policy=$('reading_policy').elements;
  if(!readingDirty)for(const [k,v] of Object.entries(d.reading_policy))policy[k].checked=v;

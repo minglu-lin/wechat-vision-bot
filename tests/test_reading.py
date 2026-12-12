@@ -53,6 +53,157 @@ class Reading(unittest.TestCase):
             ctx.__enter__()
             self.addCleanup(ctx.__exit__, None, None, None)
 
+
+    def scan_card(self, frame, source, title, box):
+        import json
+        from core.vision import recognize
+        result = dict(sender="Alice", is_incoming=True, content="转发 "+title,
+                      article_card=dict(is_card=True, source=source, title=title, url="", box_2d=box,
+                                        _preview_bytes="untrusted", _video=False))
+        answer = {"choices": [{"message": {"content": json.dumps([result])}}]}
+        return recognize(lambda: {}, lambda *a: None, lambda *a, **k: answer, lambda *a: False,
+                         frame, ["bot"], chat_box=(320, 86, 320+frame.width, 86+frame.height))[0]
+
+    def batch(self, frame, messages):
+        with patch.object(bot, "save_msg"):
+            return bot._process_batch(messages, frame, self.key, False, {}, session(), ["bot"],
+                                      False, "", "mention_only", lambda *_: False)[1]
+
+    def test_video_preview_then_extract(self):
+        frame = sample(1200)
+        video = self.scan_card(frame, "视频号 · Example", "公开课海报", [0, 0, 1000, 850])
+        self.assertFalse(self.batch(frame, [video]))
+        ask = dict(sender="Alice", content="@bot 提取这张长图里面的全部数据", is_incoming=True)
+        target = self.batch(frame, [video, ask])[0]
+        info = target["image"]
+        self.assertEqual(info["image_type"], "视频号预览")
+        self.assertEqual(bot.pictures.load(info["_img_bytes"]).size, (272, 160))
+        answer = {"choices": [{"message": {"content": '{"evidence":"Total 1200","quality":"high"}'}}]}
+        with patch.object(bot, "_complete_turn", return_value="记录为 1200") as final, \
+                patch.object(bot, "call_routed_llm", return_value=answer), \
+                patch.object(bot, "inspect_bubble") as inspect, \
+                patch.object(bot.plugin_manager, "execute_tool") as tool:
+            text = bot.generate_reply_with_search("Alice", ask["content"], {}, [], image_info=info)
+            self.assertIn("仅识别视频号预览可见部分", text)
+            self.assertIn("1200", final.call_args.args[4])
+            self.assertTrue(any(p["type"] == "image_url" for p in final.call_args.args[-1]))
+            inspect.assert_not_called()
+            tool.assert_not_called()
+        from core.library import Library
+        self.assertEqual(Library(self.store).snapshot(time.time(), 1)["picture"]["summary"][0]["source"], "video")
+
+    def test_video_missing_crop_not_an_old_image_or_other_user(self):
+        frame = sample(5)
+        video = self.scan_card(frame, "视频号", "课程介绍", [0, 0, 100, 100])
+        self.batch(frame, [video])
+        ask = dict(sender="Alice", content="@bot 提取这张长图的数据", is_incoming=True)
+        self.assertTrue(self.batch(frame, [dict(ask, sender="Bob", content="@bot 读图，长图里是什么")])[0]["image"]["missing"])
+        info = self.batch(frame, [ask])[0]["image"]
+        with patch.object(bot, "_complete_turn") as final:
+            text = bot.generate_reply_with_search("Alice", ask["content"], {}, [], image_info=info)
+            self.assertIn("视频号预览", text)
+            self.assertIn("课程介绍", text)
+            final.assert_not_called()
+        session().cards[-1]["seen"] -= 121
+        self.assertIsNone(bot._recent_preview("Alice", []))
+
+    def test_card_refresh_and_article_routing(self):
+        frame = sample(500)
+        first = self.scan_card(frame, "期刊", "年度分析", [100, 0, 900, 800])
+        self.batch(frame, [first])
+        orig = session().cards[-1]["seen"]
+        second = self.scan_card(frame, "期刊", "年度分析", [0, 0, 800, 800])
+        ask = dict(sender="Alice", content="@bot 总结这篇公众号文章，并分析里面的图表", is_incoming=True)
+        target = self.batch(frame, [second, ask])[0]
+        self.assertFalse(target["image"])
+        self.assertEqual(len(session().cards), 1)
+        self.assertEqual(session().cards[-1]["seen"], orig)
+        self.assertEqual(session().cards[-1]["_bounds"], second["article_card"]["_bounds"])
+        with patch.object(bot, "inspect_bubble", return_value=URL) as inspect, \
+                patch("plugins.base.safe_http_get_bytes", return_value=(article("正文"), "text/html", URL)), \
+                patch.object(bot, "_complete_turn", return_value="已读取"):
+            history = [dict(sender="Alice", content="[分享文章卡片: 《年度分析》 来源: 期刊]", ts=time.time(), time="10:30")]
+            text = bot.generate_reply_with_search("Alice", ask["content"], {}, history)
+            self.assertIn("未取得文内图表", text)
+            self.assertEqual(inspect.call_args.args[0]["_bounds"], second["article_card"]["_bounds"])
+
+    def test_publisher_and_late_result_beyond_snippet(self):
+        from core.reader import Reader
+        title = "新产品完成跨平台系统适配"
+        link = "https://www.cls.cn/detail/1234567"
+        page = ('<title>'+title+'</title><nav>无关栏目</nav><section class="content-box">'
+                '<div class="content">权威正文<img data-src="/chart.png"></div></section><div>其他推荐</div>')
+        hits = [dict(title=title, snippet="二手摘要", url="https://example.org/index"),
+                dict(title=title, url=link)]
+        r = Reader(self.store, (self.key, "Alice"), {"reading_figures": False}, None, None,
+                   lambda _: {"results": hits}, lambda *a: None)
+        with patch("core.articles.latest_bulletin", return_value=None), \
+                patch("plugins.base.safe_http_get_bytes", return_value=(
+                    page.encode(), "text/html", link.replace("www.", "m."))) as fetch:
+            r.articles([dict(title=title, source="财联社")], "总结")
+            self.assertEqual(fetch.call_count, 1)
+        self.assertIn("发布方官网", r.prefix())
+        self.assertIn("权威正文", str(r.notes))
+        for unwanted in ("二手摘要", "其他推荐", "无关栏目"):
+            self.assertNotIn(unwanted, str(r.notes))
+
+    def test_publisher_redirect_and_wrong_title_rejected(self):
+        from core.articles import official_page
+        link = "https://m.cls.cn/detail/1234567"
+        card = dict(title="新产品完成跨平台系统适配", source="财联社")
+        for url, title in (("https://example.org/detail/1234567", card["title"]), (link, card["title"]+"存疑")):
+            page = '<title>'+title+'</title><div class="content">不应使用</div>'
+            with patch("plugins.base.safe_http_get_bytes", return_value=(page.encode(), "text/html", url)):
+                self.assertIsNone(official_page(card, link))
+        with patch("plugins.base.safe_http_get_bytes") as http:
+            self.assertIsNone(official_page(card, "https://m.cls.cn.example.com/detail/1234567"))
+            http.assert_not_called()
+
+    def test_new_bulletin_before_index_and_cache_reload(self):
+        import json
+        from core.library import Library
+        from core.reader import Reader
+        from unittest.mock import Mock
+        title = "芯片 A3.1 Pro 最新测试结果"
+        row = dict(title=title, content="【"+title+"】已验证", id=1234567, ctime=1700000000)
+        link = "https://m.cls.cn/detail/1234567"
+
+        def http(url, **kw):
+            if url == "https://m.cls.cn/telegraph":
+                data = {"props": {"initialState": {"roll_data": [row]}}}
+                return ("<script> __NEXT_DATA__ = "+json.dumps(data)+";</script>").encode(), "text/html", url
+            self.assertEqual(url, link)
+            return ("<title>"+title+'</title><div class="content">主文，测试结果 1024</div>').encode(), "text/html", url
+
+        search = Mock()
+        reader = Reader(self.store, (self.key, "Alice"), {}, None, None, search, lambda *a: None)
+        card = dict(source="财联社", title=title.replace(" ", ""))
+        with patch("plugins.base.safe_http_get_bytes", side_effect=http):
+            reader.articles([card], "总结这篇公众号文章，并分析里面的图表")
+            self.assertIn("发布方官网", reader.prefix())
+            self.assertIn("未取得文内图表", reader.prefix())
+            self.assertIn("1024", str(reader.notes))
+            lib = Library(self.store)
+            saved = lib.snapshot(time.time(), 1)["article"]["items"][0]
+            lib.manage("reading_reload", saved["id"], saved["ts"])
+            self.assertEqual(reader._article(card, False)[0]["source"], "publisher")
+            self.assertEqual(reader._article(card, True)[0]["source"], "publisher")
+        search.assert_not_called()
+
+    def test_bulletin_feed_rejects_ambiguity_or_different_version(self):
+        import json
+        from core.articles import latest_bulletin, matches
+        card = dict(source="财联社", title="产品 A1.2 最新测试结果")
+        row = dict(title=card["title"], content="【"+card["title"]+"】已验证", id=1234567, ctime=1700000000)
+        wrong = dict(row, title="产品 A1.3 最新测试结果")
+        self.assertFalse(matches(card, wrong))
+        for items in ([row, dict(row, id=1234568)], [wrong], [], [dict(row, id="bad")]):
+            data = {"props": {"initialState": {"roll_data": items}}}
+            feed = ("<script>__NEXT_DATA__="+json.dumps(data)+";</script>").encode()
+            with patch("plugins.base.safe_http_get_bytes", return_value=(feed, "text/html", "https://m.cls.cn/telegraph")) as http:
+                self.assertIsNone(latest_bulletin(card))
+                http.assert_called_once()
+
     def test_card_and_punctuation(self):
         self.assertEqual(bot.extract_urls("[分享文章卡片: 《年度分析》 链接: "+URL+"]"), [URL])
         self.assertEqual(bot.extract_urls("请分析"+URL+"，再总结。"), [URL])

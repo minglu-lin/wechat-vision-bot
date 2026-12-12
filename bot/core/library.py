@@ -85,15 +85,17 @@ class Library:
         item = json.loads(row["payload"])
         owner = row["chat"], row["sender"]
         if action == "reading_clear":
-            item = {k: item[k] for k in ("title", "author", "date", "url", "width", "height", "type") if k in item}
+            item = {k: item[k] for k in ("title", "author", "date", "url", "width", "height", "type", "source") if k in item}
             item["status"] = "cleared"
         elif action == "reading_reload" and row["kind"] == "article" and item.get("url"):
-            from .articles import fetch, matches
+            from .articles import fetch, matches, official_page
             start = time.monotonic()
-            fresh = fetch(item["url"], timeout=6)
-            if not fresh["success"] or (item.get("title") and not matches({"title": item["title"], "source": item.get("author")}, fresh)):
+            publisher = item.get("source") == "publisher"
+            fresh = (official_page(dict(title=item["title"], source="财联社"), item["url"])
+                     if publisher else fetch(item["url"], timeout=6))
+            if not fresh or not fresh["success"] or (item.get("title") and not matches({"title": item["title"], "source": item.get("author")}, fresh)):
                 raise ValueError("未能核实原文")
-            item = dict(fresh, chars=len(fresh["body"]), source="reload", read_images=0)
+            item = dict(fresh, chars=len(fresh["body"]), source="publisher" if publisher else "reload", read_images=0)
             self.record("article", item["status"], "reload", start)
         else:
             raise ValueError("不支持此操作")

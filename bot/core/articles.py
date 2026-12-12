@@ -2,6 +2,7 @@
 from difflib import SequenceMatcher
 from html import unescape
 from html.parser import HTMLParser
+import json
 import re
 import time
 from datetime import datetime, timedelta, timezone
@@ -50,13 +51,86 @@ def matches(card, page):
     source, author = _normal(card.get("source")), _normal(page.get("author"))
     if source and author and source != author:
         return False
+    numbers = re.findall(r"\d+", title)
+    if numbers and numbers != re.findall(r"\d+", actual) and not actual.startswith(title):
+        return False
     return bool(title and actual and (title == actual or (len(title) >= 8 and
                 (actual.startswith(title) or SequenceMatcher(None, title[:180], actual[:180]).ratio() >= .9))))
 
 
+def publisher_url(url):
+    """Only public 财联社 detail pages, never a publisher-wide search or redirect."""
+    p = urlsplit(url)
+    if (p.hostname in ("www.cls.cn", "m.cls.cn", "cls.cn") and p.scheme in ("http", "https")
+            and not p.username and not p.password and re.fullmatch(r"/detail/\d{4,12}/?", p.path)):
+        return "https://m.cls.cn"+p.path.rstrip("/")
+    return ""
+
+
+def official_page(card, url):
+    publisher = _normal(card.get("source"))
+    mobile = publisher_url(url) if publisher == "财联社" else ""
+    if not mobile and urlsplit(url).hostname != MP:
+        return None
+    page = fetch(mobile or url, timeout=5)
+    if not page.get("success") or (card.get("date") and card["date"] != page.get("date")):
+        return None
+    if mobile:
+        if (publisher_url(page.get("url", "")) != mobile or not page.get("publisher_body")
+                or _normal(page.get("title")) != _normal(card["title"])):
+            return None
+        page.update(source="publisher", author="财联社")
+    else:
+        if not matches(card, page) or (publisher and not page.get("author")):
+            return None
+        page.update(source="verified_search")
+    return page
+
+
+def latest_bulletin(card):
+    """Resolve recent unindexed bulletins from the public feed, without sending chat text."""
+    title = _normal(card.get("title"))
+    if card.get("source") != "财联社" or len(title) < 8:
+        return None
+    feed = "https://m.cls.cn/telegraph"
+    try:
+        raw, mime, final = base.safe_http_get_bytes(feed, timeout=remaining_timeout(6), max_bytes=1500000)
+        if final != feed or not mime.startswith("text/html"):
+            return None
+        html = raw.decode("utf-8")
+        tag = re.search(r"<script[^>]*>\s*(?:window\.)?__NEXT_DATA__\s*=\s*", html)
+        if not tag:
+            return None
+        data, _ = json.JSONDecoder().raw_decode(html, tag.end())
+        items = data["props"]["initialState"]["roll_data"]
+        if not isinstance(items, list):
+            return None
+        candidates = {str(r["id"]): r for r in items[:100] if isinstance(r, dict) and
+                      _normal(r.get("title")) == title and re.fullmatch(r"[0-9]{4,12}", str(r.get("id", "")))}
+        if len(candidates) != 1:
+            return None
+        ident, row = next(iter(candidates.items()))
+        date = str(datetime.fromtimestamp(int(row["ctime"]), timezone(timedelta(hours=8))).date())
+        if card.get("date") and card["date"] != date:
+            return None
+        url = "https://m.cls.cn/detail/"+ident
+        page = official_page(card, url)
+        if page:
+            page["date"] = page.get("date") or date
+            return page
+        # The feed text can be shorter than the detail page. Never label it as full.
+        content = row.get("content")
+        heading = re.match(r"【(.+?)】", content) if isinstance(content, str) else None
+        if heading and _normal(heading[1]) == title and content[heading.end():].strip():
+            return dict(status="partial", source="publisher", success=True, title=row["title"], date=date,
+                        author="财联社", body=content[:5000], url=url, pictures=[], images=[], image_count=0)
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
+        return None
+
+
 def from_text(text):
     m = re.search(r"\[分享文章卡片:\s*《(.*?)》(?: 来源: (.*?))?(?: 链接: ([^\]]+))?\]", text)
-    if m:
+    if m and "视频号" not in (m[2] or ""):
         return dict(title=m[1], source=m[2] or "", url=m[3] or "")
     return {}
 
@@ -115,17 +189,20 @@ class ArticleParser(HTMLParser):
         self.data = {k: [] for k in ("title", "author", "date", "body", "main")}
         self.meta = {}
         self.pictures = []
-        self.closed = self.has_main = False
+        self.closed = self.has_main = self.publisher_body = False
+        self.publisher = bool(publisher_url(url))
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
         ident = a.get("id")
         region = self.stack[-1][1] if self.stack else "body"
+        publisher_main = self.publisher and tag == "div" and a.get("class") == "content" and region == "body"
         if tag == "meta":
             self.meta[a.get("property") or a.get("name")] = a.get("content") or ""
         if tag in ("script", "style", "noscript", "svg", "nav", "footer", "iframe", "template") or region == "skip":
             region = "skip"
-        elif ident == "js_content" or (tag == "article" and urlsplit(self.url).hostname != MP):
+        elif publisher_main or ident == "js_content" or (tag == "article" and urlsplit(self.url).hostname != MP):
+            self.publisher_body |= publisher_main
             region = "main"
             self.has_main = True
         elif ident in ("activity-name", "js_name", "publish_time"):
@@ -145,7 +222,7 @@ class ArticleParser(HTMLParser):
         if tag not in self.void:
             if len(self.stack) >= 256:
                 raise ValueError("HTML too deeply nested")
-            self.stack.append((tag, region, region == "main" and (ident == "js_content" or tag == "article")))
+            self.stack.append((tag, region, region == "main" and (publisher_main or ident == "js_content" or tag == "article")))
 
     def handle_endtag(self, tag):
         for i in range(len(self.stack)-1, -1, -1):
@@ -191,7 +268,7 @@ class ArticleParser(HTMLParser):
             body = ""
         else:
             status = "full" if self.closed and len(body) <= 80000 and not blocked else "partial"
-        return dict(status=status, success=bool(body), title=title, body=body[:80000],
+        return dict(status=status, success=bool(body), title=title, body=body[:80000], publisher_body=self.publisher_body,
                     author=field("author", "og:article:author", "author"), date=field("date", "article:published_time"),
                     url=self.url, pictures=pics[:30], images=[p["url"] for p in pics[:30]], image_count=len(pics))
 
@@ -200,10 +277,13 @@ def fetch(url, timeout=8, max_chars=80000):
     try:
         if not valid_url(url):
             raise ValueError("invalid article URL")
+        url = publisher_url(url) or url
         raw, mime, final = base.safe_http_get_bytes(url, headers={"Accept-Language": "zh-CN,zh;q=0.9"},
                                                     timeout=remaining_timeout(timeout), max_bytes=4*1024*1024)
         if not mime.lower().startswith(("text/", "application/xhtml")):
             raise ValueError("not HTML")
+        if publisher_url(url) and publisher_url(final) != url:
+            return dict(status="mismatch", success=False, images=[], body="", title="", url=url)
         if urlsplit(url).hostname == MP and (urlsplit(final).hostname != MP or not valid_url(final)):
             return dict(status="blocked", success=False, images=[], body="", title="", url=url)
         m = re.search(r"charset=[\"']?([-\w]+)", mime, re.I)
