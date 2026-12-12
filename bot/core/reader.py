@@ -231,7 +231,7 @@ class Reader:
         if zoom and pics.DETAIL.search(question) and any(r["clarity"] < 45 for r in metrics):
             blocks.extend(self._zoom_blocks(frames, readings, metrics, ""))
         primary = ("openai", self.cfg.get("gpt_think_model", "gpt-6.3-astra"))
-        backup = ("gemini", "gemini-4-argon")
+        backup = ("gemini", "gemini-4-carbon")
         if not self.cfg.get("reading_fallback", True):
             choices = [primary]
         else:

@@ -1,12 +1,13 @@
 """Guard the single physical desktop. Never repeat an ambiguous Enter."""
 import functools
+import io
 import os
 from core.paths import clipboard
 import subprocess
 import threading
 import time
 
-from PIL import ImageChops
+from PIL import Image, ImageChops
 from .runtime import current_chat, current_task, expired
 from .title_guard import identify, title_mask
 
@@ -39,6 +40,34 @@ def _changes(a, b):
     return sum(delta.histogram()[45:])
 
 
+def _outgoing_thumbnail(previous, current, source):
+    """Compare the new right-aligned chat bubble to the actual PNG, ignoring rounded edges."""
+    if current.size != previous.size or min(current.size) < 64:
+        return False
+    size = (current.width//8, current.height//8)
+    before, after = (im.convert("RGB").resize(size, Image.BILINEAR) for im in (previous, current))
+    delta = ImageChops.difference(before, after).convert("L")
+    # An incoming text line or a spinner elsewhere in the chat is insufficient.
+    if sum(delta.histogram()[18:]) < 24:
+        return False
+    sample = (8, 8)
+    target = source.resize(sample, Image.BILINEAR).crop((1, 1, 7, 7)).tobytes()
+    width, height = size
+    for w in range(min(32, width-4), 8, -1):
+        h = round(w * source.height/source.width)
+        if not 8 <= h <= height:
+            continue
+        for right in range(width-4, max(w-1, width-11), -2):
+            for y in range(height-h, max(-1, height-h-14), -2):
+                box = (right-w, y, right, y+h)
+                if sum(delta.crop(box).histogram()[18:]) < w*h*.23:
+                    continue
+                candidate = after.crop(box).resize(sample, Image.BILINEAR).crop((1, 1, 7, 7)).tobytes()
+                if sum(abs(a-b) for a, b in zip(candidate, target)) < len(target)*19:
+                    return True
+    return False
+
+
 @serialized
 def deliver(data, mime, capture, load_config, click, display, xtest, X, XK):
     """Confirm a paste, the same window and local UI response. This is not a server ACK."""
@@ -47,8 +76,13 @@ def deliver(data, mime, capture, load_config, click, display, xtest, X, XK):
     if task and (not expected or expired()):
         return False, "inactive"
     d = None
-    committed = False
+    committed = pasted_once = False
     try:
+        source = None
+        if mime == "image/png":
+            with Image.open(io.BytesIO(data)) as original:
+                original.thumbnail((128, 128))
+                source = original.convert("RGB")
         img, wins = capture()
         if not wins or not data:
             return False, "no window or payload"
@@ -107,27 +141,36 @@ def deliver(data, mime, capture, load_config, click, display, xtest, X, XK):
         # Do not overwrite a pending manual draft, nor paste on top of a previous failed paste.
         if sum(previous.convert("L").histogram()[:135]) > 45:
             return False, "draft"
+        pasted_once = True
         press(XK.XK_v, ctrl=True)
-        time.sleep(.55 if mime == "image/png" else .25)
-        pasted, windows = capture()
-        if not verified(pasted, windows):
-            return False, "target changed"
-        pasted_editor = pasted.crop(editor)
-        if _changes(previous, pasted_editor) < 20:
+        for attempt in range(7 if source else 1):
+            time.sleep(.55 if source and attempt == 0 else .25)
+            pasted, windows = capture()
+            if not verified(pasted, windows):
+                return False, "paste interrupted"
+            if _changes(previous, pasted.crop(editor)) >= (100 if source else 20):
+                break
+        else:
             return False, "paste unconfirmed"
         committed = True
         press(XK.XK_Return)
-        for _ in range(8):
-            time.sleep(.22)
+        baseline = before.crop(chat_box)
+        for _ in range(18 if source else 8):
+            time.sleep(.25 if source else .22)
             after, windows = capture()
             if not verified(after, windows):
-                break
-            if (_changes(after.crop(editor), previous) <= 45 and
-                    _changes(after.crop(chat_box), pasted.crop(chat_box)) >= 60):
+                return False, "unconfirmed"
+            if _changes(after.crop(editor), previous) > 45:
+                continue
+            current = after.crop(chat_box)
+            if source:
+                if _outgoing_thumbnail(baseline, current, source):
+                    return True, "UI confirmed"
+            elif _changes(current, pasted.crop(chat_box)) >= 60:
                 return True, "UI confirmed"
-        return False, "unconfirmed"
+        return False, "thumbnail missing" if source else "unconfirmed"
     except Exception:
-        return False, "unconfirmed" if committed else "desktop unavailable"
+        return False, "unconfirmed" if committed else "paste interrupted" if pasted_once else "desktop unavailable"
     finally:
         if d is not None:
             try:

@@ -82,7 +82,13 @@ class PluginManager:
         ) else None
         if actions is not None:
             if name in actions:
-                return actions[name]
+                prior = actions[name]
+                if not (name == "generate_ai_image" and prior.get("retryable")
+                        and not task.get("image_corrected") and args != task.get("image_args")):
+                    return prior
+                task["image_corrected"] = True
+            if name == "generate_ai_image":
+                task["image_args"] = args
             # Record an uncertain result before a sender can raise after pressing Enter.
             actions[name] = {"status": "unconfirmed", "image_sent_to_wechat": False}
         try:
@@ -119,7 +125,7 @@ class PluginManager:
             if kwargs is not None:
                 try:
                     res = self.execute_tool(p_name, kwargs)
-                    if isinstance(res, dict) and res.get("error"):
+                    if isinstance(res, dict) and res.get("error") and p_name != "generate_ai_image":
                         continue
                     reply = plugin.format_fast_reply(res)
                     if reply:

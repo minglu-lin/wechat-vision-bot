@@ -16,6 +16,11 @@ from plugins.openai_pool import get_openai_pool_status, manage_openai_key
 from plugins.serper_pool import get_serper_keys
 
 
+# Standard USD per 1M input/output tokens. Historical usage keeps its original model ID.
+# https://aistudio.google.com/docs/pricing and https://developers.openai.com/api/docs/models/gpt-6.3-astra
+DEFAULT_PRICES = {"gpt-6.3-astra": [8, 40], "gemini-3.1-flash-lite": [0.25, 1.5],
+                  "gemini-4-carbon": [4, 20], "gemini-4-argon": [4, 20]}
+
 READ_OPTIONS = ("reading_hd", "reading_desktop", "reading_figures", "reading_cache", "reading_fallback",
                 "reading_original", "reading_ocr", "reading_tiles", "reading_zoom")
 
@@ -76,11 +81,13 @@ class Operations:
         cfg = self.config()
         store = self.monitor.store
         hours = hours if hours in (1, 24, 168, 720) else 24
-        prices = cfg.get("model_prices") or {}
+        overrides = cfg.get("model_prices") or {}
+        prices = {**DEFAULT_PRICES, **overrides}
         keys = get_openai_pool_status()
         now = time.time()
         return dict(ok=True, now=now, hours=hours, live=self.monitor.snapshot(),
                     system=self.checks, policy=policy(cfg), keys=keys, search=len(get_serper_keys()),
+                    generation=store.generations(hours, now), price_overrides=list(overrides),
                     prices=prices, usage=store.stats(hours, prices, now), inventory=store.inventory(),
                     reading=Library(store).snapshot(now, hours),
                     reading_policy={k: cfg.get(k, True) for k in READ_OPTIONS},

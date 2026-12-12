@@ -1,7 +1,7 @@
 {
   "gemini_api_key": "",
   "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
-  "model": "gemini-4-argon",
+  "model": "gemini-4-carbon",
   "image_model": "gpt-6.3-astra",
   "openai_api_key": "",
   "openai_api_keys": [],

@@ -6,7 +6,7 @@ Supports:
 1. generate_ai_image:
    - Text-to-Image (文生图) & Image-to-Image (垫图重制/改图/风格迁移) using OpenAI GPT-6.3 Astra (/v1/responses image_generation)
    - High-fidelity output, zero watermarks
-   - Seamless fallback to Gemini (gemini-3-pro-image / gemini-2.5-flash-image) and Pollinations.ai if primary API unavailable
+   - Use another configured provider only after an explicit refusal of the request by the key or quota checks.
 2. search_image: Live photo, wallpaper & meme search via Bing Async Image API
 Images are downloaded and dispatched directly to WeChat chat via X11 clipboard.
 """
@@ -17,11 +17,13 @@ import json
 import re
 import os
 import random
+import secrets
 import base64
 import io
 import time
-from core.metrics import monitor
-from .runtime import session, private_dir, reference_photo, current_task, remaining_timeout
+from core.metrics import category, monitor
+from . import generation as jobs
+from .runtime import session, private_dir, current_task, remaining_timeout
 from PIL import Image
 from .base import BasePlugin, safe_http_get_bytes
 
@@ -292,186 +294,138 @@ class GenerateImagePlugin(BasePlugin):
     def match_fast_path(self, text: str):
         if _is_financial_chart_query(text):
             return None
+        if jobs.direct(text):
+            return {"prompt": text}
         return super().match_fast_path(text)
 
-    def execute(self, prompt: str, aspect_ratio: str = "1:1", use_ref_image: bool = False, ref_image_path: str = None, **kwargs) -> dict:
-        p = (prompt or "").strip()
-        if not p:
-            return {"error": "未提供生图提示词"}
-
-        seed = random.randint(1000, 9999999)
-        tmp_dir = private_dir()
-        local_png = os.path.join(tmp_dir, f"wechat_ai_gen_{seed}.png")
-
-        # Check if user intent is image remixing (图生图)
-        is_remix = use_ref_image or any(k in p for k in ["重制", "改图", "修改", "换成", "变成", "参考", "仿照", "垫图", "照片里", "图里", "里面的人"])
-
-        # Determine reference image (ONLY use clean cropped recent photos, NEVER whole UI screenshots or stale files!)
-        # Only the current task's verified attachment may be submitted for editing.
-        ref_path = reference_photo() if current_task() else ref_image_path
-        if is_remix and not (ref_path and os.path.isfile(ref_path)):
-            return {"error": "未找到本会话的参考图，请重新发送图片。"}
-
+    def execute(self, prompt: str = "", aspect_ratio: str = "1:1", use_ref_image: bool = False,
+                ref_image_path: str = None, **kwargs) -> dict:
         cfg = _get_config()
-        api_key = cfg.get("api_key") or cfg.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY", "")
-        img_model = (cfg.get("image_model") or "gpt-6.3-astra").strip()
-        gen_success = False
-        used_model = ""
-        ref_b64 = ""
+        model = (cfg.get("image_model") or "gpt-6.3-astra").strip()
+        p = prompt.strip() if isinstance(prompt, str) else ""
+        target = (current_task() or {}).get("target", {})
+        text = (current_task() or {}).get("image_query") or re.sub(r"^@\S+\s+", "", target.get("content") or "").strip() or p
+        mode = jobs.intent(text, use_ref_image is True)
+        job = jobs.start(mode, model)
 
-        if is_remix and ref_path and os.path.exists(ref_path):
+        def failed(reason, message, retryable=False, uncertain=False):
+            jobs.update(job, generation="uncertain" if uncertain else "failed", reason=reason)
+            return {"error": message, "reason": reason, "retryable": retryable}
+
+        try:
+            p, ratio, path = jobs.resolve(mode, text, p, aspect_ratio, ref_image_path)
+            if mode == "resend":
+                if not path:
+                    return failed("missing_reference", "没有找到你最近一小时的生成图，请重新发图。")
+                jobs.update(job, model="", generation="skipped")
+                return self._deliver(job, path)
+            if not p:
+                return failed("missing_prompt", "请说明想画的内容，我没有找到可复用的描述。", True)
+            if mode in ("edit", "remix") and not path:
+                return failed("missing_reference", "没有找到对应的参考图，请发原图后再说要改哪里。", True)
+            ref = _encode_ref_image_b64(path) if path else ""
+        except (OSError, ValueError, Image.DecompressionBombError):
+            return failed("invalid_reference", "参考图读取失败，请重新发送原图。", True)
+
+        instruction = p
+        if mode == "edit":
+            instruction = "局部修改参考图。只改变指定内容，保留其余主体、构图和细节。" + p
+        elif mode == "remix":
+            instruction = "根据参考图重绘，遵循以下要求。" + p
+        try:
+            raw = self._generate(job, cfg, instruction, ratio, ref)
+        except Exception as exc:
+            reason = category(exc)
+            uncertain = reason in ("timeout", "transport", "provider", "internal")
+            return failed(reason, "生图请求结果未知，已停止自动重试，避免重复收费。" if uncertain
+                          else "生图接口没有返回可用图片，请稍后再试。", uncertain=uncertain)
+        if not raw:
+            return failed(job["reason"] or "no_key", "当前没有可用的生图通道，请检查密钥或额度。")
+        filename = "wechat_ai_gen_" + secrets.token_hex(12) + ".png"
+        try:
+            path = os.path.join(private_dir(), filename)
+            with Image.open(io.BytesIO(raw)) as im:
+                im.convert("RGB").save(path, "PNG")
+        except (OSError, ValueError, Image.DecompressionBombError):
+            return failed("invalid_image", "图片解码或保存失败，未重复请求生图。")
+        jobs.update(job, generation="ok", filename=filename, ratio=ratio,
+                    prompt=p[:8000] if job["sender"] else "", reason="")
+        return self._deliver(job, path)
+
+    @staticmethod
+    def _generate(job, cfg, prompt, ratio, ref):
+        from .openai_pool import get_active_openai_keys, handle_openai_http_error
+        model = job["model"]
+        openai_first = model.lower().startswith(("gpt-", "chatgpt-", "o1", "o3", "o4"))
+        gemini_key = cfg.get("api_key") or cfg.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY", "")
+        keys = list(dict.fromkeys(get_active_openai_keys()))
+        routes = [("openai", model if openai_first else "gpt-6.3-astra", key) for key in keys]
+        if gemini_key.startswith(("AQ.", "AIza")):
+            fallback = [("gemini", m, gemini_key) for m in dict.fromkeys(
+                ["gemini-3-pro-image", "gemini-2.5-flash-image"] if openai_first else [model, "gemini-3-pro-image"])]
+            routes = routes + fallback if openai_first else fallback + routes
+
+        for provider, name, key in routes:
+            if name.startswith("gpt-image-") and ref:
+                name = "gpt-6.3-astra"
+            remaining_timeout(1)
+            jobs.update(job, attempts=job["attempts"]+1, model=name)
             try:
-                ref_b64 = _encode_ref_image_b64(ref_path)
-            except Exception:
-                return {"error": "参考图读取失败，请重新发送。"}
-
-        is_openai_primary = any(img_model.lower().startswith(p) for p in ("gpt-", "chatgpt-", "o1", "o3", "o4"))
-
-        def _try_openai():
-            nonlocal gen_success, used_model
-            if gen_success:
-                return
-            try:
-                from .openai_pool import get_active_openai_keys, handle_openai_http_error
-                oai_keys = get_active_openai_keys()
-            except Exception:
-                oai_keys = []
-                handle_openai_http_error = None
-            if not oai_keys:
-                return
-            responses_url = _resolve_openai_responses_url(cfg)
-            target_openai_model = img_model if is_openai_primary else "gpt-6.3-astra"
-            for cur_k in oai_keys:
-                if gen_success:
-                    break
-                try:
-                    if target_openai_model.lower().startswith("gpt-image-") and not ref_b64:
-                        raw = _generate_via_openai_images_api(
-                            cur_k,
-                            responses_url,
-                            target_openai_model,
-                            p,
-                            aspect_ratio=aspect_ratio,
-                            timeout=60,
-                        )
+                if provider == "openai":
+                    url = _resolve_openai_responses_url(cfg)
+                    if name.startswith("gpt-image-"):
+                        raw = _generate_via_openai_images_api(key, url, name, prompt, aspect_ratio=ratio, timeout=60)
                     else:
-                        # gpt-6.3-astra (and img2img remixes) run via /v1/responses + image_generation tool
-                        resp_model = "gpt-6.3-astra" if target_openai_model.lower().startswith("gpt-image-") else target_openai_model
-                        raw = _generate_via_openai_responses(
-                            cur_k,
-                            responses_url,
-                            resp_model,
-                            p,
-                            aspect_ratio=aspect_ratio,
-                            ref_b64=ref_b64,
-                            timeout=65,
-                        )
-                    if raw:
-                        Image.open(io.BytesIO(raw)).convert("RGB").save(local_png, "PNG")
-                        gen_success = True
-                        used_model = target_openai_model
-                        break
-                except urllib.error.HTTPError as he:
-                    err_body = ""
-                    try:
-                        err_body = he.read().decode("utf-8", "ignore")
-                    except Exception:
-                        pass
-                    if handle_openai_http_error:
-                        kind = handle_openai_http_error(cur_k, he.code, err_body)
-                        if kind in ("quota_exhausted", "rate_limited", "authentication", "permission", "billing_error"):
-                            continue
-                    break
-                except Exception:
-                    break
-
-        def _try_gemini():
-            nonlocal gen_success, used_model
-            if gen_success or not (api_key and (api_key.startswith("AQ.") or api_key.startswith("AIza"))):
-                return
-            models_to_try = []
-            if not is_openai_primary and img_model:
-                models_to_try.append(img_model)
-            for fallback_m in ("gemini-3-pro-image", "gemini-2.5-flash-image"):
-                if fallback_m not in models_to_try:
-                    models_to_try.append(fallback_m)
-
-            for target_model in models_to_try:
-                if gen_success:
-                    break
-                try:
-                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{target_model}:generateContent?key={api_key}"
-                    parts = [{"text": p}]
-                    if ref_b64:
-                        parts.append({"inlineData": {"mimeType": "image/png", "data": ref_b64}})
-
-                    payload = {"contents": [{"parts": parts}]}
+                        raw = _generate_via_openai_responses(key, url, name, prompt, aspect_ratio=ratio,
+                                                             ref_b64=ref, timeout=65)
+                else:
+                    parts = [{"text": prompt}]
+                    if ref:
+                        parts.append({"inlineData": {"mimeType": "image/png", "data": ref}})
                     req = urllib.request.Request(
-                        url,
-                        data=json.dumps(payload).encode("utf-8"),
-                        headers={"Content-Type": "application/json"},
-                    )
-                    res = monitor.request(req, remaining_timeout(40), target_model, "image", validate=_check_image)
+                        f"https://generativelanguage.googleapis.com/v1beta/models/{name}:generateContent",
+                        data=json.dumps({"contents": [{"parts": parts}]}).encode(),
+                        headers={"Content-Type": "application/json", "x-goog-api-key": key})
+                    res = monitor.request(req, remaining_timeout(40), name, "image", validate=_check_image)
+                    raw = next((base64.b64decode(part["inlineData"]["data"])
+                                for part in res["candidates"][0]["content"]["parts"] if "inlineData" in part), None)
+                if not raw:
+                    raise ValueError("missing image")
+                return raw
+            except urllib.error.HTTPError as exc:
+                # Only an explicit refusal before generation permits another billable attempt.
+                if provider == "openai":
+                    handle_openai_http_error(key, exc.code, exc.read(8192).decode("utf8", "ignore"))
+                if exc.code not in (401, 402, 403, 429):
+                    raise
+                jobs.update(job, reason=category(exc))
+        return None
 
-                    cand = res.get("candidates", [{}])[0].get("content", {}).get("parts", [])
-                    for part in cand:
-                        if "inlineData" in part:
-                            raw = base64.b64decode(part["inlineData"]["data"])
-                            Image.open(io.BytesIO(raw)).convert("RGB").save(local_png, "PNG")
-                            gen_success = True
-                            used_model = target_model
-                            break
-                except Exception:
-                    continue
-
-        # 1. Primary Engine: OpenAI GPT-6.3 Astra (default) -> Fallback: Gemini Image -> Pollinations
-        if is_openai_primary:
-            _try_openai()
-            _try_gemini()
-        else:
-            _try_gemini()
-            _try_openai()
-
-        # 2. Fallback Engine: Pollinations.ai (Flux.1 / SDXL, free fallback)
-        if not gen_success:
-            if aspect_ratio == "16:9":
-                w, h = 1024, 576
-            elif aspect_ratio == "9:16":
-                w, h = 576, 1024
-            else:
-                w, h = 768, 768
-
-            enc_prompt = urllib.parse.quote(p)
-            url = f"https://image.pollinations.ai/prompt/{enc_prompt}?width={w}&height={h}&nologo=true&seed={seed}"
-
+    @staticmethod
+    def _deliver(job, path):
+        for attempt in (1, 2):
+            jobs.update(job, delivery="running", send_attempts=attempt)
             try:
-                raw, _, _ = safe_http_get_bytes(url, headers={"User-Agent": "WeChatBot/2.0"}, timeout=25, max_bytes=12 * 1024 * 1024)
-                Image.open(io.BytesIO(raw)).convert("RGB").save(local_png, "PNG")
-                used_model = "pollinations"
-            except Exception as e:
-                return {"error": f"AI 绘画服务请求异常: {e}"}
-
-        # Dispatch send if sender hook is registered
-        sent_ok = _send_once(local_png)
-
-        return {
-            "status": "success" if sent_ok else "unconfirmed",
-            "type": "image",
-            "model": used_model,
-            "image_sent_to_wechat": sent_ok,
-            "prompt": p,
-            "is_remix": is_remix,
-            "image_path": local_png,
-            "message": "图片已发送" if sent_ok else "图片已生成，未确认送达",
-        }
+                result = _IMAGE_SENDER(path) if _IMAGE_SENDER else (False, "no sender")
+                ok, reason = result if isinstance(result, tuple) else (bool(result), "unconfirmed")
+            except Exception:
+                ok, reason = False, "unconfirmed"
+            if ok or reason not in jobs.BEFORE_PASTE or attempt == 2:
+                break
+            time.sleep(.35)
+        state, reason = jobs.delivery_result(ok, reason)
+        jobs.update(job, delivery=state, reason=reason)
+        return dict(status="success" if ok else "unconfirmed", type="image", model=job["model"],
+                    image_sent_to_wechat=bool(ok), is_remix=job["mode"] in ("edit", "remix"),
+                    image_path=path, mode=job["mode"], reason=reason,
+                    message="微信界面已显示图片" if ok else "未确认图片发送")
 
     def format_fast_reply(self, result: dict) -> str:
-        if result.get("image_sent_to_wechat") is False:
-            return "图片未确认送达，请检查当前会话。"
         if "error" in result:
-            return f"作图出了点问题：{result['error']}"
-        action = "重制好了" if result.get("is_remix") else "画好了"
-        return f"{action}，图发在上面了。"
+            return result["error"]
+        if result.get("image_sent_to_wechat") is False:
+            return "图片已保存，未确认发送。需要时请说「重发刚才那张图」。"
+        return "图片已在微信界面显示。"
 
 
 class SearchImagePlugin(BasePlugin):

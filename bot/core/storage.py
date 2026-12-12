@@ -16,6 +16,12 @@ class Store:
                     ts REAL, model TEXT, stage TEXT, elapsed INTEGER, ok INTEGER,
                     input INTEGER, output INTEGER, category TEXT);
                 CREATE INDEX IF NOT EXISTS usage_ts ON api_usage(ts);
+                CREATE TABLE IF NOT EXISTS image_jobs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, mode TEXT, model TEXT, generation TEXT,
+                    delivery TEXT, reply TEXT, reason TEXT, reply_reason TEXT,
+                    attempts INTEGER, send_attempts INTEGER, chat TEXT, sender TEXT,
+                    filename TEXT, prompt TEXT, ratio TEXT);
+                CREATE INDEX IF NOT EXISTS image_job_ts ON image_jobs(ts);
                 CREATE TABLE IF NOT EXISTS notes (
                     id INTEGER PRIMARY KEY AUTOINCREMENT, chat TEXT, sender TEXT, kind TEXT, title TEXT, body TEXT, ts REAL,
                     UNIQUE(chat,sender,kind,title));
@@ -66,9 +72,12 @@ class Store:
             for row in rows:
                 item = dict(row)
                 rates = prices.get(item["model"])
-                item["cost"] = None
+                item.update(cost=None, cost_in=None, cost_out=None, average=None)
                 if rates and item["known"]:
-                    item["cost"] = (rates[0]*item["bill_in"] + rates[1]*item["bill_out"])/1e6
+                    item["cost_in"] = rates[0]*item["bill_in"]/1e6
+                    item["cost_out"] = rates[1]*item["bill_out"]/1e6
+                    item["cost"] = item["cost_in"] + item["cost_out"]
+                    item["average"] = item["cost"]/item["known"]
                 models.append(item)
             trend = [dict(r) for r in db.execute("""SELECT CAST((ts-?)/? AS INTEGER) bucket,
                 count(*) calls,sum(ok) success FROM api_usage WHERE ts>=? AND ts<? GROUP BY bucket ORDER BY bucket""",
@@ -78,6 +87,46 @@ class Store:
             recent = [dict(r) for r in db.execute("""SELECT ts,model,stage,elapsed,ok,category FROM api_usage
                 WHERE ts>=? AND ts<? ORDER BY ts DESC LIMIT 12""", (start, end))]
             return dict(models=models, trend=trend, errors=failures, recent=recent)
+
+    def save_job(self, job):
+        with self.db() as db:
+            if job["id"] is not None:
+                db.execute("""UPDATE image_jobs SET ts=:ts,mode=:mode,model=:model,generation=:generation,
+                    delivery=:delivery,reply=:reply,reason=:reason,reply_reason=:reply_reason,attempts=:attempts,
+                    send_attempts=:send_attempts,filename=:filename,prompt=:prompt,ratio=:ratio WHERE id=:id""", job)
+                return job["id"]
+            cursor = db.execute("""INSERT INTO image_jobs
+                (id,ts,mode,model,generation,delivery,reply,reason,reply_reason,attempts,send_attempts,
+                 chat,sender,filename,prompt,ratio)
+                VALUES (:id,:ts,:mode,:model,:generation,:delivery,:reply,:reason,:reply_reason,
+                        :attempts,:send_attempts,:chat,:sender,:filename,:prompt,:ratio)""", job)
+            return cursor.lastrowid
+
+    def last_generated(self, chat, sender):
+        if not chat or not sender:
+            return None
+        now = time.time()
+        with self.db() as db:
+            return db.execute("""SELECT ts,filename,prompt,ratio,model FROM image_jobs
+                WHERE chat=? AND sender=? AND generation='ok' AND ts BETWEEN ? AND ?
+                ORDER BY ts DESC,id DESC LIMIT 1""", (chat, sender, now-3600, now)).fetchone()
+
+    def generations(self, hours, now=None):
+        now = time.time() if now is None else now
+        bounds = (now-hours*3600, now)
+        with self.db() as db:
+            db.execute("BEGIN")
+            totals = db.execute("""SELECT count(*) total, count(CASE WHEN generation='ok' THEN 1 END) generated,
+                count(CASE WHEN generation IN ('ok','failed','uncertain') THEN 1 END) completed,
+                count(CASE WHEN delivery='confirmed' THEN 1 END) confirmed,
+                count(CASE WHEN delivery IN ('confirmed','uncertain','failed') THEN 1 END) sent,
+                count(CASE WHEN delivery='uncertain' THEN 1 END) uncertain
+                FROM image_jobs WHERE ts>=? AND ts<?""", bounds).fetchone()
+            recent = db.execute("""SELECT ts,mode,model,generation,delivery,reply,reason,reply_reason,
+                attempts,send_attempts FROM image_jobs WHERE ts>=? AND ts<? ORDER BY ts DESC,id DESC LIMIT 40""", bounds)
+            requests = db.execute("""SELECT ts,model,elapsed,ok,category FROM api_usage
+                WHERE stage='image' AND ts>=? AND ts<? ORDER BY ts DESC LIMIT 40""", bounds)
+            return dict(totals, recent=[dict(r) for r in recent], requests=[dict(r) for r in requests])
 
     def congested(self, model, slow_ms):
         with self.db() as db:
@@ -146,6 +195,7 @@ class Store:
 
     def forget(self, chat, sender):
         with self.db() as db:
+            db.execute("DELETE FROM image_jobs WHERE chat=? AND sender=?", (chat, sender))
             db.execute("DELETE FROM notes WHERE chat=? AND sender=?", (chat, sender))
             db.execute("DELETE FROM reading_cache WHERE chat=? AND sender=?", (chat, sender))
 
@@ -157,6 +207,9 @@ class Store:
     def cleanup(self, days):
         now = time.time()
         with self.db() as db:
+            db.execute("DELETE FROM image_jobs WHERE ts<?", (now-30*86400,))
+            db.execute("""UPDATE image_jobs SET chat='',sender='',filename='',prompt=''
+                          WHERE ts<? AND chat!=''""", (now-3600,))
             db.execute("DELETE FROM api_usage WHERE ts<?", (now-90*86400,))
             db.execute("DELETE FROM reading_events WHERE ts<?", (now-30*86400,))
             db.execute("DELETE FROM picture_stats WHERE ts<?", (now-30*86400,))

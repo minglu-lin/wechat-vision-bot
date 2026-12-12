@@ -26,7 +26,7 @@ section{display:none;gap:18px;min-width:0}section.active{display:grid}article,.s
 <article><div class="head"><h2>部署检查</h2><button data-op="check">重新自检</button></div><div class="row" id="checks"></div><p class="note" id="checktime"></p></article>
 </section>
 <section id="models">
-<article><div class="head"><h2>调用与用量</h2><span id="cost"></span></div><div id="modeltable"></div><div id="failures" class="row"></div><p class="note">统计模型接口的每次请求，包含重试、截图识别与生图。费用按当前单价和已返回的输入、输出 Token 估算。未返回用量的请求、缓存折扣和其他计费项目未计入。</p></article>
+<article><div class="head"><h2>调用与用量</h2><span id="cost"></span></div><div id="modeltable"></div><div id="failures" class="row"></div><p class="note">统计模型接口的每次请求，包含重试、截图识别与生图。单价为美元 / 百万 Token。费用按当前单价和完整用量估算，均价只计入可计价请求。未计缓存折扣、长上下文阶梯、图片生成工具等额外费用，不代表实际账单。</p></article>
 <div class="grid"><article><div class="head"><h2>路由与数据保留</h2></div>
 <form id="policy" class="fields">
 <label class="check wide"><input type="checkbox" name="adaptive_routing">智能分流普通对话</label>
@@ -41,11 +41,21 @@ section{display:none;gap:18px;min-width:0}section.active{display:grid}article,.s
 <label class="wide">模型 ID<input name="model" list="modelslist" required maxlength="100" placeholder="选择或输入模型"><datalist id="modelslist"></datalist></label>
 <label>输入 · 美元 / 百万 Token<input name="input" type="number" min="0" max="100000" step="any" required></label>
 <label>输出 · 美元 / 百万 Token<input name="output" type="number" min="0" max="100000" step="any" required></label>
-<div class="actions"><button class="primary">保存单价</button></div></form><div id="pricetable"></div></article></div></section>
+<div class="actions"><button class="primary">保存单价</button></div></form><p class="note">默认采用标准 API 公开单价。自定义单价优先，保存后会重算当前时间段的估算费用。</p><div id="pricetable"></div></article></div></section>
 <section id="keys"><article><div class="head"><h2>OpenAI 密钥池</h2><small id="keytotal"></small></div><div id="keytable"></div><p class="note">可用数量根据本地冷却、认证及额度错误判断，不代表服务商账户余额。切换主密钥对下一次请求生效。</p></article>
 <article><div class="head"><h2>新增密钥</h2></div><form id="add" class="fields" autocomplete="off">
 <label>API Key<input type="password" name="key" autocomplete="new-password" minlength="16" maxlength="512" required></label>
 <label>每月重置日（1 至 31）<input name="reset_day" type="number" min="1" max="31" value="27" required></label><div class="actions"><button class="primary">加入密钥池</button><a class="link" href="/console#search">管理 Serper 搜索密钥 ↗</a></div></form></article></section>
+<section id="generation">
+<div class="stats" id="generation_stats"></div>
+<article><div class="head"><h2>生图与微信投递</h2><span id="generation_total"></span></div>
+<div id="generation_table"></div>
+<p class="note">显示当前时间段最近 40 条记录。生成成功率不含重发，图片确认率包含重发和未确认的发送尝试。确认依据为微信本机界面出现对应缩略图，无法验证对方是否收到。正常发图后省略文字回复。</p>
+<p class="note">一小时内，同一会话的原发送者可说「把背景换成海边」继续改图，或说「重发刚才那张图」复用原图。发送结果不明时不会自动重发。</p>
+</article>
+<article><div class="head"><h2>生图接口明细</h2><span>最近 40 次请求</span></div>
+<div id="generation_requests"></div><p class="note">保留升级前已有的接口记录。接口成功只说明服务返回了图片，无法推断微信投递结果。一次任务可能包含多个接口请求，重发原图不调用生图接口。</p>
+</article></section>
 <section id="pictures">
 <div class="stats" id="picture_stats"></div>
 <div class="grid">
@@ -95,7 +105,7 @@ const esc=x=>String(x??'—').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>'
 const num=x=>x==null?'—':Number(x).toLocaleString('zh-CN',{maximumFractionDigits:8}), pct=x=>x==null?'—':num(x)+'%', ms=x=>x==null?'—':x>=1000?(x/1000).toFixed(1)+' 秒':num(x)+' ms';
 const at=(x,short=false)=>x?new Date(x*1000).toLocaleString('zh-CN',{...(short?{}:{month:'2-digit',day:'2-digit'}),hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}):'—';
 const duration=s=>s>=86400?Math.floor(s/86400)+' 天 '+Math.floor(s%86400/3600)+' 小时':s>=3600?Math.floor(s/3600)+' 小时 '+Math.floor(s%3600/60)+' 分':s>=60?Math.floor(s/60)+' 分 '+Math.floor(s%60)+' 秒':Math.floor(s)+' 秒';
-const nav=[['overview','运行概览','M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z'],['models','模型与用量','M3 20V4m0 16h18M8 15v-4m5 4V5m5 10V8'],['keys','密钥管理','M14 13a6 6 0 1 0-3-3l-8 8v3h4v-3h3v-2zM16 8h.1'],['pictures','图片识别','M3 4h18v16H3zM3 16l5-5 4 4 3-3 6 6M16 8h1'],['articles','文章阅读','M5 3h14v18H5zM9 8h6M9 12h6M9 16h4'],['library','记忆与文件','M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v10H3zM3 10h18'],['alerts','主动提醒','M5 10a7 7 0 0 1 14 0v5l2 3H3l2-3zM10 21h4'],['finance','行情分析','M3 17l6-6 4 4 8-10m-6 0h6v6'],['console','远程控制','M3 4h18v13H3zM12 17v4M8 21h8']];
+const nav=[['overview','运行概览','M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z'],['models','模型与用量','M3 20V4m0 16h18M8 15v-4m5 4V5m5 10V8'],['keys','密钥管理','M14 13a6 6 0 1 0-3-3l-8 8v3h4v-3h3v-2zM16 8h.1'],['generation','图片生成','M3 5h12v14H3zM3 15l4-4 4 4 2-2 2 2M19 2v8m-4-4h8M9 8h.1'],['pictures','图片识别','M3 4h18v16H3zM3 16l5-5 4 4 3-3 6 6M16 8h1'],['articles','文章阅读','M5 3h14v18H5zM9 8h6M9 12h6M9 16h4'],['library','记忆与文件','M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v10H3zM3 10h18'],['alerts','主动提醒','M5 10a7 7 0 0 1 14 0v5l2 3H3l2-3zM10 21h4'],['finance','行情分析','M3 17l6-6 4 4 8-10m-6 0h6v6'],['console','远程控制','M3 4h18v13H3zM12 17v4M8 21h8']];
 const icon=path=>' <svg aria-hidden="true" viewBox="0 0 24 24"><path d="'+path+'"/></svg>';
 html('nav',nav.map(([key,name,path])=>'<a href="'+(key==='console'?'/console':'#'+key)+'">'+icon(path)+name+'</a>').join(''));
 function navigate(){
@@ -210,7 +220,20 @@ function readingPanel(d){
    num(r.chars)+' 字<br><small>'+num(r.read_images||0)+' / '+num(r.image_count||0)+' 张</small>',tools(r,r.reloadable)]),'尚无文章阅读缓存');
  }
 }
+function generationPanel(g){
+ const modes={new:'文生图',edit:'局部修改',remix:'参考重绘',regenerate:'重新生成',resend:'重发原图'};
+ const states={ok:'已生成',failed:'失败',running:'处理中',confirmed:'界面已确认',uncertain:'未确认',skipped:'未执行'};
+ const reasons={interrupted:'服务重启，结果未知',missing_prompt:'缺少原始描述',missing_reference:'没有对应参考图',invalid_reference:'参考图读取失败',invalid_image:'解码或保存失败',no_key:'无可用通道',timeout:'接口超时',format:'接口未返回可用图片',request:'请求被拒绝',transport:'网络异常',provider:'上游异常',internal:'处理异常',billing:'计费异常',rate_or_quota:'限流或额度不足',permission:'权限不足',authentication:'密钥验证失败',inactive:'任务超时或会话无效','no window or payload':'窗口或图片不可用','unverified chat':'会话未核实','target changed':'会话或焦点变化','desktop unavailable':'桌面不可用','no sender':'未注册发送器','File not found':'文件不存在',clipboard:'剪贴板写入失败',draft:'输入框有草稿','paste interrupted':'粘贴后中断','paste unconfirmed':'未确认粘贴','thumbnail missing':'未检测到匹配缩略图',unconfirmed:'发送结果未知'};
+ const ratio=(a,b)=>b?pct(+(a*100/b).toFixed(1)):'—';
+ const stage=v=>tag(states[v]||v,['confirmed','ok'].includes(v)?'ok':v==='failed'?'bad':v==='uncertain'?'warn':'');
+ const items=[['生成成功率',ratio(g.generated,g.completed),g.generated+' / '+g.completed+' 次生成'],['图片确认率',ratio(g.confirmed,g.sent),g.confirmed+' / '+g.sent+' 次投递'],['图片未确认',num(g.uncertain),'请核对微信会话'],['任务总数',num(g.total),'包含重发原图']];
+ html('generation_stats',items.map(([k,v,t])=>'<div class="stat"><small>'+k+'</small><strong>'+v+'</strong><small>'+t+'</small></div>').join(''));
+ txt('generation_total','最近 '+g.recent.length+' 条');
+ table('generation_requests',['请求时间','模型','耗时','接口结果'],g.requests.map(r=>[at(r.ts),esc(r.model),ms(r.elapsed),r.ok?tag('成功','ok'):tag(reasons[r.category]||label[r.category]||r.category||'失败','bad')]),'暂无生图接口请求');
+ table('generation_table',['时间','方式','模型','生成','图片发送','文字回复','请求 / 发送次数','原因'],g.recent.map(r=>[at(r.ts),esc(modes[r.mode]||r.mode),esc(r.model||'—'),stage(r.generation),stage(r.delivery),stage(r.reply),r.attempts+' / '+r.send_attempts,esc([r.reason,r.reply_reason].filter(Boolean).map(k=>reasons[k]||k).join(' · ')||'—')]),'所选时间段暂无生图任务');
+}
 function render(d){
+ if(d.generation)generationPanel(d.generation);
  readingPanel(d);
  current=d;
  $('error').hidden=true; $('online').className='tag dot ok';txt('online','服务在线');
@@ -234,11 +257,13 @@ function render(d){
  table('recent',['请求时间','环节','模型','耗时','结果'],d.usage.recent.map(r=>[at(r.ts),label[r.stage]||esc(r.stage),esc(r.model),ms(r.elapsed),r.ok?tag('成功','ok'):tag(label[r.category]||r.category,'bad')]));
  html('checks',Object.entries(d.system.checks).map(([k,v])=>tag(k+(v?' ✓':' 缺失或异常'),v?'ok':'bad')).join(' '));
  txt('checktime','最近检查 '+at(d.system.checked)+' · 版本 '+(d.system.release?.slice(0,8)||'未记录')+' · 统计写入失败 '+d.live.metrics_errors+' 次');
- txt('cost','已计价部分 '+cost);
- table('modeltable',['模型','请求','成功率','平均耗时','输入','输出','用量完整','估算美元'],rows.map(r=>[esc(r.model),r.calls,pct(+(r.success*100/r.calls).toFixed(1)),ms(r.latency),num(r.input),num(r.output),r.known+' / '+r.calls,r.cost==null?'—':'$'+r.cost.toFixed(5)]));
+ const priced=rows.reduce((a,r)=>a+(r.cost==null?0:r.known),0);
+ const usd=v=>v==null?'—':'$'+v.toFixed(6);
+ txt('cost','Token 估算 '+cost+' · 已计价 '+priced+' / '+n+' 次');
+ table('modeltable',['模型','请求','成功率','平均耗时','输入 / 输出 Token','单价 · 入 / 出','用量完整','费用 · 入 / 出','平均每次','估算美元'],rows.map(r=>[esc(r.model),r.calls,pct(+(r.success*100/r.calls).toFixed(1)),ms(r.latency),num(r.input)+' / '+num(r.output),d.prices[r.model]?.map(num).join(' / ')||'待配置',r.known+' / '+r.calls,r.cost==null?'—':usd(r.cost_in)+' / '+usd(r.cost_out),usd(r.average),usd(r.cost)]));
  html('failures',d.usage.errors.map(r=>tag((label[r.category]||r.category)+' × '+r.n,'bad')).join(' '));
- html('modelslist',[...new Set([d.policy.gpt_think_model,d.policy.image_model,d.policy.ocr_model,...rows.map(r=>r.model)])].map(m=>'<option value="'+esc(m)+'"></option>').join(''));
- table('pricetable',['模型','输入','输出'],Object.entries(d.prices).map(([k,v])=>[esc(k),num(v[0]),num(v[1])]),'暂未配置计费单价');
+ html('modelslist',[...new Set([d.policy.gpt_think_model,d.policy.image_model,d.policy.ocr_model,...Object.keys(d.prices),...rows.map(r=>r.model)])].map(m=>'<option value="'+esc(m)+'"></option>').join(''));
+ table('pricetable',['模型','输入','输出','来源'],Object.entries(d.prices).map(([k,v])=>[esc(k),num(v[0]),num(v[1]),d.price_overrides?.includes(k)?'自定义':'标准']),'暂未配置计费单价');
  if(!policyDirty){const form=$('policy').elements; for(const k of ['adaptive_routing','memory_enabled','knowledge_enabled'])form[k].checked=d.policy[k];
  form.seconds.value=d.policy.route_slow_ms/1000;form.reserve_openai_keys.value=d.policy.reserve_openai_keys;form.history_retention_days.value=d.policy.history_retention_days}
  txt('keytotal','可用 '+d.keys.active_count+' / '+d.keys.total);
@@ -273,6 +298,10 @@ document.addEventListener('click',ev=>{const el=ev.target.closest('[data-op]');i
  command({action:op,id,ts:Number(ts)},el)});
 function kindChanged(){const timed=$('kind').value==='time';for(const el of document.querySelectorAll('[data-time],[data-price]')){el.hidden=el.hasAttribute('data-time')!==timed;el.querySelector('input,select').disabled=el.hidden}}
 $('kind').onchange=kindChanged;
+$('price').elements.model.oninput=ev=>{
+ const fields=$('price').elements, rates=current?.prices[ev.target.value.trim()];
+ fields.input.value=rates?.[0]??'';fields.output.value=rates?.[1]??'';
+};
 document.querySelectorAll('form').forEach(form=>form.onsubmit=ev=>{ev.preventDefault();if(!current)return;
  const body={action:form.id,...Object.fromEntries(new FormData(form))};
  if(form.id==='reading_policy')for(const key of Object.keys(current.reading_policy))body[key]=form.elements[key].checked;
