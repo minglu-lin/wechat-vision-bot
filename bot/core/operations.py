@@ -7,11 +7,15 @@ import re
 import time
 
 from .alerts import targets
+from .library import Library
 from .paths import clipboard, config_path
 from plugins.runtime import config_lock, update_settings
 from plugins.base import atomic_write_json
 from plugins.openai_pool import get_openai_pool_status, manage_openai_key
 from plugins.serper_pool import get_serper_keys
+
+
+READ_OPTIONS = ("reading_hd", "reading_desktop", "reading_figures", "reading_cache", "reading_fallback")
 
 
 def selfcheck():
@@ -76,6 +80,8 @@ class Operations:
         return dict(ok=True, now=now, hours=hours, live=self.monitor.snapshot(),
                     system=self.checks, policy=policy(cfg), keys=keys, search=len(get_serper_keys()),
                     prices=prices, usage=store.stats(hours, prices, now), inventory=store.inventory(),
+                    reading=Library(store).snapshot(now, hours),
+                    reading_policy={k: cfg.get(k, True) for k in READ_OPTIONS},
                     alerts=self.alerts.list(), targets=targets(cfg), markets=store.markets())
 
     def command(self, body):
@@ -84,6 +90,12 @@ class Operations:
         action = body.get("action")
         if action == "check":
             self.checks = selfcheck()
+        elif action in ("reading_delete", "reading_clear", "reading_reload"):
+            Library(self.monitor.store).manage(action, _integer(body.get("id"), 1, 2**53), body.get("ts"))
+        elif action == "reading_policy":
+            if not all(type(body.get(k)) is bool for k in READ_OPTIONS):
+                raise ValueError("缺少参数")
+            update_settings(config_path(), {k: body[k] for k in READ_OPTIONS})
         elif action == "reply":
             value = body.get("enabled")
             if type(value) is not bool:

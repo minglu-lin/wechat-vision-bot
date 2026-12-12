@@ -433,6 +433,14 @@ class ReadWebpagePlugin(BasePlugin):
         u = (url or "").strip()
         if not u:
             return {"error": "未提供 URL"}
+        if re.match(r"^https?://mp\.weixin\.qq\.com/", u, re.I):
+            from core import articles
+            page = articles.fetch(u)
+            if not page.get("success"):
+                return {"error": articles.LABELS[page["status"]], "title": page.get("title")}
+            excerpt, limited = articles.excerpt(page["body"], focus_keyword or "", 4800)
+            return {"url": page["url"], "title": page["title"], "author": page["author"],
+                    "content": excerpt, "reading_status": articles.LABELS["partial" if limited else page["status"]]}
         try:
             raw, ctype, final_u = safe_http_get_bytes(
                 u,

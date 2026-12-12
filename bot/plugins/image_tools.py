@@ -52,6 +52,7 @@ def get_image_sender():
 
 def set_last_webpage_info(url: str, title: str = "", images: list = None):
     session().webpage = {
+        "owner": ((current_task() or {}).get("target") or {}).get("sender"),
         "url": url,
         "title": title,
         "images": images or [],
@@ -59,7 +60,9 @@ def set_last_webpage_info(url: str, title: str = "", images: list = None):
     }
 
 def get_last_webpage_info() -> dict:
-    return session().webpage
+    item = session().webpage
+    sender = ((current_task() or {}).get("target") or {}).get("sender")
+    return item if item.get("owner") == sender and time.time()-item.get("ts", 0) < 1800 else {}
 
 
 def extract_images_from_url(url: str, html_str: str = None) -> list:

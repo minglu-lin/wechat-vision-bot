@@ -1,5 +1,6 @@
 """Recognition of a previously verified chat crop."""
 import base64
+import hashlib
 import io
 import json
 import os
@@ -47,11 +48,20 @@ def decode_messages(text):
                 or any(row.get(k) is not None and not isinstance(row[k], dict)
                        for k in ("quote", "article_card", "file_attachment", "referenced_image"))):
             raise ValueError("Invalid OCR message")
+        for field in ("article_card", "referenced_image", "file_attachment", "quote"):
+            obj = row.get(field) or {}
+            for name in ("title", "source", "url", "file_name", "quoted_sender", "quoted_content", "image_type", "ocr_and_detail"):
+                if name in obj and not isinstance(obj[name], str):
+                    obj[name] = ""
+            for flag in ("has_image", "has_file", "is_card", "has_quote"):
+                if flag in obj and type(obj[flag]) is not bool:
+                    raise ValueError("Invalid OCR flag")
     return [m for m in data if not m.get("is_top_clipped")]
 
 
 def recognize(load_config, log_msg, call_routed_llm, is_explicit_bot_invocation,
               chat_img, bot_names, last_replied_user="", session_active=False, chat_box=None, is_private_chat=False):
+    captured = time.time()
     buf = io.BytesIO()
     chat_img.save(buf, format="PNG")
     b64 = base64.b64encode(buf.getvalue()).decode("ascii")
@@ -92,9 +102,9 @@ def recognize(load_config, log_msg, call_routed_llm, is_explicit_bot_invocation,
             f"7. quote: 是否使用了微信‘引用’（has_quote, quoted_sender, quoted_content）\n"
             f"8. referenced_image: 是否包含图片或关联图片（has_image, image_type, ocr_and_detail: 详细提取图片可见文字或核心画面, box_2d: 归一化坐标 [ymin, xmin, ymax, xmax]，取值0到1000之间）\n"
             f"9. article_card: 该消息是否是微信图文分享卡片（如公众号文章卡片、新闻卡片、第三方链接卡片）？\n"
-            f"   - 若是卡片：is_card=true, title(卡片完整标题), source(卡片底部来源/媒体名，如大河报、澎湃新闻、知乎等), url(若有可见链接则填写，无则留空)\n"
+            f"   - 若是卡片：is_card=true, title(卡片完整标题), source(卡片底部来源/媒体名，如大河报、澎湃新闻、知乎等), url(仅抄写完整可见链接，否则留空)，box_2d(卡片边界，按千分比[ymin,xmin,ymax,xmax])\n"
             f"   - 若不是卡片：is_card=false\n"
-            f"10. file_attachment: 该消息是否为发送的文件卡片（如 .pdf, .xlsx, .xls, .docx, .doc, .txt, .py, .csv, .md, .zip 等各类文件）？\n"
+            f"10. file_attachment: 该消息是否为发送的文件卡片（如 .png, .jpg, .pdf, .xlsx, .xls, .docx, .doc, .txt, .py, .csv, .md, .zip 等各类文件）？\n"
             f"   - 若是文件卡片：has_file=true, file_name(完整文件名含扩展名), file_size(如 61B, 2.5MB), box_2d: 归一化坐标 [ymin, xmin, ymax, xmax]，取值0到1000之间\n"
             f"   - 若不是文件卡片：has_file=false, file_name='', file_size='', box_2d: []\n\n"
             f"请严格输出纯 JSON，不要带 markdown 代码块（不要带 ```json）：\n"
@@ -109,7 +119,7 @@ def recognize(load_config, log_msg, call_routed_llm, is_explicit_bot_invocation,
             f'      "is_top_clipped": false,\n'
             f'      "quote": {{"has_quote": false, "quoted_sender": "", "quoted_content": ""}},\n'
             f'      "referenced_image": {{"has_image": false, "image_type": "", "ocr_and_detail": "", "box_2d": []}},\n'
-            f'      "article_card": {{"is_card": false, "title": "", "source": "", "url": ""}},\n'
+            f'      "article_card": {{"is_card": false, "title": "", "source": "", "url": "", "box_2d": []}},\n'
             f'      "file_attachment": {{"has_file": false, "file_name": "", "file_size": "", "box_2d": []}}\n'
             f'    }}\n'
             f'  ]\n'
@@ -133,9 +143,9 @@ def recognize(load_config, log_msg, call_routed_llm, is_explicit_bot_invocation,
             f"7. quote: 是否使用了微信‘引用’（has_quote, quoted_sender, quoted_content）\n"
             f"8. referenced_image: 是否包含图片或关联图片（has_image, image_type, ocr_and_detail: 详细提取图片可见文字或核心画面, box_2d: 归一化坐标 [ymin, xmin, ymax, xmax]，取值0到1000之间）\n"
             f"9. article_card: 该消息是否是微信图文分享卡片（如公众号文章卡片、新闻卡片、第三方链接卡片）？\n"
-            f"   - 若是卡片：is_card=true, title(卡片完整标题), source(卡片底部来源/媒体名，如大河报、澎湃新闻、知乎等), url(若有可见链接则填写，无则留空)\n"
+            f"   - 若是卡片：is_card=true, title(卡片完整标题), source(卡片底部来源/媒体名，如大河报、澎湃新闻、知乎等), url(仅抄写完整可见链接，否则留空)，box_2d(卡片边界，按千分比[ymin,xmin,ymax,xmax])\n"
             f"   - 若不是卡片：is_card=false\n"
-            f"10. file_attachment: 该消息是否为发送的文件卡片（如 .pdf, .xlsx, .xls, .docx, .doc, .txt, .py, .csv, .md, .zip 等各类文件）？\n"
+            f"10. file_attachment: 该消息是否为发送的文件卡片（如 .png, .jpg, .pdf, .xlsx, .xls, .docx, .doc, .txt, .py, .csv, .md, .zip 等各类文件）？\n"
             f"   - 若是文件卡片：has_file=true, file_name(完整文件名含扩展名), file_size(如 61B, 2.5MB), box_2d: 归一化坐标 [ymin, xmin, ymax, xmax]，取值0到1000之间\n"
             f"   - 若不是文件卡片：has_file=false, file_name='', file_size='', box_2d: []\n\n"
             f"{session_instruction}"
@@ -151,7 +161,7 @@ def recognize(load_config, log_msg, call_routed_llm, is_explicit_bot_invocation,
             f'      "is_top_clipped": false,\n'
             f'      "quote": {{"has_quote": false, "quoted_sender": "", "quoted_content": ""}},\n'
             f'      "referenced_image": {{"has_image": false, "image_type": "", "ocr_and_detail": "", "box_2d": []}},\n'
-            f'      "article_card": {{"is_card": false, "title": "", "source": "", "url": ""}},\n'
+            f'      "article_card": {{"is_card": false, "title": "", "source": "", "url": "", "box_2d": []}},\n'
             f'      "file_attachment": {{"has_file": false, "file_name": "", "file_size": "", "box_2d": []}}\n'
             f'    }}\n'
             f'  ]\n'
@@ -210,6 +220,24 @@ def recognize(load_config, log_msg, call_routed_llm, is_explicit_bot_invocation,
 
     msgs = decode_messages(res["choices"][0]["message"].get("content"))
     for m in msgs:
+        for field in ("referenced_image", "article_card", "file_attachment", "quote"):
+            obj = m.get(field) or {}
+            for name in list(obj):
+                if name.startswith("_") or name in ("local_path", "batch", "ambiguous"):
+                    obj.pop(name)
+            box = obj.get("box_2d")
+            if not (isinstance(box, list) and len(box) == 4 and all(type(n) in (int, float) and 0 <= n <= 1000 for n in box)
+                    and box[0] < box[2] and box[1] < box[3]):
+                obj.pop("box_2d", None)
+            elif chat_box and field in ("article_card", "referenced_image"):
+                cw, ch = chat_img.size
+                y, x, b, r = box
+                rect = (int(cw*x/1000), int(ch*y/1000), int(cw*r/1000), int(ch*b/1000))
+                if min(rect[2]-rect[0], rect[3]-rect[1]) >= 70:
+                    obj["_stamp"] = hashlib.sha256(chat_img.crop(rect).tobytes()).hexdigest()
+                    obj["_captured"] = captured
+                    obj["_bounds"] = tuple(v + chat_box[k%2] for k, v in enumerate(rect))
+                    obj["_screen_pos"] = [chat_box[0]+(rect[0]+rect[2])//2, chat_box[1]+(rect[1]+rect[3])//2]
         ref_img = m.get("referenced_image")
         if ref_img and ref_img.get("has_image") and ref_img.get("box_2d"):
             box = ref_img["box_2d"]

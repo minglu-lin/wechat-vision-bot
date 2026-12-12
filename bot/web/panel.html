@@ -46,6 +46,26 @@ section{display:none;gap:18px;min-width:0}section.active{display:grid}article,.s
 <article><div class="head"><h2>新增密钥</h2></div><form id="add" class="fields" autocomplete="off">
 <label>API Key<input type="password" name="key" autocomplete="new-password" minlength="16" maxlength="512" required></label>
 <label>每月重置日（1 至 31）<input name="reset_day" type="number" min="1" max="31" value="27" required></label><div class="actions"><button class="primary">加入密钥池</button><a class="link" href="/console#search">管理 Serper 搜索密钥 ↗</a></div></form></article></section>
+<section id="pictures">
+<div class="stats" id="picture_stats"></div>
+<article><div class="head"><h2>识别结果</h2><small>最近 7 天 · 最多 100 组</small></div>
+<p class="note">相似但有差异的图片会保留。清除识别缓存后，再次提问会重新读图。这里不展示图片和识别原文。</p>
+<div id="picture_rows"></div></article>
+<article><div class="head"><h2>图片与文章设置</h2><small id="cache_state"></small></div>
+<form class="fields" id="reading_policy">
+<label class="check"><input type="checkbox" name="reading_hd">优先匹配高清文件</label>
+<label class="check"><input type="checkbox" name="reading_desktop">允许查看大图与复制卡片链接</label>
+<label class="check"><input type="checkbox" name="reading_figures">分析文章配图</label>
+<label class="check"><input type="checkbox" name="reading_fallback">图片识别不清时切换模型</label>
+<label class="check"><input type="checkbox" name="reading_cache">缓存阅读结果，最长 7 天</label>
+<div class="actions"><button class="primary">保存阅读设置</button></div></form>
+<p class="note">桌面操作只针对已校验且画面未变化的近期气泡。每轮最多处理 4 张图。配图分析与备用模型可能产生额外费用。关闭缓存后停止读写，旧记录到期自动清理。</p></article>
+</section>
+<section id="articles">
+<div class="stats" id="article_stats"></div>
+<article><div class="head"><h2>文章阅读记录</h2><a href="#pictures" class="muted">阅读设置 ↗</a></div>
+<p class="note">统计卡片按所选时段汇总。下表为最近 7 天的缓存，最多 100 篇。重新读取仅更新可核实的正文，不发送微信消息。删除记录不会删除原始聊天。</p>
+<div id="article_rows"></div></article></section>
 <section id="library"><article><div class="head"><h2>分会话记忆与文件</h2><small>仅展示元数据 · 最新 200 条</small></div><p class="note">聊天中发送「记住我的偏好：回答简短些」可更新偏好，「清除我的记忆」可移除个人偏好、摘要和索引。默认保留最近五条问答摘录，附件文本最长保存七天。删除索引不会删除微信原文件或聊天记录。</p><div id="librarytable"></div></article></section>
 <section id="alerts"><article><div class="head"><h2>添加一次性提醒</h2></div><form id="remind" class="fields">
 <label>授权会话<select name="chat" id="targets" required></select></label><label>提醒类型<select name="kind" id="kind"><option value="time">定时提醒</option><option value="price">行情提醒</option></select></label>
@@ -65,7 +85,7 @@ const esc=x=>String(x??'—').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>'
 const num=x=>x==null?'—':Number(x).toLocaleString('zh-CN',{maximumFractionDigits:8}), pct=x=>x==null?'—':num(x)+'%', ms=x=>x==null?'—':x>=1000?(x/1000).toFixed(1)+' 秒':num(x)+' ms';
 const at=(x,short=false)=>x?new Date(x*1000).toLocaleString('zh-CN',{...(short?{}:{month:'2-digit',day:'2-digit'}),hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}):'—';
 const duration=s=>s>=86400?Math.floor(s/86400)+' 天 '+Math.floor(s%86400/3600)+' 小时':s>=3600?Math.floor(s/3600)+' 小时 '+Math.floor(s%3600/60)+' 分':s>=60?Math.floor(s/60)+' 分 '+Math.floor(s%60)+' 秒':Math.floor(s)+' 秒';
-const nav=[['overview','运行概览','M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z'],['models','模型与用量','M3 20V4m0 16h18M8 15v-4m5 4V5m5 10V8'],['keys','密钥管理','M14 13a6 6 0 1 0-3-3l-8 8v3h4v-3h3v-2zM16 8h.1'],['library','记忆与文件','M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v10H3zM3 10h18'],['alerts','主动提醒','M5 10a7 7 0 0 1 14 0v5l2 3H3l2-3zM10 21h4'],['finance','行情分析','M3 17l6-6 4 4 8-10m-6 0h6v6'],['console','远程控制','M3 4h18v13H3zM12 17v4M8 21h8']];
+const nav=[['overview','运行概览','M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z'],['models','模型与用量','M3 20V4m0 16h18M8 15v-4m5 4V5m5 10V8'],['keys','密钥管理','M14 13a6 6 0 1 0-3-3l-8 8v3h4v-3h3v-2zM16 8h.1'],['pictures','图片识别','M3 4h18v16H3zM3 16l5-5 4 4 3-3 6 6M16 8h1'],['articles','文章阅读','M5 3h14v18H5zM9 8h6M9 12h6M9 16h4'],['library','记忆与文件','M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v10H3zM3 10h18'],['alerts','主动提醒','M5 10a7 7 0 0 1 14 0v5l2 3H3l2-3zM10 21h4'],['finance','行情分析','M3 17l6-6 4 4 8-10m-6 0h6v6'],['console','远程控制','M3 4h18v13H3zM12 17v4M8 21h8']];
 const icon=path=>' <svg aria-hidden="true" viewBox="0 0 24 24"><path d="'+path+'"/></svg>';
 html('nav',nav.map(([key,name,path])=>'<a href="'+(key==='console'?'/console':'#'+key)+'">'+icon(path)+name+'</a>').join(''));
 function navigate(){
@@ -80,7 +100,7 @@ let current=null,policyDirty=false,loading=false,busy=false,refreshPending=false
 $('policy').oninput=()=>{policyDirty=true};
 function toast(message,bad=false){clearTimeout(toastTimer);txt('toast',message);$('toast').className=bad?'bad':'ok';$('toast').hidden=false;toastTimer=setTimeout(()=>$('toast').hidden=true,4200)}
 const tag=(s,k='')=>'<span class="tag '+k+'">'+esc(s)+'</span>';
-const label={capture:'桌面采集',session:'会话校验',ocr:'截图识别',model:'模型推理',send:'客户端确认',image:'图片生成',armed:'等待触发',pending:'待匹配会话',confirmed:'已确认',uncertain:'结果未知',expired:'已过期',cancelled:'已取消',sending:'提交中',ok:'正常',running:'处理中',idle:'暂无样本',failed:'失败',stalled:'停滞',paused:'已暂停',file:'文件索引',summary:'主题摘要',preference:'偏好',exhausted:'额度用尽',temp_cooldown:'冷却中',active:'可用',rate_or_quota:'限流或额度',authentication:'认证失败',permission:'权限受限',billing:'账务异常',timeout:'超时',format:'响应格式',provider:'服务端异常',transport:'网络异常',request:'请求错误',target:'会话不匹配',no_window:'未发现窗口',clipboard:'剪贴板异常',unconfirmed:'未确认',draft:'已有草稿','target changed':'目标改变','desktop unavailable':'桌面不可用','paste unconfirmed':'粘贴未确认'};
+const label={capture:'桌面采集',session:'会话校验',ocr:'截图识别',model:'模型推理',send:'客户端确认',image:'图片生成',visual:'图片识别',sections:'长文分段',armed:'等待触发',pending:'待匹配会话',confirmed:'已确认',uncertain:'结果未知',expired:'已过期',cancelled:'已取消',sending:'提交中',ok:'正常',running:'处理中',idle:'暂无样本',failed:'失败',stalled:'停滞',paused:'已暂停',file:'文件索引',summary:'主题摘要',preference:'偏好',exhausted:'额度用尽',temp_cooldown:'冷却中',active:'可用',rate_or_quota:'限流或额度',authentication:'认证失败',permission:'权限受限',billing:'账务异常',timeout:'超时',format:'响应格式',provider:'服务端异常',transport:'网络异常',request:'请求错误',target:'会话不匹配',no_window:'未发现窗口',clipboard:'剪贴板异常',unconfirmed:'未确认',draft:'已有草稿','target changed':'目标改变','desktop unavailable':'桌面不可用','paste unconfirmed':'粘贴未确认'};
 const status=s=>tag(label[s]||s,['ok','confirmed','active'].includes(s)?'ok':['failed','stalled','uncertain','exhausted'].includes(s)?'bad':['pending','temp_cooldown'].includes(s)?'warn':['running','armed'].includes(s)?'blue':'');
 const empty=s=>'<div class="empty">'+esc(s)+'</div>';
 function table(id,head,rows,msg='所选时段暂无记录'){
@@ -102,7 +122,50 @@ function chart(d){
 const kv=rows=>'<div class="kv">'+rows.map(([k,v])=>'<div><span>'+esc(k)+'</span><b>'+v+'</b></div>').join('')+'</div>';
 const chat=x=>esc(x.replace(/^group:/,'群聊 · ').replace(/^private:/,'私聊 · '));
 const btn=(action,id,s,attr='')=>'<button type="button" data-op="'+action+'" data-id="'+esc(id)+'" '+attr+'>'+s+'</button>';
+let readingDirty=false;
+$('reading_policy').oninput=()=>{readingDirty=true};
+const readLabels={full:'正文完整',partial:'部分正文',blocked:'访问受限',title:'仅标题',search:'搜索摘要',empty:'无正文',failed:'读取失败',images:'仅配图',mismatch:'来源未核实',unclear:'待确认',cleared:'已清缓存',ok:'已识别',crop:'气泡截图',file:'高清文件',viewer:'查看器',mixed:'多来源',article:'文章配图',link:'分享链接',clipboard:'复制链接',verified_search:'检索后核验',reload:'手动重读',card:'分享卡片',provider:'接口异常',missing:'缺少图像',timeout:'剩余时间不足'};
+function readingPanel(d){
+ const policy=$('reading_policy').elements;
+ if(!readingDirty)for(const [k,v] of Object.entries(d.reading_policy))policy[k].checked=v;
+ txt('cache_state',!d.policy.knowledge_enabled?'知识索引已关闭，缓存停用':d.reading_policy.reading_cache?'按会话和用户隔离':'缓存已停用');
+ const badge=s=>tag(readLabels[s]||s,['ok','full'].includes(s)?'ok':['failed','blocked','mismatch'].includes(s)?'bad':'warn');
+ const tools=(r,reload)=>{
+  const attrs='data-ts="'+r.ts+'"';
+  return '<div class="actions">'+(reload?btn('reading_reload',r.id,'重新读取',attrs):'')+(r.status==='cleared'?'':btn('reading_clear',r.id,'清缓存',attrs))+btn('reading_delete',r.id,'删除',attrs+' class="danger"')+'</div>'
+ };
+ for(const [kind,group] of Object.entries(d.reading)){
+  const pics=kind==='picture', rows=group.summary;
+  const jobs=rows.filter(r=>!['similar','duplicate'].includes(r.status));
+  const sum=(key,list=jobs)=>list.reduce((n,r)=>n+(r[key]||0),0);
+  const count=state=>sum('n',rows.filter(r=>r.status===state));
+  const n=sum('n'),good=count(pics?'ok':'full'),hits=sum('hits');
+  const rate=(a,b)=>b?pct(+(100*a/b).toFixed(1)):'—';
+  const high=sum('n',jobs.filter(r=>['file','viewer'].includes(r.source)));
+  const live=jobs.filter(r=>r.source!=='article');
+  const cards=pics?[
+    ['识别任务',num(n),'含文章配图 · 缓存命中 '+num(hits)],
+    ['清晰识别率',rate(good,n),'待确认 '+count('unclear')+' · 失败 '+count('failed')],
+    ['高清获取率',rate(high,sum('n',live)),'去重 '+count('duplicate')+' · 相似保留 '+count('similar')],
+    ['平均用时',n?ms(Math.round(sum('elapsed')/n)):'—',sum('reported')?'识别已报 '+num(sum('tokens'))+' Token':'暂无用量回报']
+  ]:[
+    ['阅读次数',num(n),'缓存命中 '+num(hits)],
+    ['完整正文占比',rate(good,n),'全文 '+good+' · 节选 '+count('partial')],
+    ['仅摘要或标题',num(count('search')+count('title')),'纯图 '+count('images')+' · 未核实 '+count('mismatch')],
+    ['访问受限',num(count('blocked')),'失败或空页 '+(count('failed')+count('empty'))]
+  ];
+  html(kind+'_stats',cards.map(([k,v,s])=>'<div class="stat"><small>'+k+'</small><strong>'+v+'</strong><small>'+s+'</small></div>').join(''));
+  const who=r=>chat(r.chat)+'<br><small>'+esc(r.sender)+'</small>';
+  const source=r=>esc(readLabels[r.source]||r.source);
+  if(pics)table('picture_rows',['更新 / 会话','图片','来源 / 首图像素','识别状态','模型 / 提示','管理'],group.items.map(r=>[
+   at(r.ts)+'<br>'+who(r),esc(r.type)+'<br><small>'+num(r.image_count)+' 张 · '+num(r.parts)+' 片</small>',source(r)+'<br>'+num(r.width)+' × '+num(r.height),badge(r.status),esc(r.model)+'<br><small>'+esc(readLabels[r.reason]||'')+'</small>',tools(r,false)]),'尚无图片识别缓存');
+  else table('article_rows',['更新 / 会话','文章与作者','来源','状态','字数 / 配图取用','管理'],group.items.map(r=>[
+   at(r.ts)+'<br>'+who(r),'<div class="break">'+esc(r.title)+'</div><small>'+esc(r.author||'作者未知')+' '+esc(r.date||'')+'</small>',source(r),badge(r.status),
+   num(r.chars)+' 字<br><small>'+num(r.read_images||0)+' / '+num(r.image_count||0)+' 张</small>',tools(r,r.reloadable)]),'尚无文章阅读缓存');
+ }
+}
 function render(d){
+ readingPanel(d);
  current=d;
  $('error').hidden=true; $('online').className='tag dot ok';txt('online','服务在线');
  txt('stamp','已运行 '+duration(d.live.uptime)+' · '+at(d.now,true)+' 更新');
@@ -154,18 +217,19 @@ async function refresh(){
 async function command(body,element){
  if(busy)return;busy=true;if(element)element.disabled=true;
  try{const result=await request(body);if(body.action==='preview')txt('previewcount','预计清理 '+result.count+' 条归属记录，未执行删除');
- else{if(body.action==='policy')policyDirty=false;toast('已保存');if(['add','remind'].includes(body.action)){ $(body.action).reset();kindChanged() }}
+ else{if(body.action==='policy')policyDirty=false;if(body.action==='reading_policy')readingDirty=false;toast('已保存');if(['add','remind'].includes(body.action)){ $(body.action).reset();kindChanged() }}
  }catch(e){toast(e.message,true)}finally{busy=false;if(element)element.disabled=false;await refresh()}
 }
 $('toggle').onclick=()=>{if(current&&confirm(current.policy.auto_reply?'暂停自动回复及提醒发送？':'开启自动回复及已授权提醒？'))command({action:'reply',enabled:!current.policy.auto_reply},$('toggle'))};
 $('preview').onclick=()=>command({action:'preview',days:$('policy').elements.history_retention_days.value},$('preview'));
 document.addEventListener('click',ev=>{const el=ev.target.closest('[data-op]');if(!el)return;
- const {op,id,ts}=el.dataset;if(op!=='check'&&!confirm({select:'将此密钥设为首选？',forget:'永久删除这一条记忆或文件索引？',cancel:'取消这条提醒？'}[op]))return;
+ const {op,id,ts}=el.dataset;if(op!=='check'&&!confirm({select:'将此密钥设为首选？',forget:'永久删除这一条记忆或文件索引？',cancel:'取消这条提醒？',reading_delete:'删除这一条阅读记录和缓存？',reading_reload:'重新下载并核对原文？这不会发送微信消息。',reading_clear:'清除已缓存的正文或图片识别结果？保留索引供重新读取。'}[op]))return;
  command({action:op,id,ts:Number(ts)},el)});
 function kindChanged(){const timed=$('kind').value==='time';for(const el of document.querySelectorAll('[data-time],[data-price]')){el.hidden=el.hasAttribute('data-time')!==timed;el.querySelector('input,select').disabled=el.hidden}}
 $('kind').onchange=kindChanged;
 document.querySelectorAll('form').forEach(form=>form.onsubmit=ev=>{ev.preventDefault();if(!current)return;
  const body={action:form.id,...Object.fromEntries(new FormData(form))};
+ if(form.id==='reading_policy')for(const key of Object.keys(current.reading_policy))body[key]=form.elements[key].checked;
  if(form.id==='policy'){for(const k of ['memory_enabled','knowledge_enabled','adaptive_routing'])body[k]=form.elements[k].checked;
  body.route_slow_ms=Number(body.seconds)*1000;const days=Number(body.history_retention_days);
  if(days&&(!current.policy.history_retention_days||days<current.policy.history_retention_days)&&!confirm('缩短保留期会在下次清理时删除逾期的归属记录。确认保存？'))return}

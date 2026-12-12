@@ -53,6 +53,12 @@ Preferences, local extracts of five recent answers and document indexes are scop
 
 Only the authenticated operator can create reminders for a configured target. Each rule waits up to one hour for the correct verified desktop. Price rules check recent closing prices about every 15 minutes, reject observations older than five calendar days, and expire after 30 days. Uncertain submissions are never replayed.
 
+### Image and article reading
+
+The Pictures and Articles tabs expose scoped metadata, cache controls and reading settings. Up to four images or two articles can be compared per turn. For a clearer source, send an image file or paste the public link. When the original cannot be matched, the bot uses a verified viewer or the chat crop. If several quoted pictures fit, it requests clarification. Captchas, title-only pages, excerpts and search snippets have distinct labels. Long text uses section summaries and relevant passages. The reader can inspect up to four numbered figures per turn.
+
+High-resolution lookup, guarded desktop interactions, figures, caching and model fallback are on by default. Additional model requests may incur costs. Cache entries are scoped by chat and sender for up to seven days, with up to 12 entries per type. Article text is reused for up to six hours. Disabling knowledge indexing also disables automatic reading cache access. The panel can refresh an article without sending a message, clear derived content or delete an index entry. These operations leave original messages and files intact. Reading event statistics are retained for 30 days.
+
 Run `python -B scripts/test_offline.py` for network-blocked regression tests. The optional `bot/test_plugins_live.py --live` can incur charges. To rehearse using installed dependencies, set a disposable absolute `BOT_BASE_DIR` and run `bash scripts/deploy.sh --stage`. Use the installed Python interpreter to run `selfcheck.py`. The release manifest records the Git revision and SHA-256 digests. Back up configuration and SQLite before an upgrade.
 
 ## 🚀 Quick Start

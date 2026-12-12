@@ -12,6 +12,21 @@ from .storage import Store
 _role = ContextVar("api_role", default="model")
 
 
+_meter = ContextVar("reading_usage", default=None)
+
+
+@contextmanager
+def meter(role):
+    totals = {"tokens": None}
+    scope = _role.set(role)
+    count = _meter.set(totals)
+    try:
+        yield totals
+    finally:
+        _meter.reset(count)
+        _role.reset(scope)
+
+
 def category(exc):
     code = getattr(exc, "code", 0)
     if code:
@@ -113,6 +128,15 @@ class Monitor:
             if not isinstance(payload, dict):
                 raise ValueError("bad provider response")
             usage = payload.get("usage") or payload.get("usageMetadata") or {}
+            total = _meter.get()
+            if total is not None and isinstance(usage, dict):
+                tokens = usage.get("total_tokens")
+                if type(tokens) is not int:
+                    a = usage.get("input_tokens", usage.get("prompt_tokens"))
+                    b = usage.get("output_tokens", usage.get("completion_tokens"))
+                    tokens = a+b if type(a) is int and type(b) is int else None
+                if type(tokens) is int and 0 <= tokens < 10**12:
+                    total["tokens"] = (total["tokens"] or 0)+tokens
             if payload.get("error") or payload.get("status") == "failed":
                 error = "provider"
                 raise RuntimeError("Provider returned an error")

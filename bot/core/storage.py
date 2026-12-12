@@ -4,13 +4,14 @@ import os
 import re
 import sqlite3
 import time
+from .library import SCHEMA
 
 
 class Store:
     def __init__(self, path):
         self.path = path
         with self.db() as db:
-            db.executescript("""
+            db.executescript(SCHEMA + """
                 CREATE TABLE IF NOT EXISTS api_usage (
                     ts REAL, model TEXT, stage TEXT, elapsed INTEGER, ok INTEGER,
                     input INTEGER, output INTEGER, category TEXT);
@@ -146,6 +147,7 @@ class Store:
     def forget(self, chat, sender):
         with self.db() as db:
             db.execute("DELETE FROM notes WHERE chat=? AND sender=?", (chat, sender))
+            db.execute("DELETE FROM reading_cache WHERE chat=? AND sender=?", (chat, sender))
 
     def inventory(self):
         with self.db() as db:
@@ -156,6 +158,8 @@ class Store:
         now = time.time()
         with self.db() as db:
             db.execute("DELETE FROM api_usage WHERE ts<?", (now-90*86400,))
+            db.execute("DELETE FROM reading_events WHERE ts<?", (now-30*86400,))
+            db.execute("DELETE FROM reading_cache WHERE ts<?", (now-min(7, days or 7)*86400,))
             db.execute("DELETE FROM finance_history WHERE ts<?", (now-30*86400,))
             db.execute("DELETE FROM alerts WHERE state IN ('confirmed','cancelled','expired','uncertain') AND changed<?",
                        (now-30*86400,))
