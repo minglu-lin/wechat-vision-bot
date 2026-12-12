@@ -20,6 +20,7 @@ import random
 import base64
 import io
 import time
+from core.metrics import monitor
 from .runtime import session, private_dir, reference_photo, current_task, remaining_timeout
 from PIL import Image
 from .base import BasePlugin, safe_http_get_bytes
@@ -108,18 +109,8 @@ def extract_images_from_url(url: str, html_str: str = None) -> list:
 
 
 def _get_config():
-    configured = os.environ.get("CONFIG_PATH")
-    candidates = [configured] if configured else [
-        "/home/opc/wechat_bot/config.json", os.path.join(os.path.dirname(__file__), "..", "..", "config.json")]
-    for p in candidates:
-        if os.path.exists(p):
-            try:
-                with open(p, "r", encoding="utf-8") as f:
-                    return json.load(f)
-            except Exception:
-                pass
-    return {}
-
+    from core.paths import settings
+    return settings()
 
 
 def _resolve_openai_responses_url(cfg: dict) -> str:
@@ -192,8 +183,7 @@ def _generate_via_openai_responses(
             "User-Agent": "WeChatBot/2.0",
         },
     )
-    with urllib.request.urlopen(req, timeout=remaining_timeout(timeout)) as r:
-        res = json.loads(r.read().decode("utf-8"))
+    res = monitor.request(req, remaining_timeout(timeout), model_name, "image")
 
     for item in res.get("output", []):
         if item.get("type") == "image_generation_call" and item.get("result"):
@@ -231,8 +221,7 @@ def _generate_via_openai_images_api(
             "User-Agent": "WeChatBot/2.0",
         },
     )
-    with urllib.request.urlopen(req, timeout=remaining_timeout(timeout)) as r:
-        res = json.loads(r.read().decode("utf-8"))
+    res = monitor.request(req, remaining_timeout(timeout), model_name, "image")
 
     data_items = res.get("data") or []
     if data_items and data_items[0].get("b64_json"):
@@ -404,8 +393,7 @@ class GenerateImagePlugin(BasePlugin):
                         data=json.dumps(payload).encode("utf-8"),
                         headers={"Content-Type": "application/json"},
                     )
-                    with urllib.request.urlopen(req, timeout=40) as r:
-                        res = json.loads(r.read().decode("utf-8"))
+                    res = monitor.request(req, remaining_timeout(40), target_model, "image")
 
                     cand = res.get("candidates", [{}])[0].get("content", {}).get("parts", [])
                     for part in cand:

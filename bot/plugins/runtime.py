@@ -5,7 +5,6 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 import json
 import os
-from pathlib import Path
 import threading
 import time
 
@@ -101,8 +100,8 @@ def reference_photo():
 
 
 def private_dir(kind="outgoing"):
-    default = Path(__file__).resolve().parents[1]
-    base = Path(os.environ.get("BOT_BASE_DIR") or default)
+    from core.paths import base_dir
+    base = base_dir()
     folder = base / "data" / kind
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     if os.name == "posix":

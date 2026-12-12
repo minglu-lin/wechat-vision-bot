@@ -31,11 +31,16 @@ SSH_HOST = os.environ.get("WECHAT_SSH_HOST", "oracle-sg")
 REMOTE_API = os.environ.get("WECHAT_API_URL", "http://127.0.0.1:18890")
 
 
+REMOTE_CFG = os.environ.get("WECHAT_REMOTE_CONFIG", "")
+CFG_LINE = (f"cfg_p = os.path.expanduser({REMOTE_CFG!r} or os.environ.get('CONFIG_PATH') or "
+            "os.path.join(os.environ.get('BOT_BASE_DIR') or '~/wechat_bot','config.json'))\n")
+
+
 def remote_api(path, method="GET", payload=None, timeout=35):
     body_bytes = json.dumps(payload or {}, ensure_ascii=False).encode("utf-8") if method != "GET" else b""
     py_code = (
         "import base64, json, os, sys, urllib.request\n"
-        "cfg_p = '/home/opc/wechat_bot/config.json'\n"
+        + CFG_LINE +
         "pwd = os.environ.get('BOT_ADMIN_PASSWORD', '')\n"
         "if not pwd and os.path.exists(cfg_p):\n"
         "    pwd = str(json.load(open(cfg_p, encoding='utf-8')).get('admin_password', ''))\n"
@@ -64,7 +69,7 @@ def remote_api(path, method="GET", payload=None, timeout=35):
 def pull_image(api_endpoint="/api/win.png", local_path="wechat_latest.png"):
     py_code = (
         "import base64, json, os, sys, urllib.request\n"
-        "cfg_p = '/home/opc/wechat_bot/config.json'\n"
+        + CFG_LINE +
         "pwd = os.environ.get('BOT_ADMIN_PASSWORD', '')\n"
         "if not pwd and os.path.exists(cfg_p):\n"
         "    pwd = str(json.load(open(cfg_p, encoding='utf-8')).get('admin_password', ''))\n"

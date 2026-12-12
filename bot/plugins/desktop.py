@@ -1,7 +1,7 @@
 """Guard the single physical desktop. Never repeat an ambiguous Enter."""
 import functools
 import os
-import shutil
+from core.paths import clipboard
 import subprocess
 import threading
 import time
@@ -22,9 +22,7 @@ def serialized(fn):
 
 
 def _clipboard(data, mime):
-    binary = shutil.which("xclip")
-    if not binary and os.access("/usr/local/bin/xclip", os.X_OK):
-        binary = "/usr/local/bin/xclip"
+    binary = clipboard()
     if not binary:
         return False
     cmd = [binary, "-selection", "clipboard", "-target", mime]

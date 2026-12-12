@@ -16,7 +16,7 @@ The [router](bot/bot_daemon.py) selects a model for each task based on key avail
 | Screen OCR | Gemini `gemini-3.1-flash-lite`, with `gemini-4-hydrogen` as a fallback | `ocr_provider`, `ocr_model` |
 | Chat, image understanding and reasoning | When an OpenAI key is available, `gpt-6.3-astra` handles routine tasks at low effort and complex tasks at medium effort | `gpt_think_model` |
 | Explicit requests and failover | Users can request `gemini-4-argon` or `gemini-4-hydrogen`. If OpenAI is unavailable, the router tries Argon or switches to Hydrogen during Argon cooldown. Some errors trigger `kimi-for-coding-highspeed` | `gemini_api_key`, `kimi_api_key` |
-| Image generation and editing | The [image plugin](bot/plugins/image_tools.py) defaults to `gpt-6.3-astra` and may retry through Gemini image models and Pollinations | `image_model` |
+| Image generation and editing | The daemon and plugins share `BOT_BASE_DIR`, `CONFIG_PATH`, `WECHAT_FILES_DIR` and `BOT_XCLIP`. New installations start with a random administrator password and automatic replies paused.
 
 Changing `model` alone does not override the task routes. Screenshots, chat content and image prompts may reach external providers, including fallbacks. Inform participants and review how each provider handles data before enabling the bot.
 
@@ -45,6 +45,16 @@ Changing `model` alone does not override the task routes. Screenshots, chat cont
 
 ---
 
+## Operations dashboard
+
+The authenticated home page shows the capture, target check, OCR, inference and local send stages, queue and recent API requests. The original desktop remains at `/console`. Set per-model prices in USD per million tokens for estimates. Unknown usage stays unpriced. The dashboard also manages key priority, routing thresholds, retention and one-shot reminders. Available key counts reflect local cooldowns and exhaustion signals.
+
+Preferences, local extracts of five recent answers and document indexes are scoped by conversation and sender. Preferences expire within 90 days. Up to eight documents expire within seven days. Send `bot 记住我的偏好：回答简短` to update a preference or `bot 清除我的记忆` to clear personal notes. Removing an index leaves chat history and original files intact.
+
+Only the authenticated operator can create reminders for a configured target. Each rule waits up to one hour for the correct verified desktop. Price rules check recent closing prices about every 15 minutes, reject observations older than five calendar days, and expire after 30 days. Uncertain submissions are never replayed.
+
+Run `python -B scripts/test_offline.py` for network-blocked regression tests. The optional `bot/test_plugins_live.py --live` can incur charges. To rehearse using installed dependencies, set a disposable absolute `BOT_BASE_DIR` and run `bash scripts/deploy.sh --stage`. Use the installed Python interpreter to run `selfcheck.py`. The release manifest records the Git revision and SHA-256 digests. Back up configuration and SQLite before an upgrade.
+
 ## 🚀 Quick Start
 
 ### 1. VPS Installation (Ubuntu / Debian / Oracle Linux / CentOS)
@@ -66,7 +76,7 @@ Install official Linux WeChat 4.x package:
 
 On first installation the deploy script creates `~/wechat_bot/config.json` from [config.example.json](config.example.json). It preserves existing settings. Edit the file as the service user.
 
-The [image plugin](bot/plugins/image_tools.py) checks `/home/opc/wechat_bot/config.json` first, then looks two levels above the plugin directory. For other installation paths, verify that the plugin and daemon read the same file.
+The daemon and plugins share `BOT_BASE_DIR`, `CONFIG_PATH`, `WECHAT_FILES_DIR` and `BOT_XCLIP`. New installations start with a random administrator password and automatic replies paused.
 
 ```bash
 chmod 600 ~/wechat_bot/config.json
@@ -93,7 +103,7 @@ Start the daemon:
 sudo systemctl start wechat-bot.service
 ```
 
-The CLI uses SSH to access `127.0.0.1:18890` on the server. The remote process reads `BOT_ADMIN_PASSWORD` first, then checks `/home/opc/wechat_bot/config.json`. For other installation paths, supply the variable in the remote SSH environment.
+The CLI uses SSH to access `127.0.0.1:18890` on the server. The remote process reads `BOT_ADMIN_PASSWORD` first, then reads the remote configuration. Set `WECHAT_REMOTE_CONFIG` locally for custom paths.
 
 ```bash
 export WECHAT_SSH_HOST=your-ssh-alias

@@ -1,0 +1,171 @@
+"""SQLite-backed, per-person data and de-identified request measurements."""
+from contextlib import contextmanager
+import os
+import re
+import sqlite3
+import time
+
+
+class Store:
+    def __init__(self, path):
+        self.path = path
+        with self.db() as db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS api_usage (
+                    ts REAL, model TEXT, stage TEXT, elapsed INTEGER, ok INTEGER,
+                    input INTEGER, output INTEGER, category TEXT);
+                CREATE INDEX IF NOT EXISTS usage_ts ON api_usage(ts);
+                CREATE TABLE IF NOT EXISTS notes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, chat TEXT, sender TEXT, kind TEXT, title TEXT, body TEXT, ts REAL,
+                    UNIQUE(chat,sender,kind,title));
+                CREATE INDEX IF NOT EXISTS owner_notes ON notes(chat,sender,ts);
+                CREATE TABLE IF NOT EXISTS alerts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, chat TEXT, kind TEXT, due REAL, text TEXT, symbol TEXT,
+                    threshold REAL, direction TEXT, state TEXT, changed REAL, checked REAL DEFAULT 0,
+                    price REAL, asof TEXT, source TEXT, created REAL);
+                CREATE TABLE IF NOT EXISTS finance_history (
+                    ts REAL, asset TEXT, start TEXT, end TEXT, source TEXT, change REAL, drawdown REAL, volatility REAL);
+            """)
+        if os.name == "posix":
+            os.chmod(self.path, 0o600)
+
+    @contextmanager
+    def db(self):
+        conn = sqlite3.connect(self.path, timeout=4)
+        conn.row_factory = sqlite3.Row
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
+    def usage(self, model, stage, elapsed, ok, usage, category=""):
+        def tokens(*names):
+            for name in names:
+                value = usage.get(name)
+                if type(value) is int and 0 <= value < 10**12:
+                    return value
+        inp = tokens("input_tokens", "prompt_tokens", "promptTokenCount")
+        out = tokens("output_tokens", "completion_tokens", "candidatesTokenCount")
+        with self.db() as db:
+            db.execute("INSERT INTO api_usage VALUES(?,?,?,?,?,?,?,?)",
+                       (time.time(), model[:100], stage, int(elapsed), int(ok), inp, out, category))
+
+    def stats(self, hours, prices):
+        with self.db() as db:
+            start = time.time() - hours * 3600
+            rows = db.execute("""SELECT model,COUNT(*) calls,SUM(ok) success,ROUND(AVG(elapsed)) latency,
+                SUM(input) input,SUM(output) output,COUNT(input+output) known,
+                SUM(CASE WHEN output IS NOT NULL THEN input END) bill_in,
+                SUM(CASE WHEN input IS NOT NULL THEN output END) bill_out, MAX(ts) last
+                FROM api_usage WHERE ts>=? GROUP BY model ORDER BY calls DESC""", (start,))
+            models = []
+            for row in rows:
+                item = dict(row)
+                rates = prices.get(item["model"])
+                item["cost"] = None
+                if rates and item["known"]:
+                    item["cost"] = (rates[0]*item["bill_in"] + rates[1]*item["bill_out"])/1e6
+                models.append(item)
+            trend = [dict(r) for r in db.execute("""SELECT CAST((ts-?)/? AS INTEGER) bucket,
+                count(*) calls,sum(ok) success FROM api_usage WHERE ts>=? GROUP BY bucket ORDER BY bucket""",
+                                                (start, hours*150, start))]
+            failures = [dict(r) for r in db.execute("""SELECT category, COUNT(*) n FROM api_usage
+                WHERE ts>=? AND ok=0 GROUP BY category ORDER BY n DESC""", (start,))]
+            recent = [dict(r) for r in db.execute("""SELECT ts,model,stage,elapsed,ok,category FROM api_usage
+                WHERE ts>=? ORDER BY ts DESC LIMIT 12""", (start,))]
+            return dict(models=models, trend=trend, errors=failures, recent=recent)
+
+    def congested(self, model, slow_ms):
+        with self.db() as db:
+            rows = db.execute("""SELECT elapsed, ok FROM api_usage WHERE model=? AND stage='model'
+                AND ts>? ORDER BY ts DESC LIMIT 5""", (model, time.time()-300)).fetchall()
+        return len(rows) >= 3 and sum(not r["ok"] or r["elapsed"] >= slow_ms for r in rows) >= 3
+
+    def _put(self, chat, sender, kind, title, body):
+        if not chat or not sender or not body.strip():
+            return
+        with self.db() as db:
+            db.execute("""INSERT INTO notes(chat,sender,kind,title,body,ts) VALUES(?,?,?,?,?,?)
+                       ON CONFLICT(chat,sender,kind,title) DO UPDATE SET body=excluded.body,ts=excluded.ts""",
+                       (chat, sender, kind, title, body, time.time()))
+            db.execute("""DELETE FROM notes WHERE id IN (SELECT id FROM notes WHERE chat=? AND sender=?
+                       AND kind=? ORDER BY ts DESC LIMIT -1 OFFSET 8)""", (chat, sender, kind))
+
+    def preference(self, chat, sender, text):
+        self._put(chat, sender, "preference", "偏好", text[:500])
+
+    def summarize(self, chat, sender, question, answer):
+        # Local extractive summary, with no extra provider call.
+        if not answer or not question or re.search(r"密码|验证码|密钥|sk-|https?://|[0-9]{9,}", question+answer):
+            return
+        brief = re.split(r"[。！？\n]", answer.strip())[0][:120]
+        if not brief:
+            return
+        with self.db() as db:
+            prev = db.execute("SELECT body FROM notes WHERE chat=? AND sender=? AND kind='summary'",
+                              (chat, sender)).fetchone()
+        lines = (prev[0].splitlines() if prev else []) + [question.replace("\n", " ")[:60]+" → "+brief]
+        self._put(chat, sender, "summary", "最近主题", "\n".join(lines[-5:]))
+
+    def recall(self, chat, sender):
+        with self.db() as db:
+            rows = db.execute("""SELECT title,body FROM notes WHERE chat=? AND sender=? AND kind!='file'
+                AND ts>? ORDER BY kind""", (chat, sender, time.time()-90*86400))
+            return "\n".join(r[0]+" · "+r[1] for r in rows)[:1600]
+
+    def document(self, chat, sender, name, body):
+        if not body or body.startswith("[错误"):
+            return
+        self._put(chat, sender, "file", os.path.basename(name)[:180], body[:35000])
+
+    def lookup(self, chat, sender, question):
+        with self.db() as db:
+            rows = db.execute("""SELECT * FROM notes WHERE chat=? AND sender=? AND kind='file'
+                           AND ts>? ORDER BY ts DESC LIMIT 8""", (chat, sender, time.time()-7*86400)).fetchall()
+        if not rows:
+            return None
+        selected = next((r for r in rows if r["title"] in question), None)
+        if selected is None:
+            explicit = re.search(r"文件|附件|文档|报告|表格|论文|研报|上文|第.{1,5}[页章节行列条]|pdf|excel|word|xlsx|docx|刚才的|继续分析", question, re.I)
+            continuation = (time.time() - rows[0]["ts"] <= 600
+                            and re.search(r"继续|上一份|这份|其中|上面|刚才|接着|再总结|再分析", question))
+            if not (explicit or continuation):
+                return None
+            selected = rows[0]
+        body = selected["body"]
+        if len(body) > 8500:
+            terms = {question[i:i+2].lower() for i in range(len(question)-1)} | set(re.findall(r"[a-z0-9]{2,}",question.lower()))
+            spans = [body[i:i+1350] for i in range(0, len(body), 1200)]
+            picked = sorted(range(len(spans)), key=lambda i: -sum(t in spans[i].lower() for t in terms))[:5]
+            body = "\n…\n".join(spans[i] for i in sorted({0, *picked}))
+        return dict(has_file=True, file_content=body, file_name=selected["title"], ts=selected["ts"])
+
+    def forget(self, chat, sender):
+        with self.db() as db:
+            db.execute("DELETE FROM notes WHERE chat=? AND sender=?", (chat, sender))
+
+    def inventory(self):
+        with self.db() as db:
+            return [dict(row) for row in db.execute("""SELECT id,chat,sender,kind,title,length(body) size,ts
+                          FROM notes ORDER BY ts DESC LIMIT 200""")]
+
+    def cleanup(self, days):
+        now = time.time()
+        with self.db() as db:
+            db.execute("DELETE FROM api_usage WHERE ts<?", (now-90*86400,))
+            db.execute("DELETE FROM finance_history WHERE ts<?", (now-30*86400,))
+            db.execute("DELETE FROM alerts WHERE state IN ('confirmed','cancelled','expired','uncertain') AND changed<?",
+                       (now-30*86400,))
+            db.execute("DELETE FROM notes WHERE ts<? OR (kind='file' AND ts<?)",
+                       (now-min(days or 90, 90)*86400, now-7*86400))
+
+    def finance(self, data):
+        with self.db() as db:
+            db.execute("INSERT INTO finance_history VALUES(?,?,?,?,?,?,?,?)",
+                       (time.time(), data["symbol"][:32], data["start"], data["end"], data["source"][:96],
+                        data["change"], data["drawdown"], data["volatility"]))
+
+    def markets(self):
+        with self.db() as db:
+            return [dict(r) for r in db.execute("SELECT * FROM finance_history ORDER BY ts DESC LIMIT 16")]

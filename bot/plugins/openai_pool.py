@@ -18,6 +18,7 @@ import json
 import os
 from .base import atomic_write_json
 from .runtime import config_lock
+from core.paths import config_path as get_config_path
 import threading
 import time
 from datetime import datetime, timezone, timedelta
@@ -38,18 +39,7 @@ def mask_openai_key(k: str) -> str:
     return "id:" + _key_id(k)
 
 
-def get_config_path() -> str:
-    if os.environ.get("CONFIG_PATH"):
-        return os.environ["CONFIG_PATH"]
-    candidates = [
-        "/home/opc/wechat_bot/config.json",
-        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config.json"),
-        os.path.join(os.getcwd(), "config.json"),
-    ]
-    for p in candidates:
-        if p and os.path.exists(p):
-            return p
-    return "/home/opc/wechat_bot/config.json"
+
 
 
 def compute_next_reset_dt(reset_day: int, now_dt: datetime = None) -> datetime:
@@ -297,9 +287,7 @@ def get_openai_pool_status(now_ts: float = None) -> dict:
         if os.path.exists(cfg_path):
             with open(cfg_path, "r", encoding="utf-8") as f:
                 cfg = json.load(f)
-        entries, changed, _ = _refresh_and_sync_unlocked(cfg, now_ts=now_ts)
-        if changed and os.path.exists(cfg_path):
-            _atomic_write_config(cfg_path, cfg)
+        entries, _, _ = _refresh_and_sync_unlocked(cfg, now_ts=now_ts)
 
         items = []
         active_cnt = 0
@@ -316,12 +304,40 @@ def get_openai_pool_status(now_ts: float = None) -> dict:
                 active_cnt += 1
             items.append({
                 "index": idx + 1,
-                "label": e["label"],
+                "id": kid,
+                "label": f"Key {idx+1}",
+                "resume": max(eu,tc) if st != "active" else None,
                 "masked": mask_openai_key(e["key"]),
                 "reset_day": e["reset_day"],
                 "status": st,
                 "is_primary": (e["key"] == cfg.get("openai_api_key")),
                 "exhausted_until_str": e.get("exhausted_until_str", ""),
-                "exhausted_reason": e.get("exhausted_reason", ""),
+                "exhausted_reason": "quota" if st == "exhausted" else "",
             })
         return {"total": len(items), "active_count": active_cnt, "keys": items}
+
+def manage_openai_key(action, body):
+    path = get_config_path()
+    with _lock, config_lock(path):
+        with open(path, encoding="utf8") as f:
+            cfg = json.load(f)
+        entries, _ = _normalize_entries_unlocked(cfg)
+        if action == "add":
+            key = str(body.get("key") or "").strip()
+            day = int(body.get("reset_day", 27))
+            if not 16 <= len(key) <= 512 or any(not 33 <= ord(c) <= 126 for c in key) or not 1 <= day <= 31:
+                raise ValueError("请检查密钥格式与重置日")
+            if any(e["key"] == key for e in entries):
+                raise ValueError("此密钥已在池中")
+            entries.append(dict(key=key, reset_day=day, label=f"key{len(entries)+1}"))
+        elif action == "select":
+            selected = next((e for e in entries if _key_id(e["key"]) == body.get("id")), None)
+            if not selected or max(selected["exhausted_until"], _temp_cooldowns.get(body["id"], 0)) > time.time():
+                raise ValueError("密钥不可用或仍在冷却")
+            entries.remove(selected)
+            entries.insert(0, selected)
+        else:
+            raise ValueError("未知密钥操作")
+        cfg["openai_api_keys"] = entries
+        _refresh_and_sync_unlocked(cfg)
+        _atomic_write_config(path, cfg)

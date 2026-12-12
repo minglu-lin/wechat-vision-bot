@@ -111,6 +111,18 @@ wechat-vision-bot/
 
 ## 🚀 快速上手部署指南
 
+### 管理面板与升级验证
+
+登录现有站点后，首页展示采集、会话校验、OCR、模型推理、客户端发送确认五个环节。点击「远程控制」进入原有桌面和配置页面。可用密钥数表示本地已知可调用的密钥数量，不能直接换算为账户余额。
+
+- 「模型与用量」可设置每百万输入和输出 Token 的美元单价、慢响应阈值和复杂任务保留密钥数。费用按当前单价估算，仅纳入用量完整的请求。每次服务启动重置环节计数，API 调用量存储 90 天。模型调用和附件处理不需要额外的监控 API。
+- 「记忆与文件」按会话和已识别发言人隔离。发送「bot 记住我的偏好：请用中文」或「bot 清除我的记忆」。本地摘要保留最近五条问答摘录，偏好和摘要最长 90 天。每人每会话最多保留八份附件索引，最长七天。删除索引保留聊天记录和微信原件。通过文件名或“上述文档”等继续追问。
+- 文件解析上限为 20 MB、10 秒和 35,000 字符。表格最多读取五张表，每张取表头及 100 行、100 列，PDF 最多 50 页。无法提取文字的扫描件需要另行转换。
+- 「主动提醒」仅由登录后的管理员添加，目标限主群和启用自动私聊的唯一白名单联系人。价格条件使用最近收盘价，每条约 15 分钟检查一次，超过五个日历日的数据不触发。定时任务和行情触发后最多等待目标窗口一小时，不自动组装搜索或切换到陌生联系人。已发送或结果不确定均不重放。已结束的记录保留 30 天。
+- 「行情分析」按共同起止日比较标的，展示来源、期间收益、最大回撤和单期波动率。历史摘要保留 30 天。
+
+在仓库根目录运行 `python -B scripts/test_offline.py`。实网探测需要显式运行 `python bot/test_plugins_live.py --live`，可能产生费用。依赖已安装时，用 `BOT_BASE_DIR=/独立目录 bash scripts/deploy.sh --stage` 演练部署，不修改系统服务。在安装目录使用服务的 Python 运行 `python -B selfcheck.py` 核对环境、插件和发布文件 SHA-256。`release.json` 记录部署版本，未提交的工作区不标记为干净提交。更新前备份配置、部署目录及 SQLite 数据库，回滚时保留新消息和新增表。
+
 ### 第一步：准备服务器与配置环境
 
 推荐使用任何主流 Linux 服务器（例如 Oracle Cloud、阿里云、腾讯云、AWS 等），系统支持 **Ubuntu 22.04+ / Debian 11+ / Oracle Linux 8+ / CentOS 8+**，内存推荐 **2GB 及以上**。
@@ -129,7 +141,7 @@ wechat-vision-bot/
    脚本将自动安装：
    - Xvfb 虚拟显示服务器与 X11 交互工具 (`xclip`, `xdotool`, `x11-utils`)
    - 中文字体包 (`fonts-wqy-zenhei`, `fonts-noto-cjk`，彻底杜绝微信中文字体方块乱码)
-   - Python 3 运行环境及依赖库 (`Pillow`, `python-xlib`)
+   - Python 3.9+ 虚拟环境和 [完整运行依赖](requirements.txt)
 
 3. **下载安装官方原生 Linux 微信 4.x**：
    根据系统架构前往腾讯官网或下载安装包：
@@ -149,7 +161,7 @@ wechat-vision-bot/
 
 部署脚本在首次安装时从 [config.example.json](config.example.json) 创建 `~/wechat_bot/config.json`，保留已有配置。用运行服务的账号编辑该文件。
 
-图片插件优先读取 `/home/opc/wechat_bot/config.json`，其次查找插件目录上两级的 `config.json`。使用其他安装目录时，请核对 [图片插件的配置读取路径](bot/plugins/image_tools.py) 与主进程是否一致。
+安装目录默认为 `~/wechat_bot`。所有插件和主程序统一使用 `BOT_BASE_DIR`、`CONFIG_PATH`、`WECHAT_FILES_DIR` 与 `BOT_XCLIP`。首次安装随机生成管理密码并暂停自动回复，完成设置后可在面板开启。
 
 ```bash
 chmod 600 ~/wechat_bot/config.json
@@ -178,7 +190,7 @@ nano ~/wechat_bot/config.json
    ```
 
 2. **在本地电脑拉取登录二维码**：
-   CLI 通过 SSH 访问服务器的 `127.0.0.1:18890`。远端优先读取环境变量 `BOT_ADMIN_PASSWORD`，否则从 `/home/opc/wechat_bot/config.json` 读取管理密码。使用其他安装路径时，请在远端 SSH 会话中提供该环境变量。
+   CLI 通过 SSH 访问服务器的 `127.0.0.1:18890`。远端优先读取环境变量 `BOT_ADMIN_PASSWORD`，否则读取远端配置。自定义路径可在本地设置 `WECHAT_REMOTE_CONFIG`。
 
    ```powershell
    $env:WECHAT_SSH_HOST="your-ssh-alias"

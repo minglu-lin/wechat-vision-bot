@@ -12,6 +12,7 @@ import os
 import re
 import time
 from .runtime import config_lock
+from core.paths import config_path as get_config_path
 from datetime import datetime, timezone, timedelta
 from .base import atomic_write_json
 
@@ -27,19 +28,7 @@ def _mask_key(k: str) -> str:
     return f"{k[:6]}...{k[-4:]}" if len(k) >= 10 else "***"
 
 
-def get_config_path() -> str:
-    if os.environ.get("CONFIG_PATH"):
-        return os.environ["CONFIG_PATH"]
-    candidates = [
-        "/home/opc/wechat_bot/config.json",
-        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config.json"),
-        os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "config.json"),
-        os.path.join(os.getcwd(), "config.json"),
-    ]
-    for p in candidates:
-        if p and os.path.exists(p):
-            return p
-    return "/home/opc/wechat_bot/config.json"
+
 
 
 def get_serper_keys() -> list:

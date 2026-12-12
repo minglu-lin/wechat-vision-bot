@@ -11,7 +11,6 @@ Renders crisp 2x-supersampled dark-mode charts locally via Pillow (zero AI gener
 and dispatches the PNG directly into WeChat via X11 clipboard.
 """
 
-import io
 import json
 import math
 import statistics
@@ -28,6 +27,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from .base import BasePlugin
 from .runtime import private_dir
+from core.markets import observations
 import calendar
 from .image_tools import get_image_sender
 from .stock import NAME_TO_CODE, StockDataEngine, StockQuantPlugin
@@ -1398,26 +1398,7 @@ class BuffettChartRenderer:
         return f"{val:+.1f}{suf}"
 
     @classmethod
-    def render_comparison(
-        cls,
-        series_list: List[Dict[str, Any]],
-        period_label: str,
-        out_path: str,
-        align_mode: str = "median",
-    ) -> Dict[str, Any]:
-        """
-        Render 2~5 assets on a single aligned canvas:
-        - Default (`align_mode="median"`): Linear Median-Centered Alignment (each curve's in-window median anchored at 0%)
-          to avoid single-day anchor bias and keep curves naturally close while preserving true volatility ratios.
-        - Optional (`align_mode="origin"`): Common start date t_0 anchored at 0% baseline.
-        - Clean nice major Y ticks (always including 0%) + crisp minor tick marks & faint sub-gridlines.
-        - N == 2 (positive prices): Proportional-locked Dual Y-Axis (Left = Asset 1 real price, Right = Asset 2 real price).
-        - N >= 3 (or rate diff): Unified % deviation Y-Axis + collision-free right callout pills.
-        """
-        S = 2
-        W, H = 1280 * S, 860 * S
-        use_median_align = (str(align_mode or "median").lower() != "origin")
-
+    def _align_series(cls, series_list):
         prepped: List[Dict[str, Any]] = []
         for idx, item in enumerate(series_list[:5]):
             by_ord: Dict[int, Tuple[str, float]] = {}
@@ -1485,6 +1466,31 @@ class BuffettChartRenderer:
                 keep.update(int(k * len(active) / 360) for k in range(360))
                 active = [active[j] for j in sorted(keep)]
             s["active"] = active
+
+        return prepped, anchor_ord, anchor_date_str
+
+    @classmethod
+    def render_comparison(
+        cls,
+        series_list: List[Dict[str, Any]],
+        period_label: str,
+        out_path: str,
+        align_mode: str = "median",
+    ) -> Dict[str, Any]:
+        """
+        Render 2~5 assets on a single aligned canvas:
+        - Default (`align_mode="median"`): Linear Median-Centered Alignment (each curve's in-window median anchored at 0%)
+          to avoid single-day anchor bias and keep curves naturally close while preserving true volatility ratios.
+        - Optional (`align_mode="origin"`): Common start date t_0 anchored at 0% baseline.
+        - Clean nice major Y ticks (always including 0%) + crisp minor tick marks & faint sub-gridlines.
+        - N == 2 (positive prices): Proportional-locked Dual Y-Axis (Left = Asset 1 real price, Right = Asset 2 real price).
+        - N >= 3 (or rate diff): Unified % deviation Y-Axis + collision-free right callout pills.
+        """
+        S = 2
+        W, H = 1280 * S, 860 * S
+        use_median_align = (str(align_mode or "median").lower() != "origin")
+
+        prepped, anchor_ord, anchor_date_str = cls._align_series(series_list)
 
         use_pct_rebase = (
             all(s["base_val"] > 1e-9 and s["med_val"] > 1e-9 and min(p[2] for p in s["active"]) > 0 for s in prepped)
@@ -1825,6 +1831,9 @@ class BuffettChartRenderer:
                     "buy_zone": [bt.get("buy_zone_lower"), bt.get("buy_zone_upper")],
                     "margin_to_upper_pct": bt.get("margin_to_upper_pct"),
                 }
+            if not s["raw"].get("is_macro"):
+                item_stat["risk"] = observations(s["symbol"], s["raw"]["bars"], item_stat["source"],
+                                                 anchor_date_str, s["last_date"])
             series_stats.append(item_stat)
 
         return {
@@ -2412,6 +2421,8 @@ class FinancialChartPlugin(BasePlugin):
                 }
                 if chart_data.get("resolved_via"):
                     item_summary["resolved_via"] = chart_data["resolved_via"]
+                if not chart_data.get("is_macro"):
+                    item_summary["risk"] = observations(chart_data["symbol"], bars, chart_data.get("source"))
                 charts_out.append(item_summary)
 
             if not charts_out:
@@ -2547,4 +2558,6 @@ class FinancialChartPlugin(BasePlugin):
                 "margin_to_upper_pct": bt.get("margin_to_upper_pct"),
                 "conclusion_summary": bt.get("conclusion_summary"),
             }
+        if not chart_data.get("is_macro"):
+            summary_dict["risk"] = observations(chart_data["symbol"], bars, chart_data.get("source"))
         return summary_dict

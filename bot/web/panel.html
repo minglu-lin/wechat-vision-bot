@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark"><title>WeChat Bot · 运行面板</title>
+<style>
+:root{--bg:#0a101b;--panel:#121c2b;--line:#273449;--sub:#a2b2c9;--ink:#eff5ff;--blue:#76afff;--green:#52dfb6;--amber:#ffcf7a;--red:#ff939e}
+*{box-sizing:border-box}body{margin:0;color:var(--ink);background:var(--bg);font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}a{color:inherit;text-decoration:none}button,select,input,textarea{font:inherit;min-width:0;color:inherit;border:1px solid #38485f;background:#101a29;border-radius:8px;padding:9px 12px}button,select{cursor:pointer}button{font-weight:550}button:hover,a:hover{color:#fff;border-color:var(--blue)}button:disabled{opacity:.6;cursor:wait}button.primary{background:#81b5ff;color:#0a1a32;border-color:transparent}button.danger{color:var(--red)}:focus-visible{outline:3px solid var(--blue);outline-offset:3px}input,textarea{width:100%;min-height:42px}input[type=checkbox]{width:18px;height:18px;min-height:0;accent-color:var(--blue)}textarea{resize:vertical}output{color:var(--amber)}
+aside{position:fixed;inset:0 auto 0 0;width:222px;display:flex;flex-direction:column;padding:30px 18px 24px;background:#0d1624;border-right:1px solid var(--line);overflow:auto}.brand{display:flex;align-items:center;gap:12px;font-weight:730;font-size:18px;margin:0 7px 42px;letter-spacing:-.4px}.brand svg{width:38px;height:38px}.brand small{display:block;letter-spacing:2px;font-size:10px;font-weight:500}.foot{margin-top:auto;padding:18px 11px 0;border-top:1px solid var(--line);font-size:13px;display:grid;gap:12px;color:var(--sub)}nav{display:grid;gap:6px;margin-bottom:32px}nav a{color:var(--sub);display:flex;gap:13px;align-items:center;padding:12px 15px;border-radius:9px;white-space:nowrap;font-weight:550}nav a:hover{background:#172337}nav a.active{color:#a8caff;background:#1b3151}nav svg,.inline-icon{width:19px;height:19px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+main{margin-left:222px;padding:30px clamp(20px,3vw,60px) 70px;max-width:1680px}header,.head,.row,.actions,.spread{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.spread,.head,header{justify-content:space-between}h1,h2,h3,p{margin:0}h1{font-size:27px;letter-spacing:-.6px}h2{font-size:17px;font-weight:650}h3{font-size:14px}small,.muted,.note,label{color:var(--sub);font-size:13px}.note{line-height:1.9}.muted b{color:var(--ink)}.row small{font-size:12px}header{margin-bottom:25px}header .row{gap:9px}.tag{font-size:12px;font-weight:500;padding:4px 9px;display:inline-flex;gap:6px;align-items:center;border-radius:6px;background:#1d2a40;color:var(--sub);white-space:nowrap}.ok{color:var(--green);background:#10332f}.warn{color:var(--amber);background:#382e21}.bad{color:var(--red);background:#402331}.blue{color:var(--blue);background:#192e4e}.dot:before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
+section{display:none;gap:18px;min-width:0}section.active{display:grid}article,.stat{min-width:0;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:22px}.head{margin-bottom:16px}.grid{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(290px,1fr);gap:18px}.stats{display:grid;gap:14px;grid-template-columns:repeat(4,minmax(0,1fr))}.stat{padding:18px 20px}.stat strong{display:block;font-size:clamp(23px,2vw,32px);font-weight:640;letter-spacing:-.6px;line-height:1.4;margin:9px 0 6px;overflow-wrap:anywhere}.stat small{display:block}.stat .i{color:var(--blue)}.flow{display:grid;grid-template-columns:repeat(5,1fr);gap:14px}.stage{min-width:0;padding:0 14px;border-left:1px solid var(--line)}.stage:first-child{border:0;padding-left:0}.stage b{display:block;font-size:15px;margin:10px 0 4px}.stage small{display:block;overflow-wrap:anywhere}.stage span{font-size:12px}.flow .spread{gap:5px}.num{color:var(--sub);font:12px ui-monospace,monospace}.chart{min-height:218px;display:flex;flex-direction:column;justify-content:center}.chart svg{width:100%;height:auto;max-height:250px;overflow:visible}.axis{display:flex;justify-content:space-between;color:var(--sub);font-size:12px;margin-left:26px}.legend{color:var(--sub);display:flex;gap:14px;font-size:12px}.legend i{display:inline-block;height:8px;width:8px;border-radius:3px;margin-right:5px}.kv{display:grid}.kv>div{display:flex;justify-content:space-between;align-items:center;gap:14px;border-bottom:1px solid var(--line);padding:10px 0}.kv>div:last-child{border:0}.kv b{text-align:right;word-break:break-word;font-weight:550}.kv button{padding:5px 10px}.kv span:first-child{color:var(--sub)}.track{height:6px;background:var(--line);border-radius:4px;margin:7px 0 16px;overflow:hidden}.track i{display:block;height:100%;background:var(--green)}.scroll{overflow-x:auto;max-width:100%}table{border-collapse:collapse;width:100%;text-align:left;white-space:nowrap;font-size:13px}td,th{border-bottom:1px solid var(--line);padding:12px 14px 12px 0}th{color:var(--sub);font-weight:500}td:last-child,th:last-child{text-align:right;padding-right:0}tr:last-child td{border:0}td button{padding:6px 11px}.empty{padding:32px 8px;color:var(--sub);text-align:center;line-height:2}.fields{display:grid;gap:14px;grid-template-columns:repeat(2,minmax(0,1fr))}.fields label{display:grid;gap:6px}.fields label.check{display:flex;align-items:center;gap:8px}.wide,.actions{grid-column:1/-1}.actions{margin-top:6px}.actions button{min-height:42px}.link{color:var(--blue)}.alert{padding:10px 15px;border-radius:10px;margin-bottom:16px}.break{white-space:normal;overflow-wrap:anywhere;min-width:160px;max-width:390px}#toast{position:fixed;right:4vw;bottom:28px;padding:13px 18px;border-radius:10px;max-width:91vw;box-shadow:0 5px 22px #0005;z-index:3}#release{font:12px ui-monospace,monospace;color:var(--sub)}[hidden]{display:none!important}
+@media(max-width:1180px){.grid{grid-template-columns:minmax(0,1fr)}.flow{gap:5px}.stage{padding:0 9px}.stat{padding:14px}.stats{gap:10px}}
+@media(max-width:900px){aside{position:static;width:auto;padding:15px 15px 0;display:grid;grid-template-columns:1fr auto;border-right:0;border-bottom:1px solid var(--line);overflow:visible}.brand{margin:0;font-size:17px}.brand svg{width:32px}.brand small,.foot #release{display:none}.foot{grid-column:2;grid-row:1;border:0;margin:0;padding:0;align-self:center}nav{grid-column:1/-1;display:flex;overflow-x:auto;margin:11px -4px 0;padding:0 0 10px}nav a{padding:9px 13px;gap:7px}main{margin:0;padding:20px 15px 50px}article{padding:16px}.stage .spread{display:grid}h1{font-size:23px}}
+@media(max-width:640px){.stats,.fields{grid-template-columns:repeat(2,minmax(0,1fr))}.fields>label{grid-column:1/-1}.flow{display:block}.stage,.stage:first-child{padding:10px 0;display:grid;grid-template-columns:1fr 1fr;align-items:center;gap:3px 9px;border:0;border-bottom:1px solid var(--line)}.stage:last-child{border:0}.stage .spread{display:flex;justify-content:start}.stage b{margin:0;text-align:right}.stage small:last-child{text-align:right}header{gap:14px;margin-bottom:17px}header .row{width:100%;justify-content:space-between}header button,header select{padding:8px}.stat small{font-size:12px}.chart{min-height:140px}section,.grid{gap:12px}.stat{padding:12px}.stat .i{display:none}.head{margin-bottom:10px}.note{font-size:12px}.row{gap:7px}}
+</style></head><body>
+<aside><div class="brand"><svg viewBox="0 0 40 40" aria-hidden="true"><rect rx="12" width="40" height="40" fill="#73e2bf"/><path fill="#0c2131" d="M8 18c0-6 5-10 12-10s12 4 12 10-5 11-12 11l-5-1-5 3 1-6q-3-3-3-7"/><circle cx="16" cy="18" r="2" fill="#73e2bf"/><circle cx="24" cy="18" r="2" fill="#73e2bf"/></svg><div>WeChat Bot<small>运 行 控 制 台</small></div></div>
+<nav id="nav" aria-label="主导航"></nav><div class="foot"><span id="release">读取版本…</span><a href="/logout">退出登录 ↗</a></div></aside>
+<main><header><div><h1 id="title">运行概览</h1><div class="muted" id="stamp">正在连接机器人…</div></div>
+<div class="row"><span class="tag dot" id="online">连接中</span><select aria-label="统计周期" id="period"><option value="1">近 1 小时</option><option value="24" selected>近 24 小时</option><option value="168">近 7 天</option><option value="720">近 30 天</option></select><button id="refresh">刷新</button></div></header>
+<div role="alert" class="alert bad" id="error" hidden></div>
+<section id="overview" class="active">
+<div class="stats" id="cards"></div>
+<article><div class="head"><h2>回复链路</h2><div class="row"><small id="queue"></small><button id="toggle" disabled>自动回复</button></div></div><div id="flow" class="flow"></div></article>
+<div class="grid"><article><div class="head"><h2>模型请求趋势</h2><div class="legend"><span><i style="background:var(--blue)"></i>成功</span><span><i style="background:var(--red)"></i>失败</span></div></div><div id="chart" class="chart"></div></article>
+<article><div class="head"><h2>资源与调度</h2><a class="link" href="#models">管理 →</a></div><div id="resources"></div></article></div>
+<article><div class="head"><h2>最近调用</h2><a href="#models" class="link">查看用量 →</a></div><div id="recent"></div></article>
+<article><div class="head"><h2>部署检查</h2><button data-op="check">重新自检</button></div><div class="row" id="checks"></div><p class="note" id="checktime"></p></article>
+</section>
+<section id="models">
+<article><div class="head"><h2>调用与用量</h2><span id="cost"></span></div><div id="modeltable"></div><div id="failures" class="row"></div><p class="note">统计模型接口的每次请求，包含重试、截图识别与生图。费用按当前单价和已返回的输入、输出 Token 估算。未返回用量的请求、缓存折扣和其他计费项目未计入。</p></article>
+<div class="grid"><article><div class="head"><h2>路由与数据保留</h2></div>
+<form id="policy" class="fields">
+<label class="check wide"><input type="checkbox" name="adaptive_routing">智能分流普通对话</label>
+<label>慢请求阈值（秒）<input name="seconds" type="number" min="3" max="90" required></label>
+<label>为复杂任务保留的可用密钥数<input type="number" name="reserve_openai_keys" min="0" max="20" required></label>
+<div class="note wide">五分钟内最近五次中，至少三次失败或超时，或可用密钥数降至保留值时，普通问题可转交 Gemini。深度推理和看图优先保留 GPT。</div>
+<label class="check"><input type="checkbox" name="memory_enabled">个人偏好和主题摘要</label>
+<label class="check"><input type="checkbox" name="knowledge_enabled">按会话和用户索引附件</label>
+<label class="wide">新聊天记录保留天数（0 关闭自动清理）<input name="history_retention_days" type="number" min="0" max="3650" required></label>
+<div class="actions"><button type="button" id="preview">预览清理</button><button class="primary">保存策略</button><output id="previewcount"></output></div></form></article>
+<article><div class="head"><h2>配置模型单价</h2></div><form id="price" class="fields">
+<label class="wide">模型 ID<input name="model" list="modelslist" required maxlength="100" placeholder="选择或输入模型"><datalist id="modelslist"></datalist></label>
+<label>输入 · 美元 / 百万 Token<input name="input" type="number" min="0" max="100000" step="any" required></label>
+<label>输出 · 美元 / 百万 Token<input name="output" type="number" min="0" max="100000" step="any" required></label>
+<div class="actions"><button class="primary">保存单价</button></div></form><div id="pricetable"></div></article></div></section>
+<section id="keys"><article><div class="head"><h2>OpenAI 密钥池</h2><small id="keytotal"></small></div><div id="keytable"></div><p class="note">可用数量根据本地冷却、认证及额度错误判断，不代表服务商账户余额。切换主密钥对下一次请求生效。</p></article>
+<article><div class="head"><h2>新增密钥</h2></div><form id="add" class="fields" autocomplete="off">
+<label>API Key<input type="password" name="key" autocomplete="new-password" minlength="16" maxlength="512" required></label>
+<label>每月重置日（1 至 31）<input name="reset_day" type="number" min="1" max="31" value="27" required></label><div class="actions"><button class="primary">加入密钥池</button><a class="link" href="/console#search">管理 Serper 搜索密钥 ↗</a></div></form></article></section>
+<section id="library"><article><div class="head"><h2>分会话记忆与文件</h2><small>仅展示元数据 · 最新 200 条</small></div><p class="note">聊天中发送「记住我的偏好：回答简短些」可更新偏好，「清除我的记忆」可移除个人偏好、摘要和索引。默认保留最近五条问答摘录，附件文本最长保存七天。删除索引不会删除微信原文件或聊天记录。</p><div id="librarytable"></div></article></section>
+<section id="alerts"><article><div class="head"><h2>添加一次性提醒</h2></div><form id="remind" class="fields">
+<label>授权会话<select name="chat" id="targets" required></select></label><label>提醒类型<select name="kind" id="kind"><option value="time">定时提醒</option><option value="price">行情提醒</option></select></label>
+<label data-time>发送时间（浏览器本地时间）<input type="datetime-local" name="due" required></label><label data-time>提醒内容<input name="text" maxlength="300" required></label>
+<label data-price hidden>行情代码<input name="symbol" maxlength="16" placeholder="如 AAPL" required disabled></label>
+<label data-price hidden>触发条件<select name="direction" disabled><option value="above">收盘价 ≥</option><option value="below">收盘价 ≤</option></select></label>
+<label data-price hidden>目标价格（标的原币）<input type="number" name="threshold" min="0.000001" step="any" required disabled></label>
+<div class="note wide">仅在自动回复开启且目标会话已在微信中通过校验时发送。超出一小时未匹配将过期。行情每条约 15 分钟检查一次，使用最近可得收盘价，规则 30 天有效。</div>
+<div class="actions"><button class="primary">创建提醒</button></div></form></article>
+<article><div class="head"><h2>提醒记录</h2><small>提交结果不明确时不会重复发送</small></div><div id="alerttable"></div></article></section>
+<section id="finance"><article><div class="head"><h2>近期行情分析</h2><small>最近 16 条</small></div><p class="note">同图比较使用共同起止日。区间收益和最大回撤从完整收盘价序列计算。波动率为相邻观测收益的样本标准差，未年化。</p><div id="markettable"></div></article></section>
+</main><div id="toast" role="status" hidden></div>
+<script>
+'use strict';
+const $=id=>document.getElementById(id), html=(id,value)=>{$(id).innerHTML=value}, txt=(id,value)=>{$(id).textContent=value};
+const esc=x=>String(x??'—').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const num=x=>x==null?'—':Number(x).toLocaleString('zh-CN'), pct=x=>x==null?'—':num(x)+'%', ms=x=>x==null?'—':x>=1000?(x/1000).toFixed(1)+' 秒':num(x)+' ms';
+const at=(x,short=false)=>x?new Date(x*1000).toLocaleString('zh-CN',{...(short?{}:{month:'2-digit',day:'2-digit'}),hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}):'—';
+const duration=s=>s>=86400?Math.floor(s/86400)+' 天 '+Math.floor(s%86400/3600)+' 小时':s>=3600?Math.floor(s/3600)+' 小时 '+Math.floor(s%3600/60)+' 分':s>=60?Math.floor(s/60)+' 分 '+Math.floor(s%60)+' 秒':Math.floor(s)+' 秒';
+const nav=[['overview','运行概览','M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z'],['models','模型与用量','M3 20V4m0 16h18M8 15v-4m5 4V5m5 10V8'],['keys','密钥管理','M14 13a6 6 0 1 0-3-3l-8 8v3h4v-3h3v-2zM16 8h.1'],['library','记忆与文件','M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v10H3zM3 10h18'],['alerts','主动提醒','M5 10a7 7 0 0 1 14 0v5l2 3H3l2-3zM10 21h4'],['finance','行情分析','M3 17l6-6 4 4 8-10m-6 0h6v6'],['console','远程控制','M3 4h18v13H3zM12 17v4M8 21h8']];
+const icon=path=>' <svg aria-hidden="true" viewBox="0 0 24 24"><path d="'+path+'"/></svg>';
+html('nav',nav.map(([key,name,path])=>'<a href="'+(key==='console'?'/console':'#'+key)+'">'+icon(path)+name+'</a>').join(''));
+function navigate(){
+ const n=nav.find(v=>'#'+v[0]===location.hash&&v[0]!=='console')||nav[0];
+ txt('title',n[1]);document.title=n[1]+' · WeChat Bot';
+ document.querySelectorAll('section').forEach(s=>s.classList.toggle('active',s.id===n[0]));
+ document.querySelectorAll('nav a').forEach(a=>{a.classList.toggle('active',a.hash==='#'+n[0]);if(a.classList.contains('active'))a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')});
+ window.scrollTo(0,0);
+}
+addEventListener('hashchange',navigate);navigate();
+let current=null,initial=true,loading=false,busy=false,toastTimer;
+function toast(message,bad=false){clearTimeout(toastTimer);txt('toast',message);$('toast').className=bad?'bad':'ok';$('toast').hidden=false;toastTimer=setTimeout(()=>$('toast').hidden=true,4200)}
+const tag=(s,k='')=>'<span class="tag '+k+'">'+esc(s)+'</span>';
+const label={capture:'桌面采集',session:'会话校验',ocr:'截图识别',model:'模型推理',send:'客户端确认',image:'图片生成',armed:'等待触发',pending:'待匹配会话',confirmed:'已确认',uncertain:'结果未知',expired:'已过期',cancelled:'已取消',sending:'提交中',ok:'正常',running:'处理中',idle:'暂无样本',failed:'失败',stalled:'停滞',paused:'已暂停',file:'文件索引',summary:'主题摘要',preference:'偏好',exhausted:'额度用尽',temp_cooldown:'冷却中',active:'可用',rate_or_quota:'限流或额度',authentication:'认证失败',permission:'权限受限',billing:'账务异常',timeout:'超时',format:'响应格式',provider:'服务端异常',transport:'网络异常',request:'请求错误',target:'会话不匹配',no_window:'未发现窗口',clipboard:'剪贴板异常',unconfirmed:'未确认',draft:'已有草稿','target changed':'目标改变','desktop unavailable':'桌面不可用','paste unconfirmed':'粘贴未确认'};
+const status=s=>tag(label[s]||s,['ok','confirmed','active'].includes(s)?'ok':['failed','stalled','uncertain','exhausted'].includes(s)?'bad':['pending','temp_cooldown'].includes(s)?'warn':['running','armed'].includes(s)?'blue':'');
+const empty=s=>'<div class="empty">'+esc(s)+'</div>';
+function table(id,head,rows,msg='所选时段暂无记录'){
+ html(id,rows.length?'<div class="scroll"><table><thead><tr>'+head.map(h=>'<th scope="col">'+esc(h)+'</th>').join('')+'</tr></thead><tbody>'+rows.map(row=>'<tr>'+row.map(x=>'<td>'+x+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>':empty(msg));
+}
+function chart(d){
+ const buckets=Array.from({length:24},()=>({calls:0,success:0}));
+ d.usage.trend.forEach(r=>buckets[Math.min(23,Math.max(0,r.bucket))]=r);
+ const max=Math.max(0,...buckets.map(r=>r.calls));if(!max)return html('chart',empty('暂无模型请求，收到新请求后将显示趋势。'));
+ const top=Math.ceil(max/4)*4,scale=160/top;
+ let svg='<svg viewBox="0 0 630 186" role="img" aria-label="分时段模型请求量，详细用量见模型与用量">';
+ for(let i=0;i<=4;i++)svg+='<text x="30" text-anchor="end" y="'+(176-i*40)+'" fill="#a2b2c9" font-size="12">'+i*top/4+'</text><path d="M40 '+(172-i*40)+'H625" stroke="#314157"/>';
+ buckets.forEach((b,i)=>{const x=44+i*24,t=d.now-d.hours*3600+i*d.hours*150;
+ svg+='<g><title>'+at(t)+' 起 · 成功 '+b.success+' · 失败 '+(b.calls-b.success)+'</title>';
+ for(const [count,offset,color] of [[b.success,0,'#76afff'],[b.calls-b.success,b.success,'#ff939e']])svg+='<rect x="'+x+'" y="'+(172-(offset+count)*scale)+'" height="'+count*scale+'" width="15" rx="2" fill="'+color+'"/>';
+ svg+='</g>'});
+ html('chart',svg+'</svg><div class="axis">'+[0,1,2,3,4].map(i=>'<span>'+ (i===4?'现在':at(d.now-d.hours*900*(4-i),d.hours<=24).slice(0,5))+'</span>').join('')+'</div>');
+}
+const kv=rows=>'<div class="kv">'+rows.map(([k,v])=>'<div><span>'+esc(k)+'</span><b>'+v+'</b></div>').join('')+'</div>';
+const chat=x=>esc(x.replace(/^group:/,'群聊 · ').replace(/^private:/,'私聊 · '));
+const btn=(action,id,s,attr='')=>'<button type="button" data-op="'+action+'" data-id="'+esc(id)+'" '+attr+'>'+s+'</button>';
+function render(d){
+ current=d;
+ $('error').hidden=true; $('online').className='tag dot ok';txt('online','服务在线');
+ txt('stamp','已运行 '+duration(d.live.uptime)+' · '+at(d.now,true)+' 更新');
+ txt('release',d.system.release?'版本 '+d.system.release.slice(0,8):'本地运行');
+ const rows=d.usage.models,sum=key=>rows.reduce((a,r)=>a+(r[key]||0),0);
+ const n=sum('calls'),good=sum('success'),known=sum('known'),q=d.live.queue;
+ const cost=rows.some(r=>r.cost!=null)?'$'+sum('cost').toFixed(5):'未计价';
+ const cards=[['模型请求',num(n),num(n-good)+' 次失败'],['接口成功率',n?pct(+(good*100/n).toFixed(1)):'—','成功 '+num(good)+' 次'],['已报 Token',known?num(sum('bill_in')+sum('bill_out')):'—',known+' / '+n+' 次用量完整'],['平均响应',n?ms(Math.round(rows.reduce((a,r)=>a+r.latency*r.calls,0)/n)):'—',cost==='未计价'?'费用待确认':'已计价估算 '+cost]];
+ html('cards',cards.map(([k,v,sub])=>'<div class="stat"><small>'+k+'</small><strong>'+v+'</strong><small>'+sub+'</small></div>').join(''));
+ txt('queue',(q.busy?'处理中 '+q.age+' 秒':'当前空闲')+' · 排队 '+q.waiting+' · '+(q.waiting?'最早已等 '+q.oldest:'最近等待 '+(q.wait??0))+' 秒');
+ $('toggle').disabled=false;txt('toggle',d.policy.auto_reply?'暂停自动回复':'开启自动回复');
+ const order=['capture','session','ocr','model','send'];
+ html('flow',order.map((k,i)=>{let r=d.live.stages[k],st=!d.policy.auto_reply&&i?'paused':r.state;
+ return '<div class="stage"><div class="spread"><span class="num">0'+(i+1)+'</span>'+status(st)+'</div><b>'+label[k]+'</b><small>成功 '+at(r.last_success,true)+'</small><small>'+ms(r.success_ms)+' · '+esc(st==='running'||st==='stalled'?duration(r.age):label[r.error]||r.error||r.detail||(r.ts?'已采样':'等待采样'))+'</small></div>'}).join(''));
+ chart(d);
+ const route=d.live.route;
+ html('resources','<div class="spread"><span>OpenAI 可用密钥</span><b>'+d.keys.active_count+' / '+d.keys.total+'</b></div><div class="track"><i style="width:'+100*d.keys.active_count/Math.max(1,d.keys.total)+'%"></i></div>'+
+ kv([['首选模型',esc(d.policy.gpt_think_model)],['最近路由',esc(route?.model||'等待新请求')],['搜索密钥',d.search+' 可用'],['自动回复',tag(d.policy.auto_reply?'已开启':'已暂停',d.policy.auto_reply?'ok':'warn')]])+
+ (route?'<small>'+esc(route.reason)+'</small>':''));
+ table('recent',['请求时间','环节','模型','耗时','结果'],d.usage.recent.map(r=>[at(r.ts),label[r.stage]||esc(r.stage),esc(r.model),ms(r.elapsed),r.ok?tag('成功','ok'):tag(label[r.category]||r.category,'bad')]));
+ html('checks',Object.entries(d.system.checks).map(([k,v])=>tag(k+(v?' ✓':' 缺失或异常'),v?'ok':'bad')).join(' '));
+ txt('checktime','最近检查 '+at(d.system.checked)+' · 版本 '+(d.system.release?.slice(0,8)||'未记录')+' · 统计写入失败 '+d.live.metrics_errors+' 次');
+ txt('cost','已计价部分 '+cost);
+ table('modeltable',['模型','请求','成功率','平均耗时','输入','输出','用量完整','估算美元'],rows.map(r=>[esc(r.model),r.calls,pct(+(r.success*100/r.calls).toFixed(1)),ms(r.latency),num(r.input),num(r.output),r.known+' / '+r.calls,r.cost==null?'—':'$'+r.cost.toFixed(5)]));
+ html('failures',d.usage.errors.map(r=>tag((label[r.category]||r.category)+' × '+r.n,'bad')).join(' '));
+ html('modelslist',[...new Set([d.policy.gpt_think_model,d.policy.image_model,d.policy.ocr_model,...rows.map(r=>r.model)])].map(m=>'<option value="'+esc(m)+'"></option>').join(''));
+ table('pricetable',['模型','输入','输出'],Object.entries(d.prices).map(([k,v])=>[esc(k),num(v[0]),num(v[1])]),'暂未配置计费单价');
+ if(initial){const form=$('policy').elements; for(const k of ['adaptive_routing','memory_enabled','knowledge_enabled'])form[k].checked=d.policy[k];
+ form.seconds.value=d.policy.route_slow_ms/1000;form.reserve_openai_keys.value=d.policy.reserve_openai_keys;form.history_retention_days.value=d.policy.history_retention_days;initial=false}
+ txt('keytotal','可用 '+d.keys.active_count+' / '+d.keys.total);
+ table('keytable',['密钥标识','状态','每月重置','预计恢复','优先级'],d.keys.keys.map(k=>[esc(k.masked),status(k.status),k.reset_day+' 日',at(k.resume),k.is_primary?tag('首选','blue'):k.status==='active'?btn('select',k.id,'设为首选'):'—']),'密钥池为空');
+ table('librarytable',['会话','用户','类型','名称','字符数','更新','管理'],d.inventory.map(r=>[chat(r.chat),esc(r.sender),tag(label[r.kind]),'<div class="break">'+esc(r.title)+'</div>',num(r.size),at(r.ts),btn('forget',r.id,'删除','class="danger" data-ts="'+r.ts+'"')]),'还没有个人记忆或文件索引');
+ const old=$('targets').value,options=d.targets.map(v=>'<option value="'+esc(v)+'">'+chat(v)+'</option>').join('');
+ if($('targets').dataset.signature!==options){html('targets',options);$('targets').dataset.signature=options;if(d.targets.includes(old))$('targets').value=old}
+ table('alerttable',['目标','条件与内容','行情 / 时间','状态','操作'],d.alerts.map(r=>[chat(r.chat),'<div class="break">'+(r.kind==='time'?esc(r.text):esc(r.symbol)+(r.direction==='above'?' ≥ ':' ≤ ')+num(r.threshold))+'</div>',r.kind==='time'?at(r.due):esc((r.asof||'')+' '+(r.price??'')+' '+(r.source||'等待报价')),status(r.state),['armed','pending'].includes(r.state)?btn('cancel',r.id,'取消提醒'):'—']),'还没有提醒规则');
+ table('markettable',['标的','区间','来源','区间收益','最大回撤','单期波动率'],d.markets.map(r=>[esc(r.asset),esc(r.start)+' — '+esc(r.end),esc(r.source),pct(r.change),pct(r.drawdown),pct(r.volatility)]),'尚未生成行情分析');
+}
+async function request(payload){
+ const res=await fetch('/api/operations'+(payload?'':'?hours='+$('period').value),{cache:'no-store',signal:AbortSignal.timeout(12000),...(payload?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}:{})});
+ if(res.status===401){location.href='/login';throw Error('登录已过期')}
+ const d=await res.json();if(!res.ok||!d.ok)throw Error(d.error||'请求失败');return d
+}
+async function refresh(){
+ if(loading||busy)return;loading=true;
+ try{render(await request())}catch(e){$('error').hidden=false;txt('error','暂时无法刷新，以下为上次读取的数据。'+e.message);$('online').className='tag dot bad';txt('online','连接中断')}
+ finally{loading=false}
+}
+async function command(body,element){
+ if(busy)return;busy=true;if(element)element.disabled=true;
+ try{const result=await request(body);if(body.action==='preview')txt('previewcount','预计清理 '+result.count+' 条归属记录，未执行删除');
+ else{toast('已保存并刷新');if(['add','remind'].includes(body.action)){ $(body.action).reset();kindChanged() }}
+ }catch(e){toast(e.message,true)}finally{busy=false;if(element)element.disabled=false;await refresh()}
+}
+$('toggle').onclick=()=>{if(current&&confirm(current.policy.auto_reply?'暂停自动回复及提醒发送？':'开启自动回复及已授权提醒？'))command({action:'reply',enabled:!current.policy.auto_reply},$('toggle'))};
+$('preview').onclick=()=>command({action:'preview',days:$('policy').elements.history_retention_days.value},$('preview'));
+document.addEventListener('click',ev=>{const el=ev.target.closest('[data-op]');if(!el)return;
+ const {op,id,ts}=el.dataset;if(op!=='check'&&!confirm({select:'将此密钥设为首选？',forget:'永久删除这一条记忆或文件索引？',cancel:'取消这条提醒？'}[op]))return;
+ command({action:op,id,ts:Number(ts)},el)});
+function kindChanged(){const timed=$('kind').value==='time';for(const el of document.querySelectorAll('[data-time],[data-price]')){el.hidden=el.hasAttribute('data-time')!==timed;el.querySelector('input,select').disabled=el.hidden}}
+$('kind').onchange=kindChanged;
+document.querySelectorAll('form').forEach(form=>form.onsubmit=ev=>{ev.preventDefault();if(!current)return;
+ const body={action:form.id,...Object.fromEntries(new FormData(form))};
+ if(form.id==='policy'){for(const k of ['memory_enabled','knowledge_enabled','adaptive_routing'])body[k]=form.elements[k].checked;
+ body.route_slow_ms=Number(body.seconds)*1000;const days=Number(body.history_retention_days);
+ if(days&&(!current.policy.history_retention_days||days<current.policy.history_retention_days)&&!confirm('缩短保留期会在下次清理时删除逾期的归属记录。确认保存？'))return}
+ if(form.id==='remind'){if(body.due)body.due=new Date(body.due).getTime()/1000;if(!confirm('按所选条件向「'+$('targets').selectedOptions[0].textContent+'」发送一次提醒？'))return}
+ command(body,ev.submitter)});
+$('refresh').onclick=refresh;$('period').onchange=refresh;refresh();setInterval(()=>{if(!document.hidden)refresh()},10000);
+</script></body></html>

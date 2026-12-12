@@ -17,6 +17,7 @@ import urllib.request
 from typing import Dict, List, Optional, Tuple, Any
 
 from .base import BasePlugin
+from core.markets import observations
 
 
 # Comprehensive Chinese Aliases mapping to standard symbols
@@ -622,7 +623,7 @@ class StockDataEngine:
                         for b in raw_bars:
                             if len(b) >= 6:
                                 klines.append({
-                                    "date": b[0],
+                                    "date": b[0], "source": "腾讯行情",
                                     "open": float(b[1]),
                                     "close": float(b[2]),
                                     "high": float(b[3]),
@@ -651,7 +652,7 @@ class StockDataEngine:
                     parts = line.split(",")
                     if len(parts) >= 6:
                         klines.append({
-                            "date": parts[0],
+                            "date": parts[0], "source": "东方财富",
                             "open": float(parts[1]),
                             "close": float(parts[2]),
                             "high": float(parts[3]),
@@ -1118,6 +1119,13 @@ class StockQuantPlugin(BasePlugin):
 
         # Build readable report markdown
         res["report_markdown"] = self._build_quant_report(res)
+        risk = observations(clean_code, klines)
+        if risk:
+            res["risk"] = risk
+            vol = "样本不足" if risk["volatility"] is None else str(risk["volatility"]) + "%"
+            res["report_markdown"] += (
+                f"\n{risk['source']} · {risk['start']} 至 {risk['end']}，区间收益 {risk['change']}%，"
+                f"最大回撤 {risk['drawdown']}%，日收益波动率 {vol}。")
         return res
 
     def _build_quant_report(self, res: dict) -> str:
@@ -1239,6 +1247,10 @@ class StockQuantPlugin(BasePlugin):
             chips = quant.get("chips", {})
             lines.append(f"• 量化简评：{quant.get('rating_stars', '')} {quant.get('diagnosis_stance', '')}")
             lines.append(f"• 支撑阻力：支撑位 {sr.get('s1', '-')} | 压力位 {sr.get('r1', '-')} | 获利盘 {chips.get('profit_ratio_pct', '-')}%")
+
+        if result.get("risk"):
+            risk = result["risk"]
+            lines.append(f"• {risk['source']} {risk['start']} 至 {risk['end']}，区间收益 {risk['change']}%，最大回撤 {risk['drawdown']}%")
 
         lines.append(f"💡 发送 “分析一下 {name}” 可获取完整 AI 量化操盘深度研报")
         return "\n".join(lines)

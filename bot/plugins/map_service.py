@@ -12,7 +12,6 @@ Falls back gracefully to Web Search when no key is configured.
 import urllib.request
 import urllib.parse
 import json
-import re
 import os
 from .base import BasePlugin
 
@@ -22,24 +21,9 @@ def _get_amap_key() -> str:
     if env_key:
         return env_key
 
-    # Check config.json paths
-    base_dirs = [
-        "/home/opc/wechat_bot",
-        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-        os.getcwd(),
-    ]
-    for b in base_dirs:
-        cfg_file = os.path.join(b, "config.json")
-        if os.path.exists(cfg_file):
-            try:
-                with open(cfg_file, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                    k = data.get("amap_api_key", "").strip()
-                    if k:
-                        return k
-            except Exception:
-                pass
-    return ""
+    from core.paths import settings
+    return str(settings().get("amap_api_key") or "").strip()
+
 
 
 class FoodSearchPlugin(BasePlugin):

@@ -11,11 +11,6 @@ from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(HERE / "bot"))
-_sandbox = tempfile.TemporaryDirectory()
-_test_env = patch.dict(os.environ, BOT_BASE_DIR=_sandbox.name,
-                       CONFIG_PATH=str(Path(_sandbox.name) / "config.json"),
-                       OPENAI_API_KEY="", SERPER_API_KEY="", SERPER_API_KEYS="")
-_test_env.start()
 import bot_daemon as bot
 from plugins import image_tools as images, openai_pool as keys
 from plugins.market_chart import BuffettChartRenderer, parse_period_spec
@@ -23,13 +18,22 @@ from plugins.market_chart import BuffettChartRenderer, parse_period_spec
 _write_log = bot.log_msg
 
 
-def tearDownModule():
-    _test_env.stop()
-    _sandbox.cleanup()
-
-
 class BotTests(unittest.TestCase):
     def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        env = patch.dict(os.environ, BOT_BASE_DIR=str(root), CONFIG_PATH=str(root / "config.json"),
+                         OPENAI_API_KEY="", SERPER_API_KEY="", SERPER_API_KEYS="")
+        env.start()
+        self.addCleanup(env.stop)
+        files = patch.multiple(bot, CONFIG_PATH=str(root / "config.json"), DB_PATH=str(root / "chat.db"),
+                               IMAGES_DIR=str(root / "images"), OUT_DIR=str(root / "outgoing"))
+        files.start()
+        self.addCleanup(files.stop)
+        meters = patch.object(bot.monitor, "store", None)
+        meters.start()
+        self.addCleanup(meters.stop)
         self.cfg = dict(focus_chat="Team", auto_reply=True, auto_switch_private=True,
                         admin_users=["Alice"], openai_api_key="fake-key-for-test",
                         system_prompt="", box_sync_sensitive=False)

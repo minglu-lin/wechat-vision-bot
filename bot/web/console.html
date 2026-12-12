@@ -1,0 +1,587 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>WeChat Bot 运维控制台 (Oracle SG)</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif; background: #0b0f19; color: #e2e8f0; margin: 0; padding: 16px; }
+  .header { max-width: 1300px; margin: 0 auto 16px; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; padding-bottom: 12px; border-bottom: 1px solid #1e293b; }
+  .title-group { display: flex; align-items: center; gap: 10px; }
+  h1 { font-size: 20px; font-weight: 700; margin: 0; background: linear-gradient(135deg, #38bdf8, #818cf8); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
+  .status-badges { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .badge { display: inline-flex; align-items: center; gap: 4px; padding: 4px 10px; border-radius: 9999px; font-size: 12px; font-weight: 600; }
+  .badge-ok { background: rgba(16, 185, 129, 0.2); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.4); }
+  .badge-wait { background: rgba(245, 158, 11, 0.2); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.4); }
+  .badge-err { background: rgba(239, 68, 68, 0.2); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.4); }
+  .badge-info { background: rgba(56, 189, 248, 0.2); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.4); }
+  .btn-logout { background: transparent; border: 1px solid #475569; color: #94a3b8; padding: 4px 10px; border-radius: 6px; font-size: 12px; cursor: pointer; }
+  .btn-logout:hover { color: #f87171; border-color: #ef4444; }
+
+  .wrap { max-width: 1300px; margin: 0 auto; display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 16px; }
+  @media (max-width: 980px) { .wrap { grid-template-columns: 1fr; } }
+
+  .card { background: rgba(30, 41, 59, 0.7); backdrop-filter: blur(12px); border-radius: 14px; padding: 16px; border: 1px solid #334155; box-shadow: 0 10px 25px rgba(0, 0, 0, 0.3); }
+  .card-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; flex-wrap: wrap; gap: 8px; }
+  h2 { margin: 0; font-size: 16px; font-weight: 600; color: #38bdf8; display: flex; align-items: center; gap: 6px; }
+
+  /* Screen area */
+  .view-switch { display: flex; gap: 6px; }
+  .view-btn { padding: 4px 10px; font-size: 12px; border-radius: 6px; border: 1px solid #475569; background: #0f172a; color: #94a3b8; cursor: pointer; }
+  .view-btn.active { background: #0284c7; color: #fff; border-color: #38bdf8; }
+
+  #screen-wrap { position: relative; width: 100%; border: 2px solid #475569; border-radius: 8px; overflow: hidden; background: #000; cursor: crosshair; user-select: none; }
+  #screen-img { display: block; width: 100%; height: auto; }
+  #coord-hud { position: absolute; bottom: 8px; right: 8px; background: rgba(0, 0, 0, 0.75); padding: 2px 8px; border-radius: 4px; font-size: 11px; font-family: monospace; color: #38bdf8; pointer-events: none; border: 1px solid rgba(56, 189, 248, 0.3); }
+  .ripple { position: absolute; border: 2px solid #ef4444; border-radius: 50%; pointer-events: none; animation: rip 0.4s ease-out forwards; }
+  @keyframes rip { from { width: 6px; height: 6px; opacity: 1; transform: translate(-50%, -50%); } to { width: 34px; height: 34px; opacity: 0; transform: translate(-50%, -50%); } }
+
+  /* Toolbar */
+  .toolbar { display: flex; gap: 6px; margin-top: 10px; flex-wrap: wrap; }
+  .tool-btn { flex: 1; min-width: 90px; padding: 8px 10px; border-radius: 6px; font-size: 13px; font-weight: 600; cursor: pointer; border: none; transition: 0.15s; display: inline-flex; align-items: center; justify-content: center; gap: 4px; }
+  .btn-danger { background: #dc2626; color: #fff; }
+  .btn-danger:hover { background: #b91c1c; }
+  .btn-warning { background: #d97706; color: #fff; }
+  .btn-warning:hover { background: #b45309; }
+  .btn-primary { background: #0284c7; color: #fff; }
+  .btn-primary:hover { background: #0369a1; }
+  .btn-secondary { background: #334155; color: #e2e8f0; }
+  .btn-secondary:hover { background: #475569; }
+
+  /* Tabs */
+  .tabs { display: flex; border-bottom: 1px solid #334155; margin-bottom: 14px; gap: 4px; }
+  .tab { padding: 8px 12px; font-size: 13px; font-weight: 600; color: #94a3b8; cursor: pointer; border-bottom: 2px solid transparent; }
+  .tab.active { color: #38bdf8; border-color: #38bdf8; }
+  .tab-content { display: none; }
+  .tab-content.active { display: block; }
+
+  /* Form controls */
+  label { display: block; font-size: 12px; font-weight: 600; color: #94a3b8; margin-top: 10px; margin-bottom: 4px; }
+  input, textarea, select { width: 100%; box-sizing: border-box; padding: 8px 10px; border-radius: 6px; border: 1px solid #475569; background: #090d16; color: #f8fafc; font-size: 13px; outline: none; }
+  input:focus, textarea:focus, select:focus { border-color: #38bdf8; }
+  .action-btn { width: 100%; margin-top: 12px; padding: 10px; background: #0284c7; color: #fff; border: none; border-radius: 6px; font-weight: 600; cursor: pointer; }
+  .action-btn:hover { background: #0369a1; }
+
+  .log-box { background: #050811; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11.5px; line-height: 1.5; padding: 10px; height: 320px; overflow-y: auto; border-radius: 6px; border: 1px solid #1e293b; color: #cbd5e1; white-space: pre-wrap; word-break: break-all; }
+  .toast { position: fixed; bottom: 20px; right: 20px; background: #1e293b; border: 1px solid #38bdf8; color: #fff; padding: 10px 16px; border-radius: 8px; font-size: 13px; box-shadow: 0 10px 20px rgba(0,0,0,0.5); opacity: 0; transform: translateY(10px); transition: all 0.25s; pointer-events: none; z-index: 9999; }
+  .toast.show { opacity: 1; transform: translateY(0); }
+</style>
+</head>
+<body>
+
+<div class="header">
+  <div class="title-group">
+    <a href="/" style="color:#67e8f9;text-decoration:none">← 运行面板</a><h1>微信远程控制</h1>
+  </div>
+  <div class="status-badges">
+    <span id="badge-wechat" class="badge badge-wait">微信检测中...</span>
+    <span id="badge-bot" class="badge badge-ok">Bot 在线</span>
+    <span id="badge-autoreply" class="badge badge-ok">自动回复: 开</span>
+    <span class="badge badge-info">:99 (1280x800)</span>
+    <button class="btn-logout" onclick="logout()">退出登录</button>
+  </div>
+</div>
+
+<div class="wrap">
+  <!-- Left: Live Screen -->
+  <div class="card">
+    <div class="card-header">
+      <h2>🖥️ 微信实时屏幕 (点击画面可直接在云端微信内操作)</h2>
+      <div class="view-switch">
+        <button id="btn-view-win" class="view-btn active" onclick="switchView('win')">🖼️ 微信窗口</button>
+        <button id="btn-view-full" class="view-btn" onclick="switchView('screen')">🖥️ 全桌面</button>
+      </div>
+    </div>
+
+    <div id="screen-wrap" onmousemove="handleMouseMove(event)" onmouseleave="handleMouseLeave()">
+      <img id="screen-img" src="/api/win.png?t=0" onclick="handleScreenClick(event)">
+      <div id="coord-hud">X: 0, Y: 0</div>
+    </div>
+
+    <!-- Quick action toolbar -->
+    <div class="toolbar">
+      <button class="tool-btn btn-warning" onclick="dismissModal()" title="关闭退出登录确认模态弹窗与遮挡菜单，解决输入框锁定">🛡️ 一键解除弹窗/菜单</button>
+      <button class="tool-btn btn-primary" onclick="forceRefreshScreen()" title="立即抓取最新云端截图">🔄 立即刷新</button>
+      <button class="tool-btn btn-secondary" onclick="sendVirtualKey('Clear')" title="清空当前输入框残留字符">🧹 清空输入框</button>
+      <button class="tool-btn btn-secondary" onclick="sendVirtualKey('Enter')" title="向当前焦点窗口发送回车键">⏎ 发送回车</button>
+      <button class="tool-btn btn-secondary" onclick="recoverUI()" title="执行安全焦点恢复与弹窗排错（禁用Esc防触发退出框）">🩺 焦点自愈</button>
+    </div>
+  </div>
+
+  <!-- Right: Tabs & Controls -->
+  <div class="card">
+    <div class="tabs">
+      <div class="tab active" onclick="showTab(0)">💬 手动发消息</div>
+      <div class="tab" onclick="showTab(1)">🤖 机器人控制</div>
+      <div class="tab" onclick="showTab(2)">🔍 搜索 Key 池</div>
+      <div class="tab" onclick="showTab(3)">🛠️ 进程管理</div>
+      <div class="tab" onclick="showTab(4)">📜 实时日志</div>
+    </div>
+
+    <!-- Tab 0: Manual Send -->
+    <div class="tab-content active" id="tab-0">
+      <label>手动发送文本到当前已打开的聊天窗口：</label>
+      <textarea id="manual-text" rows="4" placeholder="在此输入文字，点击下方按钮将直接自动粘贴并回车发送到当前群聊..."></textarea>
+      <button class="action-btn" onclick="sendManualText()">🚀 立即发送到当前群聊</button>
+
+      <div style="margin-top:14px; font-size:12px; color:#94a3b8;">
+        快捷快捷发送预设测试语：
+        <div style="display:flex; gap:6px; margin-top:6px; flex-wrap:wrap;">
+          <button class="view-btn" onclick="fillTest('bot 状态汇报')">bot 状态汇报</button>
+          <button class="view-btn" onclick="fillTest('bot 评价一下')">bot 评价一下</button>
+          <button class="view-btn" onclick="fillTest('bot 今天有什么热点')">bot 今天有什么热点</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Tab 1: Bot Config -->
+    <div class="tab-content" id="tab-1">
+      <label>AI 自动回复开关：</label>
+      <select id="auto-reply">
+        <option value="true">开启自动回复 (根据消息特征自动调用模型)</option>
+        <option value="false">暂停自动回复 (仅保留人工手动控制与监控)</option>
+      </select>
+
+      <label>群聊触发模式：</label>
+      <select id="trigger-mode">
+        <option value="mention_only">仅被 @ 或呼叫小号名字时回复 (推荐)</option>
+        <option value="all">群内所有新消息均自动回复</option>
+      </select>
+
+      <label>小号触发关键词 (英文逗号分隔)：</label>
+      <input type="text" id="bot-names" placeholder="@, bot, AIbot, Bot, BOT">
+
+      <label>模型回复发散度 Temperature (0.1 ~ 1.5，日常群聊推荐 0.75)：</label>
+      <input type="number" id="temperature" step="0.05" min="0.1" max="1.5" placeholder="0.75">
+
+      <label>高德地图 WebKey (查美食与出行)：</label>
+      <input type="text" id="amap-key" placeholder="可选高德 Web 服务 Key">
+
+      <label>机器人人设 System Prompt：</label>
+      <textarea id="sys-prompt" rows="3"></textarea>
+
+      <label>修改 Web 控制台管理员密码 (留空则不修改)：</label>
+      <input type="password" id="new-pwd" placeholder="输入新的管理员密码...">
+
+      <button class="action-btn" onclick="saveConfig()">💾 保存配置</button>
+    </div>
+
+    <!-- Tab 2: Serper Key Pool -->
+    <div class="tab-content" id="tab-2">
+      <div class="card-header" style="margin-bottom:6px;">
+        <h2>🔍 Serper Google 搜索 API Key 池</h2>
+        <button class="view-btn" onclick="loadSerperKeys()">🔄 刷新列表</button>
+      </div>
+      <p style="font-size:12px; color:#94a3b8; margin-bottom:12px; line-height:1.5;">
+        系统接入了 Serper.dev Google 全网检索。每个免费 Key 拥有 2,500 次查询额度。当主力 Key 额度耗尽（HTTP 403）时，系统会自动将其废弃并无缝切入下一个后备 Key！
+      </p>
+
+      <label style="font-weight:600; margin-bottom:6px; display:block;">当前可用 Key 列表 (按优先调用顺序排列)：</label>
+      <div id="serper-keys-list" style="margin-bottom:14px;">正在加载 Key 池...</div>
+
+      <label style="font-weight:600; margin-bottom:6px; display:block;">➕ 添加新的后备 Serper API Key：</label>
+      <textarea id="input-new-serper-keys" rows="3" placeholder="在此粘贴新申请的 Serper API Key (支持一次输入一个或多个，换行、空格或逗号分隔即可)..."></textarea>
+      <button class="action-btn" onclick="addSerperKeys()">🚀 立即添加到后备池</button>
+
+      <div id="serper-exhausted-list" style="margin-top:14px; display:none;"></div>
+    </div>
+
+    <!-- Tab 3: Process & Recovery -->
+    <div class="tab-content" id="tab-3">
+      <label>微信与系统进程状态：</label>
+      <div id="proc-info" style="font-size:12px; background:#050811; padding:8px 10px; border-radius:6px; border:1px solid #1e293b; font-family:monospace; margin-bottom:12px;">加载中...</div>
+
+      <div style="display:flex; flex-direction:column; gap:8px;">
+        <button class="tool-btn btn-warning" onclick="recoverUI()">🩺 一键运行 UI 排错与防卡顿自愈</button>
+        <button class="tool-btn btn-danger" onclick="restartWechat()">🔄 重启微信主进程 (kill & relaunch)</button>
+        <button class="tool-btn btn-secondary" onclick="restartDaemon()">⚡ 重启 wechat-bot 后台服务</button>
+      </div>
+    </div>
+
+    <!-- Tab 4: Realtime Logs -->
+    <div class="tab-content" id="tab-4">
+      <div class="card-header" style="margin-bottom:6px;">
+        <span style="font-size:12px; color:#94a3b8;">自动更新 (2.5s/次)</span>
+        <button class="view-btn" onclick="fetchLogs()">🔄 刷新日志</button>
+      </div>
+      <div id="logs" class="log-box">正在加载日志...</div>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast">操作成功</div>
+
+<script>
+let currentView = 'win';
+let windowMeta = {x: 0, y: 0, width: 1280, height: 800};
+
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.innerText = msg;
+  el.className = 'toast show';
+  setTimeout(() => { el.className = 'toast'; }, 2200);
+}
+
+function switchView(view) {
+  currentView = view;
+  document.getElementById('btn-view-win').className = 'view-btn' + (view === 'win' ? ' active' : '');
+  document.getElementById('btn-view-full').className = 'view-btn' + (view === 'screen' ? ' active' : '');
+  forceRefreshScreen();
+}
+
+function forceRefreshScreen() {
+  const img = document.getElementById('screen-img');
+  const endpoint = currentView === 'win' ? '/api/win.png' : '/api/screen.png';
+  img.src = endpoint + '?t=' + Date.now();
+}
+
+function showTab(idx) {
+  const tabs = document.querySelectorAll('.tab');
+  const contents = document.querySelectorAll('.tab-content');
+  tabs.forEach((t, i) => t.className = 'tab' + (i === idx ? ' active' : ''));
+  contents.forEach((c, i) => c.className = 'tab-content' + (i === idx ? ' active' : ''));
+  if (idx === 2) {
+    loadSerperKeys();
+  }
+}
+
+function getActualCoords(ev) {
+  const img = document.getElementById('screen-img');
+  const rect = img.getBoundingClientRect();
+  const clickFractionX = (ev.clientX - rect.left) / rect.width;
+  const clickFractionY = (ev.clientY - rect.top) / rect.height;
+
+  if (currentView === 'screen') {
+    return {
+      x: Math.round(clickFractionX * 1280),
+      y: Math.round(clickFractionY * 800)
+    };
+  } else {
+    const pad = 12;
+    const cropX = Math.max(0, windowMeta.x - pad);
+    const cropY = Math.max(0, windowMeta.y - pad);
+    const cropW = windowMeta.width + pad * 2;
+    const cropH = windowMeta.height + pad * 2;
+    return {
+      x: Math.round(cropX + clickFractionX * cropW),
+      y: Math.round(cropY + clickFractionY * cropH)
+    };
+  }
+}
+
+function handleMouseMove(ev) {
+  const pt = getActualCoords(ev);
+  document.getElementById('coord-hud').innerText = `X: ${pt.x}, Y: ${pt.y}`;
+}
+
+function handleMouseLeave() {
+  document.getElementById('coord-hud').innerText = 'X: 0, Y: 0';
+}
+
+async function handleScreenClick(ev) {
+  const pt = getActualCoords(ev);
+  const wrap = document.getElementById('screen-wrap');
+  const rect = wrap.getBoundingClientRect();
+  const rip = document.createElement('div');
+  rip.className = 'ripple';
+  rip.style.left = (ev.clientX - rect.left) + 'px';
+  rip.style.top = (ev.clientY - rect.top) + 'px';
+  wrap.appendChild(rip);
+  setTimeout(() => rip.remove(), 450);
+
+  try {
+    await fetch('/api/click', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({x: pt.x, y: pt.y})
+    });
+    toast(`已点击 (${pt.x}, ${pt.y})`);
+    setTimeout(forceRefreshScreen, 350);
+  } catch (e) {
+    toast('点击指令发送失败');
+  }
+}
+
+async function dismissModal() {
+  try {
+    const res = await fetch('/api/dismiss_popup', {method: 'POST'});
+    const d = await res.json();
+    toast(d.message || '已触发关闭弹窗');
+    setTimeout(forceRefreshScreen, 400);
+  } catch (e) { toast('关闭弹窗异常'); }
+}
+
+async function sendVirtualKey(key) {
+  try {
+    await fetch('/api/key', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({key})
+    });
+    toast(`已发送按键: ${key}`);
+    setTimeout(forceRefreshScreen, 400);
+  } catch (e) { toast('按键发送失败'); }
+}
+
+async function sendManualText() {
+  const el = document.getElementById('manual-text');
+  const text = el.value.trim();
+  if (!text) return toast('请输入发送文本');
+  try {
+    const res = await fetch('/api/send', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({text})
+    });
+    const d = await res.json();
+    if (d.ok) {
+      toast('文本已成功发送至群聊！');
+      el.value = '';
+      setTimeout(forceRefreshScreen, 600);
+    } else {
+      toast('发送失败: ' + (d.message || '未知错误'));
+    }
+  } catch (e) { toast('网络错误'); }
+}
+
+function fillTest(str) {
+  document.getElementById('manual-text').value = str;
+}
+
+async function recoverUI() {
+  toast('正在执行 UI 排错与自愈...');
+  try {
+    const res = await fetch('/api/recover_ui', {method: 'POST'});
+    const d = await res.json();
+    toast(d.message || '自愈完成');
+    setTimeout(forceRefreshScreen, 500);
+  } catch (e) { toast('自愈执行失败'); }
+}
+
+async function restartWechat() {
+  if (!confirm('确定要重启云端微信主进程吗？')) return;
+  toast('正在重启微信...');
+  try {
+    await fetch('/api/restart_wechat', {method: 'POST'});
+    toast('微信正在后台重新启动，请稍候 5 秒...');
+    setTimeout(forceRefreshScreen, 5000);
+  } catch (e) { toast('重启命令发送失败'); }
+}
+
+async function restartDaemon() {
+  if (!confirm('确定要重启 wechat-bot 机器人后台服务吗？')) return;
+  toast('正在重启服务...');
+  try {
+    await fetch('/api/restart_daemon', {method: 'POST'});
+    toast('服务已重启，页面即将重新连接...');
+    setTimeout(() => window.location.reload(), 2500);
+  } catch (e) { toast('服务重启异常'); }
+}
+
+async function saveConfig() {
+  const auto_reply = document.getElementById('auto-reply').value === 'true';
+  const trigger_mode = document.getElementById('trigger-mode').value;
+  const bot_names = document.getElementById('bot-names').value.split(',').map(s => s.trim()).filter(Boolean);
+  const temperature = parseFloat(document.getElementById('temperature').value) || 0.75;
+  const amap_api_key = document.getElementById('amap-key').value.trim();
+  const system_prompt = document.getElementById('sys-prompt').value.trim();
+  const new_password = document.getElementById('new-pwd').value.trim();
+
+  const payload = {auto_reply, trigger_mode, bot_names, temperature, system_prompt};
+  if (amap_api_key) payload.amap_api_key = amap_api_key;
+  if (new_password) payload.admin_password = new_password;
+
+  try {
+    const res = await fetch('/api/config', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload)
+    });
+    const d = await res.json();
+    if (d.ok) {
+      toast('配置已成功保存！');
+      document.getElementById('new-pwd').value = '';
+      document.getElementById('amap-key').value = '';
+      loadInitialConfig();
+    } else {
+      toast('保存失败: ' + (d.error || ''));
+    }
+  } catch (e) { toast('保存网络异常'); }
+}
+
+function fetchLogs() {
+  return fetchStatus();
+}
+
+async function fetchStatus() {
+  try {
+    const res = await fetch('/api/status');
+    if (res.status === 401) {
+      window.location.href = '/login';
+      return;
+    }
+    const d = await res.json();
+
+    const wechatBadge = document.getElementById('badge-wechat');
+    if (d.logged_in) {
+      wechatBadge.className = 'badge badge-ok';
+      wechatBadge.innerText = '✅ 微信在线';
+    } else {
+      wechatBadge.className = 'badge badge-wait';
+      wechatBadge.innerText = '⏳ 等待登录';
+    }
+
+    const autoBadge = document.getElementById('badge-autoreply');
+    if (d.config && d.config.auto_reply !== false) {
+      autoBadge.className = 'badge badge-ok';
+      autoBadge.innerText = '自动回复: 开';
+    } else {
+      autoBadge.className = 'badge badge-wait';
+      autoBadge.innerText = '自动回复: 关';
+    }
+
+    if (d.windows && d.windows.length > 0) {
+      windowMeta = d.windows[0];
+    }
+
+    const proc = document.getElementById('proc-info');
+    proc.innerText = `WeChat PID: ${d.wechat_pid || '运行中'} | 窗口尺寸: ${windowMeta.width}x${windowMeta.height} (${windowMeta.x}, ${windowMeta.y})
+已运行 ${Math.floor(d.uptime / 60)} 分钟 · 采集 ${d.pipeline?.stages?.capture?.state || '等待'}`;
+
+    const logBox = document.getElementById('logs');
+    if (d.logs && d.logs.length > 0) {
+      logBox.innerText = d.logs.join('\n');
+      logBox.scrollTop = logBox.scrollHeight;
+    }
+  } catch (e) {}
+}
+
+async function loadInitialConfig() {
+  try {
+    const res = await fetch('/api/status');
+    const d = await res.json();
+    if (d.config) {
+      document.getElementById('auto-reply').value = String(d.config.auto_reply !== false);
+      document.getElementById('trigger-mode').value = d.config.trigger_mode || 'mention_only';
+      const defaultNames = ['AIbot', 'Albot', 'aibot', 'bot'];
+      const activeNames = (Array.isArray(d.config.bot_names) && d.config.bot_names.length > 0) ? d.config.bot_names : defaultNames;
+      document.getElementById('bot-names').value = activeNames.join(', ');
+      document.getElementById('temperature').value = d.config.temperature !== undefined ? d.config.temperature : 0.75;
+      const amapInput = document.getElementById('amap-key');
+      amapInput.value = '';
+      amapInput.placeholder = d.config.has_amap_key ? '已安全配置高德 Key（留空保持不变，输入新值可覆盖）' : '可选高德 Web 服务 Key';
+      document.getElementById('sys-prompt').value = d.config.system_prompt || '';
+    }
+  } catch (e) {}
+}
+
+async function loadSerperKeys() {
+  try {
+    const res = await fetch('/api/serper_keys');
+    const d = await res.json();
+    if (d.ok) {
+      renderSerperKeys(d);
+    }
+  } catch (e) {}
+}
+
+function escHtml(str) {
+  return String(str == null ? '' : str).replace(/[&<>"']/g, function(ch) {
+    return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch];
+  });
+}
+
+function renderSerperKeys(d) {
+  const container = document.getElementById('serper-keys-list');
+  if (!d.active_keys || d.active_keys.length === 0) {
+    container.innerHTML = '<div style="color:#ef4444; font-size:13px; padding:10px; background:rgba(239,68,68,0.12); border-radius:6px; border:1px solid rgba(239,68,68,0.3);">⚠️ 当前无可用 Key，联网搜索将自动降级使用维基百科与必应搜索</div>';
+    return;
+  }
+  let html = '';
+  d.active_keys.forEach((k, idx) => {
+    const isPri = idx === 0;
+    const tag = isPri ? '<span class="badge badge-ok">当前主力 (优先调用)</span>' : `<span class="badge badge-info">后备 #${idx}</span>`;
+    const safeMasked = escHtml(k.masked || '***');
+    const safeId = escHtml(k.id || k.masked || '');
+    html += `
+      <div style="display:flex; align-items:center; justify-content:space-between; background:#050811; border:1px solid #1e293b; padding:8px 12px; border-radius:6px; margin-bottom:6px;">
+        <div style="display:flex; align-items:center; gap:8px;">
+          <span style="font-family:monospace; font-size:13px; color:#f1f5f9;">${safeMasked}</span>
+          ${tag}
+        </div>
+        <button class="tool-btn btn-danger" style="flex:none; min-width:auto; padding:3px 10px; font-size:11px;" data-key-id="${safeId}" onclick="removeSerperKey(this.dataset.keyId)">🗑️ 废弃/移除</button>
+      </div>
+    `;
+  });
+  container.innerHTML = html;
+
+  const exhContainer = document.getElementById('serper-exhausted-list');
+  if (d.exhausted_keys && d.exhausted_keys.length > 0) {
+    let exhHtml = '<label style="margin-top:14px; color:#94a3b8; font-size:12px; font-weight:600; display:block;">已自动废弃的失效/用尽 Key 记录 (最近20条)：</label>';
+    d.exhausted_keys.forEach(e => {
+      exhHtml += `
+        <div style="font-size:11px; color:#64748b; font-family:monospace; padding:5px 0; border-bottom:1px dashed #1e293b;">
+          ❌ ${escHtml(e.masked || '***')} — ${escHtml(e.discarded_at || '')} (${escHtml(e.reason || '额度用完')})
+        </div>
+      `;
+    });
+    exhContainer.innerHTML = exhHtml;
+    exhContainer.style.display = 'block';
+  } else {
+    exhContainer.style.display = 'none';
+  }
+}
+
+async function addSerperKeys() {
+  const txt = document.getElementById('input-new-serper-keys').value.trim();
+  if (!txt) {
+    toast('请输入要添加的 Serper Key');
+    return;
+  }
+  try {
+    const res = await fetch('/api/serper_keys/add', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({key: txt})
+    });
+    const d = await res.json();
+    if (d.ok) {
+      toast(`成功添加 ${d.added || 1} 个 Key 到后备池！`);
+      document.getElementById('input-new-serper-keys').value = '';
+      loadSerperKeys();
+    } else {
+      toast('添加失败: ' + (d.error || ''));
+    }
+  } catch (e) { toast('添加网络异常'); }
+}
+
+async function removeSerperKey(key) {
+  if (!confirm('确定要从后备池中移除此 Key 吗？')) return;
+  try {
+    const res = await fetch('/api/serper_keys/remove', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({key: key})
+    });
+    const d = await res.json();
+    if (d.ok) {
+      toast('已成功移除 Key');
+      loadSerperKeys();
+    }
+  } catch (e) { toast('移除网络异常'); }
+}
+
+function logout() {
+  window.location.href = '/logout';
+}
+
+loadInitialConfig();
+if(location.hash==="#search")showTab(2);
+loadSerperKeys();
+fetchStatus();
+setInterval(fetchStatus, 2500);
+setInterval(forceRefreshScreen, 3000);
+</script>
+</body>
+</html>
