@@ -15,6 +15,7 @@
 |---|---|---|
 | 屏幕识别 | Gemini `gemini-3.1-flash-lite`，失败时可重试 `gemini-4-hydrogen` | `ocr_provider`、`ocr_model` |
 | 日常对话、看图、复杂推理 | 有可用 OpenAI 密钥时优先用 `gpt-6.3-astra`。日常任务用 low，复杂任务用 medium | `gpt_think_model` |
+| 图片二次识别 | 首轮默认使用 GPT-6.3 Astra。首轮不清晰、数字冲突或识别失败时，使用 GPT-6.2 Sol 复核。 | `reading_fallback` |
 | 指定模型或故障切换 | 可点名 `gemini-4-carbon` 或 `gemini-4-hydrogen`。OpenAI 不可用时优先尝试 Carbon，Carbon 冷却时转 Hydrogen。部分异常还会触发 `kimi-for-coding-highspeed` | `gemini_api_key`、`kimi_api_key` |
 | 生图、改图 | [图片插件](bot/plugins/image_tools.py)默认用 `gpt-6.3-astra`，可用密钥不足或额度明确被拒绝时尝试已配置的备用通道 | `image_model` |
 

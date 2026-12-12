@@ -76,7 +76,7 @@ section{display:none;gap:18px;min-width:0}section.active{display:grid}article,.s
 <label class="check"><input type="checkbox" name="reading_tiles">按版面智能分区</label>
 <label class="check"><input type="checkbox" name="reading_zoom">放大复读模糊或冲突区域</label>
 <label class="check"><input type="checkbox" name="reading_figures">分析文章配图</label>
-<label class="check"><input type="checkbox" name="reading_fallback">图片识别不清时切换模型</label>
+<label class="check"><input type="checkbox" name="reading_fallback">图片识别不清时用 GPT-6.2 Sol 复核</label>
 <label class="check"><input type="checkbox" name="reading_cache">缓存阅读结果，最长 7 天</label>
 <div class="actions"><button class="primary">保存阅读设置</button></div></form>
 <p class="note">获取原图需要同时启用高清匹配和桌面查看，可能改写机器人桌面的剪贴板。仅处理已核验的近期图片，查看器截图不计入文件或复制大图。清晰度为 0–100 分的画面估计值。每轮最多处理 4 张图。配图分析与备用模型可能产生额外费用。关闭缓存后停止读写，旧记录到期自动清理。</p></article>
@@ -151,7 +151,7 @@ function numericCheck(r){
  if(!r.numeric_count)return '无高置信数字可比对';
  const scope=r.image_count>1?'多图合并 · ':'';
  const count=v=>v==null?'未比对':num(v)+'/'+num(r.numeric_count);
- return scope+'GPT 数字匹配 '+count(r.gpt_matched)+(r.final_matched!==r.gpt_matched?' · 复读后 '+count(r.final_matched):'');
+ return scope+'首轮 GPT 数字匹配 '+count(r.gpt_matched)+(r.final_matched!==r.gpt_matched?' · 复读后 '+count(r.final_matched):'');
 }
 function pictureQuality(group,d){
  const rows=(group.detail||[]).filter(r=>!['video','preview','article'].includes(r.source));

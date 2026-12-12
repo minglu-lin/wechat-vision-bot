@@ -18,7 +18,7 @@ from plugins.serper_pool import get_serper_keys
 
 # Standard USD per 1M input/output tokens. Historical usage keeps its original model ID.
 # https://aistudio.google.com/docs/pricing and https://developers.openai.com/api/docs/models/gpt-6.3-astra
-DEFAULT_PRICES = {"gpt-6.3-astra": [8, 40], "gemini-3.1-flash-lite": [0.25, 1.5],
+DEFAULT_PRICES = {"gpt-6.3-astra": [8, 40], "gpt-6.2-sol": [2, 10], "gemini-3.1-flash-lite": [0.25, 1.5],
                   "gemini-4-carbon": [4, 20], "gemini-4-argon": [4, 20]}
 
 READ_OPTIONS = ("reading_hd", "reading_desktop", "reading_figures", "reading_cache", "reading_fallback",

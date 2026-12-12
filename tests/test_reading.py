@@ -309,8 +309,8 @@ class Reading(unittest.TestCase):
             return r
         self.assertIn("TOTAL: 1200", str(read().notes))
         self.assertIn("TOTAL: 1200", str(read().notes))
-        self.assertEqual([c.args[0] for c in infer.call_args_list], ["openai", "gemini"])
-        self.assertEqual(infer.call_args_list[1].args[1], "gemini-4-carbon")
+        self.assertEqual([c.args[:2] for c in infer.call_args_list],
+                         [("openai", "gpt-6.3-astra"), ("openai", "gpt-6.2-sol")])
         snap = Library(self.store).snapshot(time.time(), 1)["picture"]
         self.assertEqual(sum(r["hits"] for r in snap["summary"]), 1)
         self.assertNotIn("TOTAL", str(snap))

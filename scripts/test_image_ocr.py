@@ -31,10 +31,12 @@ def run():
         draw.text((55, 18+i*80), text, font=ImageFont.truetype(font, 46), fill="black")
     crop = image.resize((336, 111), pictures.FILTER)
     calls = []
+    routes = []
 
     def model(provider, name, messages, **kwargs):
         # The first extraction deliberately misses every value. No network call.
         blocks = messages[0]["content"]
+        routes.append((provider, name))
         calls.append(sum(p["type"] == "image_url" for p in blocks))
         text = "10990" if len(calls) == 1 else "REPORT 2026 TOTAL 12345.67 COUNT 8600 ID 99881"
         answer = json.dumps({"quality": "high", "evidence": text})
@@ -54,6 +56,8 @@ def run():
         row = group["items"][0]
         assert row["source"] == "file" and row["acquisition"] == "downloaded"
         assert row["width"] == 1120 and row["ocr"] == "ok" and row["conflicts"] and row["zooms"], row
+        assert routes == [("openai", "gpt-6.3-astra"), ("openai", "gpt-6.2-sol")], routes
+        assert row["model"] == "gpt-6.2-sol" and row["gpt_matched"] < row["final_matched"], row
         assert len(calls) == 2 and calls[1] >= 2 and row["status"] == "ok", (row, calls)
         assert "12345.67" in str(reader.notes) and "12345.67" not in str(group)
         assert group["saved"]["n"] == 1
@@ -61,7 +65,7 @@ def run():
         assert lib.snapshot(time.time()+.01, 1)["picture"]["saved"]["n"] == 0
         print("PASS local OCR", ocr.languages(), "pixels", row["width"], row["height"],
               "clarity", row["clarity"], "differences", row["conflicts"], "model image counts", calls,
-              "clear verified")
+              "routes", routes, "clear verified")
 
 
 if __name__ == "__main__":

@@ -127,14 +127,39 @@ class HighResolution(unittest.TestCase):
         self.model.side_effect = [answer("12345.90 8900"), answer("12345.90 8600")]
         with patch.object(ocr, "scan", return_value=(words, "ok")):
             r = self.run_image("逐字提取", reading_ocr=True)
-        self.assertEqual([c.args[0] for c in self.model.call_args_list], ["openai", "gemini"])
+        self.assertEqual([c.args[:2] for c in self.model.call_args_list],
+                         [("openai", "gpt-6.3-astra"), ("openai", "gpt-6.2-sol")])
         self.assertIn("局部放大", str(self.model.call_args_list[-1].args[2]))
         self.assertNotIn("数字待核对", r.prefix())
         item = self.snapshot()["items"][0]
         self.assertEqual((item["conflicts"], item["status"]), (1, "ok"))
+        self.assertEqual(item["model"], "gpt-6.2-sol")
         self.assertEqual((item["numeric_count"], item["gpt_matched"], item["final_matched"]), (2, 1, 2))
         self.assertGreater(item["zooms"], 0)
         self.assertNotIn("12345.90", str(self.snapshot()))
+
+    def test_sol_review_payload_and_metering(self):
+        import io
+        import json
+        from functools import partial
+        from core import inference
+        from core.operations import DEFAULT_PRICES
+        first = answer("看不清")
+        second = dict(answer("Total 54810.90"), usage={"prompt_tokens": 1000, "completion_tokens": 100})
+        self.model = partial(inference.request_model, lambda: {}, lambda *_: None)
+        with patch.object(inference, "get_active_openai_keys", return_value=["fake"]), \
+                patch.object(inference.monitor, "store", self.store), \
+                patch("urllib.request.urlopen", side_effect=[io.BytesIO(json.dumps(x).encode()) for x in (first, second)]) as api:
+            self.run_image()
+        self.assertEqual(api.call_count, 2)
+        req = api.call_args.args[0]
+        body = json.loads(req.data)
+        self.assertEqual(req.full_url, "https://api.openai.com/v1/chat/completions")
+        self.assertEqual((body["model"], body["reasoning_effort"]), ("gpt-6.2-sol", "low"))
+        self.assertTrue(any(p["type"] == "image_url" for p in body["messages"][0]["content"]))
+        usage = self.store.stats(1, DEFAULT_PRICES)
+        self.assertAlmostEqual(next(r for r in usage["models"] if r["model"] == "gpt-6.2-sol")["cost"], .003)
+        self.assertEqual({r["stage"] for r in usage["recent"]}, {"visual"})
 
     def test_unresolved_ocr_conflict_not_cached_as_reliable(self):
         words = [("44230", 95, (20, 40, 100, 64))]

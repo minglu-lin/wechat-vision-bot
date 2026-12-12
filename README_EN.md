@@ -15,6 +15,7 @@ The [router](bot/bot_daemon.py) selects a model for each task based on key avail
 |---|---|---|
 | Screen OCR | Gemini `gemini-3.1-flash-lite`, with `gemini-4-hydrogen` as a fallback | `ocr_provider`, `ocr_model` |
 | Chat, image understanding and reasoning | When an OpenAI key is available, `gpt-6.3-astra` handles routine tasks at low effort and complex tasks at medium effort | `gpt_think_model` |
+| Image verification | GPT-6.2 Sol reviews unclear images, numeric discrepancies or failed reads after the initial GPT-6.3 Astra pass. | `reading_fallback` |
 | Explicit requests and failover | Users can request `gemini-4-carbon` or `gemini-4-hydrogen`. If OpenAI is unavailable, the router tries Carbon or switches to Hydrogen during Carbon cooldown. Some errors trigger `kimi-for-coding-highspeed` | `gemini_api_key`, `kimi_api_key` |
 | Image generation and editing | Use the latest generated image for the same sender and conversation for up to one hour. Explicit resends reuse the PNG. | image_model |
 

@@ -231,16 +231,15 @@ class Reader:
         if zoom and pics.DETAIL.search(question) and any(r["clarity"] < 45 for r in metrics):
             blocks.extend(self._zoom_blocks(frames, readings, metrics, ""))
         primary = ("openai", self.cfg.get("gpt_think_model", "gpt-6.3-astra"))
-        backup = ("gemini", "gemini-4-carbon")
-        if not self.cfg.get("reading_fallback", True):
-            choices = [primary]
-        else:
-            choices = [primary, backup]
+        choices = [primary]
+        if self.cfg.get("reading_fallback", True):
+            choices.append(("openai", "gpt-6.2-sol"))
         numeric = {value for words in readings for text, conf, _ in words if conf >= 82 for value in ocr.numbers(text)}
         gpt_matched = final_matched = None
         evidence, quality, reason = "", "low", ""
+        model = ""
         with meter("visual") as usage:
-            for attempt, (provider, model) in enumerate(choices):
+            for attempt, (provider, candidate) in enumerate(choices):
                 if remaining_timeout(60) < 32:
                     reason = "timeout"
                     break
@@ -249,12 +248,13 @@ class Reader:
                     if attempt and zoom and reason in ("unclear", "conflict"):
                         # Keep the full source tiles plus at most two targeted regions per request.
                         request = full_blocks+self._zoom_blocks(frames, readings, metrics, evidence)
+                    model = candidate
                     answer = self._call(request, provider, model)
                     raw = json.loads(answer[answer.index("{"):answer.rindex("}")+1])
                     if isinstance(raw.get("evidence"), str) and raw["evidence"].strip():
                         evidence = raw["evidence"][:6000]
                         final_matched = len(numeric & ocr.numbers(evidence))
-                        if provider == "openai":
+                        if attempt == 0:
                             gpt_matched = final_matched
                         reported = set(re.findall(r"\d{2,}(?:\.\d+)?", evidence))
                         prior = set(re.findall(r"\d{2,}(?:\.\d+)?", " ".join(hints or [])))
