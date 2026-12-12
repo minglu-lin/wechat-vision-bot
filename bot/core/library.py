@@ -11,10 +11,20 @@ CREATE INDEX IF NOT EXISTS reading_owner ON reading_cache(chat,sender,kind,ts);
 CREATE TABLE IF NOT EXISTS reading_events(
  ts REAL, kind TEXT, status TEXT, source TEXT, elapsed INTEGER, hit INTEGER, tokens INTEGER);
 CREATE INDEX IF NOT EXISTS reading_ts ON reading_events(ts);
+CREATE TABLE IF NOT EXISTS picture_files(
+ cache_id INTEGER, fingerprint TEXT, ts REAL, source TEXT, data BLOB, PRIMARY KEY(cache_id,fingerprint));
+CREATE INDEX IF NOT EXISTS picture_lookup ON picture_files(fingerprint);
+CREATE TRIGGER IF NOT EXISTS picture_expire AFTER DELETE ON reading_cache BEGIN
+ DELETE FROM picture_files WHERE cache_id=OLD.id;
+END;
+CREATE TABLE IF NOT EXISTS picture_stats(
+ ts REAL, source TEXT, result TEXT, clarity INTEGER, ocr TEXT, conflicts INTEGER, zooms INTEGER, parts INTEGER);
+CREATE INDEX IF NOT EXISTS picture_time ON picture_stats(ts);
 """
 TTL = 7*86400
 FIELDS = ("title", "author", "date", "status", "source", "chars", "image_count", "read_images",
-          "width", "height", "quality", "parts", "model", "reason", "type", "length")
+          "width", "height", "quality", "parts", "model", "reason", "type", "length",
+          "clarity", "ocr", "ocr_confidence", "conflicts", "zooms", "acquisition", "original_size")
 
 
 def reference(value):
@@ -34,7 +44,15 @@ class Library:
                               (*owner, kind, time.time()-age, ref, ref))
             return [json.loads(r[0]) for r in rows if r[0]]
 
-    def save(self, owner, kind, ref, item, expected=None):
+    def original(self, owner, fingerprint):
+        if not self.store or not all(owner):
+            return None
+        with self.store.db() as db:
+            return db.execute("""SELECT f.source,f.data FROM picture_files f JOIN reading_cache c ON f.cache_id=c.id
+                               WHERE c.chat=? AND c.sender=? AND c.kind='picture' AND f.fingerprint=?
+                               AND f.ts>? ORDER BY f.ts DESC LIMIT 1""", (*owner, fingerprint, time.time()-TTL)).fetchone()
+
+    def save(self, owner, kind, ref, item, expected=None, assets=()):
         if not self.store or not all(owner):
             return
         payload = json.dumps(item, ensure_ascii=False)
@@ -46,10 +64,25 @@ class Library:
                 if not db.execute("UPDATE reading_cache SET ts=?,meta=?,payload=? WHERE id=? AND ts=?",
                                   (time.time(), meta, payload, *expected)).rowcount:
                     raise ValueError("记录已变化")
+                if item.get("status") == "cleared":
+                    db.execute("DELETE FROM picture_files WHERE cache_id=?", (expected[0],))
                 return
             db.execute("""INSERT INTO reading_cache(chat,sender,kind,ref,ts,meta,payload) VALUES(?,?,?,?,?,?,?)
                        ON CONFLICT(chat,sender,kind,ref) DO UPDATE SET ts=excluded.ts,meta=excluded.meta,
                        payload=excluded.payload""", (*owner, kind, ref, time.time(), meta, payload))
+            if assets and kind == "picture":
+                ident = db.execute("SELECT id FROM reading_cache WHERE chat=? AND sender=? AND kind=? AND ref=?",
+                                   (*owner, kind, ref)).fetchone()[0]
+                for fingerprint, source, data in assets:
+                    if data and len(data) <= 12*1024*1024:
+                        db.execute("INSERT OR REPLACE INTO picture_files VALUES(?,?,?,?,?)",
+                                   (ident, fingerprint, time.time(), source, data))
+                # Evict oldest pixels independently of cached text and per-chat limits.
+                total = 0
+                for row in db.execute("SELECT rowid,length(data) FROM picture_files ORDER BY ts DESC").fetchall():
+                    total += row[1]
+                    if total > 96*1024*1024:
+                        db.execute("DELETE FROM picture_files WHERE rowid=?", (row[0],))
             db.execute("""DELETE FROM reading_cache WHERE id IN (SELECT id FROM reading_cache WHERE
                        chat=? AND sender=? AND kind=? ORDER BY ts DESC LIMIT -1 OFFSET 12)""", (*owner, kind))
 
@@ -59,6 +92,13 @@ class Library:
                 db.execute("INSERT INTO reading_events VALUES(?,?,?,?,?,?,?)",
                            (time.time(), kind, status, source, int((time.monotonic()-start)*1000) if start else 0,
                             int(hit), tokens))
+
+    def diagnostics(self, frames):
+        if self.store and frames:
+            with self.store.db() as db:
+                db.executemany("INSERT INTO picture_stats VALUES(?,?,?,?,?,?,?,?)",
+                               [(time.time(), f["source"], f["acquisition"], f["clarity"], f["ocr"],
+                                 f["conflicts"], f["zooms"], f["parts"]) for f in frames])
 
     def snapshot(self, now, hours):
         out = {}
@@ -71,6 +111,13 @@ class Library:
                            sum(elapsed) elapsed,sum(tokens) tokens,count(tokens) reported FROM reading_events
                            WHERE kind=? AND ts>=? AND ts<? GROUP BY status,source""", (kind, now-hours*3600, now))]
                 out[kind] = dict(items=items, summary=summary)
+            out["picture"]["detail"] = [dict(row) for row in db.execute("""
+                SELECT source,result,ocr,count(*) n, sum(clarity) clarity, sum(clarity<45) low,
+                       sum(conflicts) conflicts,sum(zooms) zooms,sum(parts) parts
+                FROM picture_stats WHERE ts>=? AND ts<? GROUP BY source,result,ocr""", (now-hours*3600, now))]
+            out["picture"]["saved"] = dict(db.execute("""
+                SELECT count(*) n,coalesce(sum(length(data)),0) bytes FROM picture_files WHERE ts>?""",
+                (now-TTL,)).fetchone())
         return out
 
     def manage(self, action, ident, ts):

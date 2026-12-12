@@ -1218,8 +1218,8 @@ def save_incoming_image(sender, img_info, chat_img, msg_ts=None):
         return None
     if img_info.get("_crop_box"):
         cb = tuple(img_info["_crop_box"])
-        if (cb[2] - cb[0] < 70) or (cb[3] - cb[1] < 70):
-            log_msg(f"【图片过滤】尺寸过小 ({(cb[2]-cb[0])}x{(cb[3]-cb[1])} < 70x70)，判定为引用微缩图或图标，忽略落盘")
+        if not pictures.usable(cb[2]-cb[0], cb[3]-cb[1]):
+            log_msg(f"【图片过滤】尺寸过小 ({(cb[2]-cb[0])}x{(cb[3]-cb[1])}），判定为引用微缩图或图标，忽略落盘")
             return None
 
     saved = False
@@ -3067,6 +3067,17 @@ def _process_batch(raw_msgs, chat_img, verified_key, is_in_private_chat, cfg, st
             if identified_image:
                 matched_t = match_seen_image_ts(m_s, r_img, chat_img, min_ts=floor_ts)
                 if matched_t is not None:
+                    # On a repeated scan the bubble may have scrolled. Only refresh an exact same-owner match.
+                    if r_img.get("_stamp"):
+                        for rec in reversed(tuple(session().recent_image_records)):
+                            if rec["sender"] != m_s or rec["ts"] != matched_t or rec.get("_attachment"):
+                                continue
+                            try:
+                                if Path(rec["image_path"]).read_bytes() == r_img["_img_bytes"]:
+                                    rec.update({k: r_img.get(k) for k in ("_stamp", "_captured", "_bounds", "_screen_pos")})
+                                    break
+                            except OSError:
+                                continue
                     Library(monitor.store).record("picture", "duplicate")
             else:
                 matched_t = match_and_consume_seen_ts(m_s, m_c, floor_ts, consumed_counts)

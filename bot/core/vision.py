@@ -7,6 +7,8 @@ import os
 import re
 import time
 
+from .pictures import usable
+
 
 class ScanRetry:
     """Slow repeated failures without blocking new messages or another conversation."""
@@ -246,7 +248,7 @@ def recognize(load_config, log_msg, call_routed_llm, is_explicit_bot_invocation,
                 cw, ch = chat_img.size
                 y, x, b, r = box
                 rect = (int(cw*x/1000), int(ch*y/1000), int(cw*r/1000), int(ch*b/1000))
-                if min(rect[2]-rect[0], rect[3]-rect[1]) >= 70:
+                if usable(rect[2]-rect[0], rect[3]-rect[1]):
                     region = chat_img.crop(rect)
                     obj["_stamp"] = hashlib.sha256(region.tobytes()).hexdigest()
                     if (field == "article_card" and obj.get("is_card") and m.get("is_incoming", True)
@@ -266,7 +268,7 @@ def recognize(load_config, log_msg, call_routed_llm, is_explicit_bot_invocation,
                     cw, ch = chat_img.size
                     raw_w = int(xmax * cw / 1000) - int(xmin * cw / 1000)
                     raw_h = int(ymax * ch / 1000) - int(ymin * ch / 1000)
-                    if raw_w >= 70 and raw_h >= 70:
+                    if usable(raw_w, raw_h):
                         # 向外留出 5px 安全边距，防止视觉模型 box_2d 偏紧裁掉截图右侧边缘数字或顶栏标题
                         crop_box = (
                             max(0, int(xmin * cw / 1000) - 4),
@@ -284,7 +286,7 @@ def recognize(load_config, log_msg, call_routed_llm, is_explicit_bot_invocation,
                             screen_cy = chat_box[1] + int(((ymin + ymax) / 2) * (chat_box[3] - chat_box[1]) / 1000)
                             ref_img["_screen_pos"] = [screen_cx, screen_cy]
                     else:
-                        # 尺寸过小 (< 70x70)，判定为引用气泡右侧微缩图、小头像或小表情，严禁作为独立大图
+                        # 排除小图标，保留窄长截图，判定为引用气泡右侧微缩图、小头像或小表情，严禁作为独立大图
                         ref_img["has_image"] = False
                         ref_img["is_thumbnail"] = True
                 except Exception as ce:

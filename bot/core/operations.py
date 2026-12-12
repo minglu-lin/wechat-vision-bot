@@ -8,6 +8,7 @@ import time
 
 from .alerts import targets
 from .library import Library
+from . import ocr
 from .paths import clipboard, config_path
 from plugins.runtime import config_lock, update_settings
 from plugins.base import atomic_write_json
@@ -15,7 +16,8 @@ from plugins.openai_pool import get_openai_pool_status, manage_openai_key
 from plugins.serper_pool import get_serper_keys
 
 
-READ_OPTIONS = ("reading_hd", "reading_desktop", "reading_figures", "reading_cache", "reading_fallback")
+READ_OPTIONS = ("reading_hd", "reading_desktop", "reading_figures", "reading_cache", "reading_fallback",
+                "reading_original", "reading_ocr", "reading_tiles", "reading_zoom")
 
 
 def selfcheck():
@@ -36,7 +38,7 @@ def selfcheck():
                 hashlib.sha256((root / name).read_bytes()).hexdigest() == value for name, value in files.items())
         except (OSError, ValueError, KeyError):
             checks["integrity"] = False
-    return dict(checks=checks, release=revision, checked=time.time())
+    return dict(checks=checks, release=revision, checked=time.time(), local_ocr=ocr.languages())
 
 
 def _number(value, low, high):
@@ -89,6 +91,7 @@ class Operations:
             raise ValueError("请求格式错误")
         action = body.get("action")
         if action == "check":
+            ocr.languages.cache_clear()
             self.checks = selfcheck()
         elif action in ("reading_delete", "reading_clear", "reading_reload"):
             Library(self.monitor.store).manage(action, _integer(body.get("id"), 1, 2**53), body.get("ts"))

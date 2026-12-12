@@ -3,18 +3,20 @@ import hashlib
 import os
 import subprocess
 import time
+import tempfile
+from urllib.parse import unquote, urlsplit
 
 from PIL import Image, ImageChops
 from core.articles import urls
 from core.paths import clipboard
-from core.pictures import visual_match
+from core.pictures import load, received_image, visual_match
 from .desktop import serialized
 from .runtime import current_chat, expired
 from .title_guard import identify, score
 
 
-def copy_position(frame):
-    """Only a single unambiguous 'Copy link' row in a new popup qualifies."""
+def copy_position(frame, labels=("复制链接", "Copy Link", "Copy link")):
+    """Require one unambiguous matching label in the selected area."""
     mask = frame.convert("L").point(lambda p: 255 if p < 130 else 0)
     matches = []
     for block in (mask, ImageChops.invert(mask)):
@@ -27,21 +29,111 @@ def copy_position(frame):
                 if 9 <= y-top <= 24:
                     row = block.crop((0, top, block.width, y))
                     box = row.getbbox()
-                    if box and max(score(row.crop(box), t) for t in ("复制链接", "Copy Link", "Copy link")) >= .87:
+                    if box and max(score(row.crop(box), t) for t in labels) >= .87:
                         matches.append((box[0]+9, (y+top)//2+5))
                 top = None
     return matches[0] if len(matches) == 1 else None
 
 
-def viewer_image(frame, crop):
-    # Chrome and background around the displayed picture must never go into model input.
+def _verified_view(frame, crop):
+    # Return the outer extent as well so that no text inside an image is clickable.
     for y1, y2 in ((0, 0), (40, 50), (45, 0)):
         canvas = frame.crop((0, y1, frame.width, frame.height-y2))
         bg = Image.new("RGB", canvas.size, canvas.getpixel((1, 1)))
         rect = ImageChops.difference(bg, canvas).convert("L").point(lambda p: 255 if p > 15 else 0).getbbox()
-        for candidate in (canvas.crop(rect) if rect else canvas, canvas):
-            if visual_match(crop, candidate):
+        if rect and visual_match(crop, canvas.crop(rect)):
+            return canvas.crop(rect), rect[3]+y1
+        if visual_match(crop, canvas):
+            return canvas, frame.height-y2
+    return None, 0
+
+
+def viewer_image(frame, crop):
+    return _verified_view(frame, crop)[0]
+
+
+def original_button(frame, bottom):
+    """Only a unique, exact original-download label outside the verified picture."""
+    y = max(bottom+2, frame.height-66)
+    if frame.height-y < 13:
+        return None
+    area = frame.crop((0, y, frame.width, frame.height))
+    # Inspect the middle of the toolbar, excluding controls at the corners.
+    margin = area.width//4
+    center = area.crop((margin, 0, area.width-margin, area.height))
+    match = copy_position(center, ("查看原图", "下载原图", "View Original", "View original"))
+    return (match[0]+margin, match[1]+y) if match else None
+
+
+def _selection(d):
+    owner = d.get_selection_owner(d.intern_atom("CLIPBOARD"))
+    return getattr(owner, "id", 0)
+
+
+def _copy_image(d, active, crop, xtest, X, XK):
+    """Copy from a focused, verified viewer. Reject stale, ambiguous or unrelated data."""
+    binary = clipboard()
+    if not binary:
+        return None
+    def read(target, limit):
+        if not active() or current != _selection(d):
+            return b""
+        with tempfile.TemporaryFile() as dest:
+            try:
+                subprocess.run([binary, "-o", "-selection", "clipboard", "-target", target], stdout=dest,
+                               stderr=subprocess.DEVNULL, timeout=1.1, check=True, env=dict(os.environ, DISPLAY=":99"))
+                if dest.tell() <= limit and active() and current == _selection(d):
+                    dest.seek(0)
+                    return dest.read(limit)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        return b""
+
+    # Some Qt clients reuse their selection owner. A changed X11 timestamp
+    # is also proof of a new selection. Never compare or read old image bytes.
+    old = current = _selection(d)
+    old_stamp = read("TIMESTAMP", 64) if old else b""
+    if not active():
+        return None
+    ctrl = d.keysym_to_keycode(XK.XK_Control_L)
+    key = d.keysym_to_keycode(XK.XK_c)
+    xtest.fake_input(d, X.KeyPress, ctrl)
+    try:
+        xtest.fake_input(d, X.KeyPress, key)
+        xtest.fake_input(d, X.KeyRelease, key)
+    finally:
+        xtest.fake_input(d, X.KeyRelease, ctrl)
+        d.sync()
+    for _ in range(10):
+        time.sleep(.06)
+        current = _selection(d)
+        if current and current != old:
+            break
+    else:
+        if not old_stamp or not current:
+            return None
+        stamp = read("TIMESTAMP", 64)
+        if not stamp or stamp == old_stamp:
+            return None
+
+    types = read("TARGETS", 8192).split()
+    for mime in ("text/uri-list", "image/png", "image/jpeg", "image/bmp"):
+        if mime.encode() not in types:
+            continue
+        try:
+            if mime == "text/uri-list":
+                lines = read(mime, 4096).decode().strip().splitlines()
+                uri = urlsplit(lines[0]) if len(lines) == 1 else None
+                if not uri or uri.scheme != "file" or uri.netloc or uri.query or uri.fragment:
+                    continue
+                candidate = received_image(unquote(uri.path))
+            else:
+                raw = read(mime, 16*1024*1024)
+                candidate = load(raw) if raw else None
+            if candidate and visual_match(crop, candidate):
                 return candidate
+        except (ValueError, OSError, Image.DecompressionBombError):
+            continue
     return None
 
 
@@ -60,9 +152,11 @@ def _clip():
 def inspect_bubble(info, crop, config, capture, link=False):
     """Check focus, identity, timestamp and exact local pixels before interacting."""
     pos = info.get("_screen_pos")
+    info["_acquisition"] = "stale"
     if not pos or not info.get("_bounds") or time.time()-info.get("_captured", 0) > 45 or expired():
         return None
     d = None
+    info["_acquisition"] = "unverified"
     opened = None
     try:
         from Xlib import display, X, XK
@@ -97,6 +191,7 @@ def inspect_bubble(info, crop, config, capture, link=False):
                 or not cfg.get("reading_desktop", True) or not same() or expired()
                 or hashlib.sha256(frame.crop(info["_bounds"]).tobytes()).hexdigest() != info.get("_stamp")):
             return None
+        info["_acquisition"] = "no_viewer"
         click(*pos, 3 if link else 1)
         for _ in range(12):
             time.sleep(.1)
@@ -125,9 +220,45 @@ def inspect_bubble(info, crop, config, capture, link=False):
                     if value != old and urls(value) == [value]:
                         return value
                     return None
-                result = viewer_image(image, crop)
-                if result:
+                result, bottom = _verified_view(image, crop)
+                if not result:
+                    info["_acquisition"] = "mismatch"
+                    continue
+                info["_acquisition"] = "viewer_only"
+                if not cfg.get("reading_original", True):
                     return result
+
+                def active():
+                    return not expired() and focused() == win.id and win.get_attributes().map_state == X.IsViewable
+
+                coord = original_button(image, bottom)
+                if coord and active():
+                    # Recheck viewer pixels to avoid stale button coordinates.
+                    now = win.get_image(0, 0, g.width, g.height, X.ZPixmap, 0xffffffff)
+                    if now.data != raw.data or not active():
+                        return result
+                    point = root.translate_coords(win, *coord)
+                    click(point.x, point.y, 1)
+                    info["_requested_original"] = True
+                    for _ in range(10):
+                        time.sleep(.18)
+                        if not active():
+                            return result
+                        shot = win.get_image(0, 0, g.width, g.height, X.ZPixmap, 0xffffffff)
+                        fresh = Image.frombytes("RGB", image.size, shot.data, "raw", "BGRX")
+                        newer, edge = _verified_view(fresh, crop)
+                        if newer and not original_button(fresh, edge):
+                            result = newer
+                            break
+                if active():
+                    try:
+                        copied = _copy_image(d, active, crop, xtest, X, XK)
+                        if copied and copied.width >= result.width and copied.height >= result.height:
+                            info["_acquisition"] = "copied"
+                            return copied
+                    except (OSError, ValueError, subprocess.SubprocessError):
+                        pass
+                return result
         return None
     except Exception:
         return None

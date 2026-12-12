@@ -30,14 +30,18 @@ def png(im):
     return buf.getvalue()
 
 
+def usable(w, h):
+    return min(w, h) >= 70 or (min(w, h) >= 32 and max(w, h) >= 165)
+
+
 def visual_match(crop, large):
     """Require matching geometry, colour and spatial detail, not just one hash."""
-    if min(crop.size) < 70 or large.width < crop.width*1.12 or large.height < crop.height*1.12:
+    if not usable(*crop.size) or large.width < crop.width*1.12 or large.height < crop.height*1.12:
         return False
     if max(ImageStat.Stat(crop).stddev) < 12:
         return False
-    for border in (0, 4, 8):
-        inner = crop.crop((border, border, crop.width-border, crop.height-border))
+    for left, top, right, bottom in ((0, 0, 0, 0), (4, 4, 6, 4), (4, 4, 4, 4), (8, 8, 8, 8)):
+        inner = crop.crop((left, top, crop.width-right, crop.height-bottom))
         if abs(inner.width * large.height / (inner.height * large.width) - 1) > .045:
             continue
         small = large.resize(inner.size, FILTER)
@@ -45,12 +49,30 @@ def visual_match(crop, large):
         if max(ImageStat.Stat(diff).mean) > 6:
             continue
         # Local changes (e.g. corrected digits) can be invisible to a global hash.
-        if max(diff.convert("L").resize((24, 24), getattr(Image, "Resampling", Image).BOX).getdata()) <= 24:
+        if diff.convert("L").resize((24, 24), getattr(Image, "Resampling", Image).BOX).getextrema()[1] <= 24:
             return True
     return False
 
 
-def original(crop, ts):
+def received_image(path):
+    """Only read stable ordinary image files in the configured WeChat storage."""
+    root = received_dir()
+    path = Path(path)
+    if path.is_symlink() or root not in path.resolve().parents or not path.is_file():
+        return None
+    before = path.stat()
+    if not 0 < before.st_size <= 16*1024*1024:
+        return None
+    with path.open("rb") as f:
+        head = f.read(12)
+        if not head.startswith((b"\x89PNG\r\n", b"\xff\xd8\xff", b"BM", b"RIFF", b"GIF8")):
+            return None
+        raw = head+f.read(before.st_size)
+    if len(raw) == before.st_size and path.stat().st_mtime_ns == before.st_mtime_ns:
+        return load(raw)
+
+
+def original(crop, ts, since=None):
     root = received_dir()
     if not root.is_dir() or not ts:
         return None
@@ -61,22 +83,27 @@ def original(crop, ts):
             return None
         dirs[:] = [n for n in dirs if not n.startswith(".") and not (Path(folder)/n).is_symlink()]
         for name in names:
-            if not name.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp")):
+            if time.monotonic() > deadline:
+                return None
+            if not name.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp", ".dat")):
                 continue
             p = Path(folder)/name
             try:
                 if (not p.is_symlink() and p.is_file() and root in p.resolve().parents
-                        and abs(p.stat().st_mtime-ts) <= 75 and p.stat().st_size <= 10*1024*1024):
+                        and (abs(p.stat().st_mtime-ts) <= 75 or (since and since-1 <= p.stat().st_mtime <= time.time()+1))
+                        and p.stat().st_size <= 16*1024*1024):
                     candidates.append(p)
             except OSError:
                 continue
-    if len(candidates) > 12:
+    if len(candidates) > 48:
         return None
     winner = None
     for path in candidates:
         try:
-            im = load(path.read_bytes())
-            if visual_match(crop, im):
+            if time.monotonic() > deadline+1.25:
+                return None
+            im = received_image(path)
+            if im and visual_match(crop, im):
                 if winner is not None:
                     return None
                 winner = im
@@ -132,20 +159,79 @@ def classify(hint, im):
     return "长图" if im.height > 2*im.width else "普通图片"
 
 
-def tiles(im, limit):
-    """Overlapping tiles, with coverage of both ends even when resampling is necessary."""
+def clarity(im):
+    """0–100 heuristic for readable detail, not a probability of recognition."""
+    gray = im.convert("L")
+    gray.thumbnail((1200, 1200), FILTER)
+    if min(gray.size) < 5:
+        return 0
+    edges = gray.filter(ImageFilter.FIND_EDGES).crop((1, 1, gray.width-1, gray.height-1))
+    hist = edges.histogram()
+    contrast = min(1, ImageStat.Stat(gray).stddev[0]/42)
+    energy = min(1, ImageStat.Stat(edges).rms[0]/45)
+    ink = min(1, sum(hist[35:]) / (edges.width*edges.height*.035))
+    pixels = min(1, min(im.size)/680)
+    return round((.22*contrast+.48*energy+.30*ink)*(55+45*pixels))
+
+
+def dense_region(im):
+    # Find the busiest part of an image when no word coordinates were recognized.
+    small = im.convert("L").resize((300, 300), FILTER).filter(ImageFilter.FIND_EDGES)
+    _, i, j = max((ImageStat.Stat(small.crop((x+1, y+1, x+99, y+99))).mean[0], x//100, y//100)
+                  for x in (0, 100, 200) for y in (0, 100, 200))
+    return (max(0, (i*2-1)*im.width//6), max(0, (j*2-1)*im.height//6),
+            min(im.width, (i*2+3)*im.width//6), min(im.height, (j*2+3)*im.height//6))
+
+
+def _split_positions(im, n, vertical):
+    # Move seams to nearby whitespace or flat rows to avoid bisecting text and cells.
+    gray = im.convert("L")
+    if not vertical:
+        gray = gray.transpose(getattr(Image, "Transpose", Image).TRANSPOSE)
+    gray = gray.resize((72, gray.height), getattr(Image, "Resampling", Image).BOX)
+    step = gray.height/n
+    cuts = [0]
+    for i in range(1, n):
+        target = round(step*i)
+        radius = min(110, round(step*.10))
+        def cost(y):
+            band = gray.crop((0, y-2, 72, y+3))
+            return ImageStat.Stat(band).stddev[0]+abs(target-y)*.07
+        cuts.append(min(range(target-radius, target+radius+1, 3), key=cost))
+    return cuts+[gray.height]
+
+
+def regions(im, limit, smart=True):
+    """Bounded, overlapping regions in reading order with no gaps at the edges."""
     w, h = im.size
-    if limit < 2 or max(w, h) <= max(1400, min(w, h)*1.7):
-        return [im]
+    if limit < 2:
+        return [(0, 0, w, h)]
+    if max(w, h) <= max(1400, min(w, h)*1.7):
+        if smart and limit >= 4 and min(w, h) >= 1600:
+            return [(x, y, r, b) for y, b in ((0, h//2+64), (h//2-64, h))
+                    for x, r in ((0, w//2+64), (w//2-64, w))]
+        return [(0, 0, w, h)]
     vertical = h >= w
-    n = min(limit, (max(w, h)+1149)//1150)
-    step = max(w, h)/n
-    offset = min(100, int(step*.08))
+    length = max(w, h)
+    n = min(limit, (length+1149)//1150)
+    cuts = _split_positions(im, n, vertical) if smart else [round(i*length/n) for i in range(n+1)]
+    offset = min(100, int(length/n*.08))
     result = []
-    for i in range(n):
-        a, b = max(0, int(step*i)-offset), min(max(w, h), int(step*(i+1))+offset)
-        result.append(im.crop((0, a, w, b) if vertical else (a, 0, b, h)))
+    for start, end in zip(cuts, cuts[1:]):
+        a, b = max(0, start-offset), min(length, end+offset)
+        result.append((0, a, w, b) if vertical else (a, 0, b, h))
     return result
+
+
+def tiles(im, limit, smart=True):
+    return [im.crop(box) for box in regions(im, limit, smart)]
+
+
+def zoom(im, box):
+    part = im.crop(box)
+    factor = min(3, 1500/max(part.size))
+    size = tuple(max(1, round(n*factor)) for n in part.size)
+    return part.resize(size, FILTER).filter(ImageFilter.UnsharpMask(1, 105, 3))
 
 
 def encoded(im):

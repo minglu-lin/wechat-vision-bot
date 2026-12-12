@@ -130,7 +130,8 @@ def config_lock(path):
 def update_settings(path, changes):
     editable = {"auto_reply", "trigger_mode", "system_prompt", "temperature",
                 "bot_names", "amap_api_key", "admin_password", "reading_desktop", "reading_hd",
-                "reading_figures", "reading_cache", "reading_fallback"}
+                "reading_figures", "reading_cache", "reading_fallback", "reading_original",
+                "reading_ocr", "reading_tiles", "reading_zoom"}
     with config_lock(path):
         with open(path, encoding="utf8") as f:
             latest = json.load(f)

@@ -48,18 +48,28 @@ section{display:none;gap:18px;min-width:0}section.active{display:grid}article,.s
 <label>每月重置日（1 至 31）<input name="reset_day" type="number" min="1" max="31" value="27" required></label><div class="actions"><button class="primary">加入密钥池</button><a class="link" href="/console#search">管理 Serper 搜索密钥 ↗</a></div></form></article></section>
 <section id="pictures">
 <div class="stats" id="picture_stats"></div>
+<div class="grid">
+<article><div class="head"><h2>高清图片来源</h2><small id="img_total"></small></div>
+<div id="source_chart"></div><small id="hd_misses"></small></article>
+<article><div class="head"><h2>清晰度与复核</h2><span id="ocr_engine"></span></div>
+<div id="quality_checks"></div></article>
+</div>
 <article><div class="head"><h2>识别结果</h2><small>最近 7 天 · 最多 100 组</small></div>
-<p class="note">相似但有差异的图片会保留。清除识别缓存后，再次提问会重新读图。这里不展示图片和识别原文。</p>
+<p class="note">多图显示最低清晰度与首图尺寸。清缓存时同步清除此记录关联的高清副本。清除识别缓存后，再次提问会重新读图。这里不展示图片和识别原文。</p>
 <div id="picture_rows"></div></article>
 <article><div class="head"><h2>图片与文章设置</h2><small id="cache_state"></small></div>
 <form class="fields" id="reading_policy">
 <label class="check"><input type="checkbox" name="reading_hd">优先匹配高清文件</label>
 <label class="check"><input type="checkbox" name="reading_desktop">允许查看大图与复制卡片链接</label>
+<label class="check"><input type="checkbox" name="reading_original">在查看器中获取原图并复制大图</label>
+<label class="check"><input type="checkbox" name="reading_ocr">本地中英文 OCR 复核数字</label>
+<label class="check"><input type="checkbox" name="reading_tiles">按版面智能分区</label>
+<label class="check"><input type="checkbox" name="reading_zoom">放大复读模糊或冲突区域</label>
 <label class="check"><input type="checkbox" name="reading_figures">分析文章配图</label>
 <label class="check"><input type="checkbox" name="reading_fallback">图片识别不清时切换模型</label>
 <label class="check"><input type="checkbox" name="reading_cache">缓存阅读结果，最长 7 天</label>
 <div class="actions"><button class="primary">保存阅读设置</button></div></form>
-<p class="note">桌面操作只针对已校验且画面未变化的近期气泡。每轮最多处理 4 张图。配图分析与备用模型可能产生额外费用。关闭缓存后停止读写，旧记录到期自动清理。</p></article>
+<p class="note">获取原图需要同时启用高清匹配和桌面查看，可能改写机器人桌面的剪贴板。仅处理已核验的近期图片，查看器截图不计入文件或复制大图。清晰度为 0–100 分的画面估计值。每轮最多处理 4 张图。配图分析与备用模型可能产生额外费用。关闭缓存后停止读写，旧记录到期自动清理。</p></article>
 </section>
 <section id="articles">
 <div class="stats" id="article_stats"></div>
@@ -124,7 +134,34 @@ const chat=x=>esc(x.replace(/^group:/,'群聊 · ').replace(/^private:/,'私聊 
 const btn=(action,id,s,attr='')=>'<button type="button" data-op="'+action+'" data-id="'+esc(id)+'" '+attr+'>'+s+'</button>';
 let readingDirty=false;
 $('reading_policy').oninput=()=>{readingDirty=true};
-const readLabels={full:'正文完整',partial:'部分正文',blocked:'访问受限',title:'仅标题',search:'搜索摘要',empty:'无正文',failed:'读取失败',images:'仅配图',mismatch:'来源未核实',unclear:'待确认',cleared:'已清缓存',ok:'已识别',preview:'卡片预览',video:'视频号预览',publisher:'发布方官网',crop:'气泡截图',file:'高清文件',viewer:'查看器',mixed:'多来源',article:'文章配图',link:'分享链接',clipboard:'复制链接',verified_search:'检索后核验',reload:'手动重读',card:'分享卡片',provider:'接口异常',missing:'缺少图像',timeout:'剩余时间不足'};
+const acquisitionLabels={matched:'接收目录匹配',attachment:'图片附件',downloaded:'打开后取得文件',copied:'查看器复制',reused:'高清缓存',viewer_only:'仅查看器截图',no_location:'缺少位置',desktop_off:'桌面读取已关',no_viewer:'未取得大图',stale:'定位已过期',unverified:'窗口未核实',mismatch:'画面未匹配',timeout:'时间不足',skipped:'未请求高清',preview:'仅预览',mixed:'多图'};
+const localLabels={ok:'已识别',partial:'部分识别',cached:'沿用结果',off:'未启用',unavailable:'不可用',timeout:'超时',error:'失败',empty:'无文字',mixed:'多图'};
+function pictureQuality(group,d){
+ const rows=(group.detail||[]).filter(r=>!['video','preview','article'].includes(r.source));
+ const total=(key,items=rows)=>items.reduce((n,r)=>n+(r[key]||0),0);
+ const n=total('n'),saved=group.saved||{n:0,bytes:0};
+ const rate=count=>n?pct(+(100*count/n).toFixed(1)):'—';
+ const counts=['file','copied','viewer','crop'].map(s=>[s,total('n',rows.filter(r=>r.source===s))]);
+ const colors=['var(--green)','var(--blue)','var(--sub)','var(--amber)'];
+ const bars=counts.map(([s,v],i)=>'<div class="spread"><span>'+esc(readLabels[s])+'</span><b>'+num(v)+' 张 · '+rate(v)+'</b></div><div class="track"><i style="background:'+colors[i]+';width:'+100*v/Math.max(n,1)+'%"></i></div>').join('');
+ txt('img_total',n+' 张 · 不含卡片与文章配图');
+ html('source_chart',n?bars:'<div class="empty">当前时段暂无普通图片</div>');
+ const misses={};
+ for(const row of rows)if(row.source==='crop'||row.source==='viewer')misses[row.result]=(misses[row.result]||0)+row.n;
+ txt('hd_misses',Object.entries(misses).map(([k,v])=>(acquisitionLabels[k]||k)+' '+num(v)+' 张').join(' · '));
+ const engine=d.system.local_ocr;
+ html('ocr_engine',tag(!d.reading_policy.reading_ocr?'已关闭':engine?'Tesseract · '+esc(engine):'引擎不可用',engine&&d.reading_policy.reading_ocr?'ok':'warn'));
+ const hits=k=>total('n',rows.filter(r=>r.ocr===k));
+ html('quality_checks',kv([
+  ['平均清晰度 / 低于 45 分',(n?num(Math.round(total('clarity')/n))+' 分':'—')+' / '+num(total('low'))+' 张'],
+  ['本地 OCR 有文字 / 超时或失败',num(hits('ok'))+' / '+num(hits('timeout')+hits('error')+hits('unavailable'))],
+  ['未对应的数字 / 局部复读',num(total('conflicts'))+' 项 / '+num(total('zooms'))+' 次'],
+  ['分区总数 / 高清复用',num(total('parts'))+' 片 / '+num(total('n',rows.filter(r=>r.result==='reused')))+' 次'],
+  ['高清缓存 · 当前',num(saved.n)+' 张 · '+(saved.bytes/1048576).toFixed(1)+' / 96 MB']
+ ]));
+ return [rate(counts[0][1]+counts[1][1]),'文件 '+num(counts[0][1])+' · 复制 '+num(counts[1][1])+' · 另有截图 '+num(counts[2][1])];
+}
+const readLabels={full:'正文完整',partial:'部分正文',blocked:'访问受限',title:'仅标题',search:'搜索摘要',empty:'无正文',failed:'读取失败',images:'仅配图',mismatch:'来源未核实',unclear:'待确认',cleared:'已清缓存',ok:'已识别',preview:'卡片预览',video:'视频号预览',publisher:'发布方官网',crop:'聊天缩略图',copied:'复制大图',file:'接收文件',viewer:'查看器截图',conflict:'数字待核对',mixed:'多来源',article:'文章配图',link:'分享链接',clipboard:'复制链接',verified_search:'检索后核验',reload:'手动重读',card:'分享卡片',provider:'接口异常',missing:'缺少图像',timeout:'剩余时间不足'};
 function readingPanel(d){
  const policy=$('reading_policy').elements;
  if(!readingDirty)for(const [k,v] of Object.entries(d.reading_policy))policy[k].checked=v;
@@ -141,12 +178,11 @@ function readingPanel(d){
   const count=state=>sum('n',rows.filter(r=>r.status===state));
   const n=sum('n'),good=count(pics?'ok':'full'),hits=sum('hits');
   const rate=(a,b)=>b?pct(+(100*a/b).toFixed(1)):'—';
-  const high=sum('n',jobs.filter(r=>['file','viewer'].includes(r.source)));
-  const live=jobs.filter(r=>r.source!=='article');
+  const hd=pics?pictureQuality(group,d):null;
   const cards=pics?[
-    ['识别任务',num(n),'含文章配图 · 缓存命中 '+num(hits)],
+    ['识别任务',num(n),'命中缓存 '+num(hits)+' · 去重 '+count('duplicate')+' · 相似保留 '+count('similar')],
     ['清晰识别率',rate(good,n),'待确认 '+count('unclear')+' · 失败 '+count('failed')],
-    ['高清获取率',rate(high,sum('n',live)),'去重 '+count('duplicate')+' · 相似保留 '+count('similar')],
+    ['文件或复制大图占比',hd[0],hd[1]],
     ['平均用时',n?ms(Math.round(sum('elapsed')/n)):'—',sum('reported')?'识别已报 '+num(sum('tokens'))+' Token':'暂无用量回报']
   ]:[
     ['阅读次数',num(n),'缓存命中 '+num(hits)],
@@ -157,8 +193,10 @@ function readingPanel(d){
   html(kind+'_stats',cards.map(([k,v,s])=>'<div class="stat"><small>'+k+'</small><strong>'+v+'</strong><small>'+s+'</small></div>').join(''));
   const who=r=>chat(r.chat)+'<br><small>'+esc(r.sender)+'</small>';
   const source=r=>esc(readLabels[r.source]||r.source);
-  if(pics)table('picture_rows',['更新 / 会话','图片','来源 / 首图像素','识别状态','模型 / 提示','管理'],group.items.map(r=>[
-   at(r.ts)+'<br>'+who(r),esc(r.type)+'<br><small>'+num(r.image_count)+' 张 · '+num(r.parts)+' 片</small>',source(r)+'<br>'+num(r.width)+' × '+num(r.height),badge(r.status),esc(r.model)+'<br><small>'+esc(readLabels[r.reason]||'')+'</small>',tools(r,false)]),'尚无图片识别缓存');
+  if(pics)table('picture_rows',['更新 / 会话','图片','来源 / 首图像素','清晰度 / 获取方式','本地 OCR / 复核','识别状态','模型 / 提示','管理'],group.items.map(r=>[
+   at(r.ts)+'<br>'+who(r),esc(r.type)+'<br><small>'+num(r.image_count)+' 张 · '+num(r.parts)+' 片</small>',source(r)+'<br>'+num(r.width)+' × '+num(r.height),
+   (r.clarity==null?'—':tag(num(r.clarity)+' 分',r.clarity<45?'warn':'ok'))+'<br><small>'+esc(acquisitionLabels[r.acquisition])+'</small>',
+   esc(localLabels[r.ocr])+(r.ocr_confidence==null?'':' · '+pct(r.ocr_confidence))+'<br><small>'+num(r.conflicts)+' 项差异 · '+num(r.zooms)+' 次放大</small>',badge(r.status),esc(r.model)+'<br><small>'+esc(readLabels[r.reason]||'')+'</small>',tools(r,false)]),'尚无图片识别缓存');
   else table('article_rows',['更新 / 会话','文章与作者','来源','状态','字数 / 配图取用','管理'],group.items.map(r=>[
    at(r.ts)+'<br>'+who(r),'<div class="break">'+esc(r.title)+'</div><small>'+esc(r.author||'作者未知')+' '+esc(r.date||'')+'</small>',source(r),badge(r.status),
    num(r.chars)+' 字<br><small>'+num(r.read_images||0)+' / '+num(r.image_count||0)+' 张</small>',tools(r,r.reloadable)]),'尚无文章阅读缓存');

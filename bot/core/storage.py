@@ -159,6 +159,8 @@ class Store:
         with self.db() as db:
             db.execute("DELETE FROM api_usage WHERE ts<?", (now-90*86400,))
             db.execute("DELETE FROM reading_events WHERE ts<?", (now-30*86400,))
+            db.execute("DELETE FROM picture_stats WHERE ts<?", (now-30*86400,))
+            db.execute("DELETE FROM picture_files WHERE ts<?", (now-min(7, days or 7)*86400,))
             db.execute("DELETE FROM reading_cache WHERE ts<?", (now-min(7, days or 7)*86400,))
             db.execute("DELETE FROM finance_history WHERE ts<?", (now-30*86400,))
             db.execute("DELETE FROM alerts WHERE state IN ('confirmed','cancelled','expired','uncertain') AND changed<?",
