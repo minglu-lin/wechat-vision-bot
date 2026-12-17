@@ -15,18 +15,18 @@ def parse_file_content(file_path, max_chars=35000):
         path = raw.resolve(strict=True)
         if raw.is_symlink() or not path.is_file() or received_dir() not in path.parents:
             return "[错误: 非微信接收目录]"
-        if path.stat().st_size > 20 * 1024 * 1024:
-            return "[错误: 文件超过 20 MB]"
+        if path.stat().st_size > 60 * 1024 * 1024:
+            return "[错误: 文件超过 60 MB]"
         limit = max(1, min(int(max_chars), 35000))
         env = {k: v for k, v in os.environ.items() if k in (
             "SystemRoot", "SYSTEMROOT", "PATH", "LANG", "HOME", "TEMP", "TMP", "USERPROFILE", "VIRTUAL_ENV")}
         proc = subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), str(path), str(limit)],
-                              capture_output=True, env=env, timeout=10, stdin=subprocess.DEVNULL)
+                              capture_output=True, env=env, timeout=25, stdin=subprocess.DEVNULL)
         if proc.returncode:
             return "[错误: 文件损坏、格式不支持或超过资源限制]"
         return proc.stdout.decode("utf8")[:limit]
     except subprocess.TimeoutExpired:
-        return "[错误: 解析超过 10 秒]"
+        return "[错误: 解析超过 25 秒]"
     except (OSError, ValueError, TypeError):
         return "[错误: 无法读取文件]"
 
@@ -98,7 +98,7 @@ def _lines(p, limit):
 if __name__ == "__main__":
     if sys.platform.startswith("linux"):
         import resource
-        resource.setrlimit(resource.RLIMIT_CPU, (8, 8))
+        resource.setrlimit(resource.RLIMIT_CPU, (20, 20))
         resource.setrlimit(resource.RLIMIT_AS, (1536 * 1024**2,) * 2)
         os.environ["OPENBLAS_NUM_THREADS"] = "1"
     src, size = Path(sys.argv[1]), int(sys.argv[2])

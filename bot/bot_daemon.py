@@ -505,39 +505,337 @@ def _is_within_dir(target_path: str, allowed_root: str) -> bool:
         return False
 
 
-def find_received_file(file_name="", max_wait_sec=3.0):
+_IMAGE_ATTACHMENT_EXTS = (".jpg", ".jpeg", ".png", ".bmp", ".webp", ".gif")
+
+
+def _is_image_attachment_name(file_name: str) -> bool:
+    return Path(str(file_name or "").strip()).suffix.lower() in _IMAGE_ATTACHMENT_EXTS
+
+
+def _parse_expected_bytes(file_size: str) -> int:
+    m = re.match(r"^\s*(\d+(?:\.\d+)?)\s*([kmgt]?b?)\s*$", str(file_size or ""), re.I)
+    if not m:
+        return 0
+    val = float(m.group(1))
+    unit = m.group(2).lower()
+    mult = {"k": 1024, "kb": 1024, "m": 1024**2, "mb": 1024**2, "g": 1024**3, "gb": 1024**3}.get(unit, 1)
+    return int(val * mult)
+
+
+def _norm_file_stem(stem: str) -> str:
+    return re.sub(r"[\s_\-]+", "", str(stem or "")).lower()
+
+
+def find_received_file(file_name="", max_wait_sec=3.0, *, ref_ts=None, max_age_sec=180, file_size=""):
     """
-    在 WeChat Linux 文件缓存目录查找接收到的本地文件（严格防御路径穿越）。
+    在 WeChat Linux 文件缓存目录查找接收到的本地文件（严格防御路径穿越与跨会话串读）。
     WeChat Linux 4.0 将接收的文件存储在:
     ~/xwechat_files/<wxid>/msg/file/YYYY-MM/<filename>
+    兼容：微信重复文件后缀 filename(1).pdf、长文件名省略截断、大文件延迟落盘。
     """
     import glob
+    from difflib import SequenceMatcher
     base_dir = str(received_dir())
-
 
     safe_name = os.path.basename(str(file_name or "").replace("\\", "/")).strip()
     if safe_name in ("", ".", ".."):
         safe_name = ""
 
     # Never substitute another conversation's most recent file of the same extension.
-    if not safe_name or safe_name != str(file_name).strip() or not current_chat():
+    chat_key = current_chat()
+    if not safe_name or safe_name != str(file_name).strip() or not chat_key:
         return None
+    stem, ext = os.path.splitext(safe_name)
+    if not ext:
+        return None
+    ext_low = ext.lower()
+    norm_stem = _norm_file_stem(stem)
+    dup_re = re.compile(r"^" + re.escape(stem) + r"\s*\(\d+\)" + re.escape(ext) + r"$", re.I)
+    ellipsis_parts = [p for p in re.split(r"(?:\.{2,}|…)+", stem) if p] if re.search(r"\.{2,}|…", stem) else []
+    expected_bytes = _parse_expected_bytes(file_size)
+
     start_t = time.time()
-    while time.time() - start_t <= max_wait_sec:
-        pattern = f"{base_dir}/*/msg/file/*/{glob.escape(safe_name)}"
-        matches = [p for p in glob.glob(pattern) if os.path.isfile(p) and not os.path.islink(p) and _is_within_dir(p, base_dir)
-                   and 0 <= time.time() - os.path.getmtime(p) < 90]
-        if len(matches) == 1:
-            stat = os.stat(matches[0])
-            file_id = (stat.st_dev, stat.st_ino, stat.st_mtime_ns)
-            if _file_owners.setdefault(file_id, current_chat()) == current_chat():
-                return matches[0]
-            return None
-        if len(matches) > 1:
+    while True:
+        now = time.time()
+        tier1, tier2, tier3 = [], [], []
+        for p in glob.glob(f"{base_dir}/*/msg/file/*/*"):
+            try:
+                if not os.path.isfile(p) or os.path.islink(p) or not _is_within_dir(p, base_dir):
+                    continue
+                st = os.stat(p)
+            except OSError:
+                continue
+            mtime = st.st_mtime
+            if ref_ts:
+                if mtime < float(ref_ts) - 120 or mtime > now + 5 or now - mtime > max_age_sec:
+                    continue
+            else:
+                if not (-5 <= now - mtime <= max_age_sec):
+                    continue
+            file_id = (st.st_dev, st.st_ino, st.st_mtime_ns)
+            owner = _file_owners.get(file_id)
+            if owner is not None and owner != chat_key:
+                continue
+            cand_name = os.path.basename(p)
+            cand_stem, cand_ext = os.path.splitext(cand_name)
+            if cand_ext.lower() != ext_low:
+                continue
+            cand_base_stem = re.sub(r"\s*\(\d+\)$", "", cand_stem)
+            if cand_name == safe_name or cand_name.lower() == safe_name.lower():
+                tier1.append((p, st, file_id))
+            elif dup_re.fullmatch(cand_name):
+                tier2.append((p, st, file_id))
+            else:
+                matched_fuzzy = False
+                if len(ellipsis_parts) >= 2 and len(ellipsis_parts[0]) >= 4:
+                    if (cand_base_stem.lower().startswith(ellipsis_parts[0].lower())
+                            and cand_base_stem.lower().endswith(ellipsis_parts[-1].lower())):
+                        matched_fuzzy = True
+                if not matched_fuzzy and norm_stem:
+                    cand_norm = _norm_file_stem(cand_base_stem)
+                    if cand_norm == norm_stem:
+                        matched_fuzzy = True
+                    elif len(norm_stem) >= 14 and cand_norm.startswith(norm_stem[:12]):
+                        size_ok = bool(expected_bytes and 0.8 <= st.st_size / max(1, expected_bytes) <= 1.2)
+                        if size_ok or SequenceMatcher(None, norm_stem, cand_norm).ratio() >= 0.82:
+                            matched_fuzzy = True
+                if matched_fuzzy:
+                    tier3.append((p, st, file_id))
+
+        candidates = (tier1 + tier2) if (tier1 or tier2) else tier3
+        winner = None
+        if candidates:
+            # Reject ambiguous matches across distinct WeChat account directories.
+            accounts = {Path(p).parents[3] for p, _, _ in candidates if len(Path(p).parents) > 3}
+            inodes = {(st.st_dev, st.st_ino) for _, st, _ in candidates}
+            if len(accounts) <= 1 and (tier1 or tier2 or len(inodes) == 1):
+                # Prefer the newest copy (handles WeChat saving re-sent files as name(1).pdf while bubble says name.pdf).
+                winner = max(candidates, key=lambda item: (item[1].st_mtime, len(item[0])))
+
+        if winner is not None:
+            best_path, best_st, best_id = winner
+            if best_st.st_size == 0 and time.time() - start_t < max_wait_sec:
+                time.sleep(0.4)
+                continue
+            if (max_wait_sec > 0 and time.time() - best_st.st_mtime < 1.5
+                    and expected_bytes and best_st.st_size < expected_bytes * 0.85
+                    and time.time() - start_t < max_wait_sec):
+                time.sleep(0.3)
+                try:
+                    st2 = os.stat(best_path)
+                    if st2.st_size != best_st.st_size:
+                        continue
+                    best_st = st2
+                    best_id = (st2.st_dev, st2.st_ino, st2.st_mtime_ns)
+                except OSError:
+                    continue
+            if _file_owners.setdefault(best_id, chat_key) == chat_key:
+                return best_path
             return None
 
+        if time.time() - start_t >= max_wait_sec:
+            break
         time.sleep(0.5)
 
+    return None
+
+
+def _recent_chat_files(sender: str, recent_history=None):
+    """Collect recent non-image file attachments sent by `sender` strictly within `current_chat()`."""
+    chat_key = current_chat()
+    owner = str(sender or "").strip()
+    if not chat_key or not owner or is_unknown_placeholder_sender(owner):
+        return []
+    now = time.time()
+    cutoff = now - 7 * 86400
+    by_name = {}
+
+    def _record(fn, ts_val, fsize=""):
+        fn = os.path.basename(str(fn or "").replace("\\", "/")).strip()
+        if not fn or _is_image_attachment_name(fn) or ts_val < cutoff:
+            return
+        prev = by_name.get(fn)
+        if prev is None or ts_val >= prev["ts"]:
+            by_name[fn] = {"file_name": fn, "ts": float(ts_val), "file_size": str(fsize or prev.get("file_size", "") if prev else fsize or "")}
+
+    for rec in session(chat_key).files:
+        if rec.get("owner") == owner:
+            _record(rec.get("file_name"), float(rec.get("seen") or 0.0), rec.get("file_size", ""))
+
+    for row in (recent_history or []):
+        if row.get("is_bot") or str(row.get("sender") or "").strip() != owner:
+            continue
+        m = re.search(r"\[文件:\s*([^\]]+)\]", str(row.get("content") or ""))
+        if m:
+            _record(m.group(1), float(row.get("ts") or now))
+
+    if not by_name and DB_PATH and os.path.isfile(DB_PATH):
+        conn = None
+        try:
+            conn = sqlite3.connect(DB_PATH, timeout=4.0)
+            rows = conn.execute(
+                "SELECT ts, content FROM messages WHERE session_key=? AND sender=? AND is_bot=0 AND content LIKE '%[文件:%' ORDER BY id DESC LIMIT 12",
+                (chat_key, owner),
+            ).fetchall()
+            for ts_val, content_s in rows:
+                m = re.search(r"\[文件:\s*([^\]]+)\]", str(content_s or ""))
+                if m:
+                    _record(m.group(1), float(ts_val or 0.0))
+        except Exception:
+            pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    return sorted(by_name.values(), key=lambda r: r["ts"], reverse=True)
+
+
+def _latest_sender_article_ts(sender: str, recent_history=None) -> float:
+    chat_key = current_chat()
+    owner = str(sender or "").strip()
+    if not chat_key or not owner:
+        return 0.0
+    latest = 0.0
+    for saved in session(chat_key).cards:
+        if saved.get("owner") == owner and not saved.get("_video"):
+            latest = max(latest, float(saved.get("seen") or 0.0))
+    rows = recent_history
+    if rows is None and DB_PATH and os.path.isfile(DB_PATH):
+        rows = get_recent(limit=15)
+    for row in (rows or []):
+        if row.get("is_bot") or str(row.get("sender") or "").strip() != owner:
+            continue
+        txt = str(row.get("content") or "")
+        if articles.from_text(txt) or articles.urls(txt):
+            latest = max(latest, float(row.get("ts") or 0.0))
+    return latest
+
+
+def _load_and_cache_local_file(owner: str, file_name: str, cfg: dict, *, ref_ts=None, file_size="", max_wait_sec=0.0, question=""):
+    chat_key = current_chat()
+    fp = find_received_file(file_name, max_wait_sec=max_wait_sec, ref_ts=ref_ts, max_age_sec=7 * 86400, file_size=file_size)
+    if not fp:
+        return None
+    fc = parse_file_content(fp)
+    if max_wait_sec >= 2.0 and fc.startswith("[错误: 文件损坏"):
+        for _ in range(2):
+            try:
+                if time.time() - os.path.getmtime(fp) >= 5.0:
+                    break
+            except OSError:
+                break
+            time.sleep(1.0)
+            fc = parse_file_content(fp)
+            if not fc.startswith("[错误"):
+                break
+    if fc.startswith("[错误"):
+        return {"has_file": True, "file_name": file_name, "file_size": file_size, "file_path": fp, "file_error": fc, "ts": float(ref_ts or time.time())}
+    if (cfg.get("knowledge_enabled", True) and not is_unknown_placeholder_sender(owner)
+            and chat_key and monitor.store and fc):
+        monitor.store.document(chat_key, owner, file_name, fc)
+        if question:
+            looked = monitor.store.lookup(chat_key, owner, question, title=file_name)
+            if looked:
+                looked.update(file_size=file_size, file_path=fp)
+                return looked
+    return {
+        "has_file": True,
+        "file_name": file_name,
+        "file_size": file_size,
+        "file_path": fp,
+        "file_content": fc,
+        "ts": float(ref_ts or time.time()),
+    }
+
+
+def resolve_file_for_turn(sender, content, quote_info, file_info, recent_history, cfg, *, allow_wait=False):
+    """Resolve current or recently received local document from SQLite cache or WeChat's local received folder."""
+    chat_key = current_chat()
+    question = strip_bot_mentions(content or "")
+    if isinstance(file_info, dict) and file_info.get("has_file"):
+        if file_info.get("file_content") and not str(file_info["file_content"]).startswith("[错误"):
+            return file_info
+        fn = str(file_info.get("file_name") or "").strip()
+        if fn and not _is_image_attachment_name(fn):
+            wait_s = (15.0 if time.time() - float(file_info.get("ts") or time.time()) <= 180 else 1.0) if allow_wait else 0.0
+            loaded = _load_and_cache_local_file(
+                sender, fn, cfg, ref_ts=file_info.get("ts"), file_size=file_info.get("file_size", ""),
+                max_wait_sec=wait_s, question=question,
+            )
+            if loaded:
+                return loaded
+            if allow_wait:
+                return dict(file_info, file_missing=True)
+        return file_info
+
+    if not chat_key:
+        return None
+
+    # 1. Quoted [文件: xxx] message in the same conversation
+    if quote_info and quote_info.get("has_quote"):
+        q_body = str(quote_info.get("quoted_content") or "")
+        qm = re.search(r"\[(?:发送)?文件:\s*([^\]]+)\]", q_body)
+        if qm and not _is_image_attachment_name(qm.group(1)):
+            q_fn = os.path.basename(qm.group(1).strip())
+            q_owner = str(quote_info.get("quoted_sender") or sender or "").strip()
+            q_files = _recent_chat_files(q_owner, recent_history)
+            rec = next((r for r in q_files if r["file_name"] == q_fn), None)
+            if monitor.store and cfg.get("knowledge_enabled", True) and monitor.store.has_document(chat_key, q_owner, q_fn, min_ts=(rec["ts"] - 5) if rec else 0.0):
+                hit = monitor.store.lookup(chat_key, q_owner, question, title=q_fn)
+                if hit:
+                    return hit
+            if rec:
+                wait_s = (12.0 if time.time() - rec["ts"] <= 180 else 0.5) if allow_wait else 0.0
+                loaded = _load_and_cache_local_file(
+                    q_owner, rec["file_name"], cfg, ref_ts=rec["ts"], file_size=rec.get("file_size", ""),
+                    max_wait_sec=wait_s, question=question,
+                )
+                if loaded:
+                    return loaded
+                return dict(has_file=True, file_name=rec["file_name"], file_size=rec.get("file_size", ""),
+                            file_missing=allow_wait, pending_local=not allow_wait, ts=rec["ts"])
+
+    # 2. Follow-up question on a file sent earlier by `sender` in this conversation
+    if is_unknown_placeholder_sender(sender) or extract_urls(content or ""):
+        return None
+    recent_files = _recent_chat_files(sender, recent_history)
+    latest_art_ts = _latest_sender_article_ts(sender, recent_history)
+    named = next(
+        (r for r in recent_files if r["file_name"] in question
+         or (len(Path(r["file_name"]).stem) >= 4 and Path(r["file_name"]).stem.lower() in question.lower())),
+        None,
+    )
+    explicit_file = articles.is_file_query(question) or bool(re.search(r"上文|第.{1,5}[页章节行列条]|上一份|这份", question))
+    recent_cont = bool(
+        recent_files and time.time() - recent_files[0]["ts"] <= 1800
+        and recent_files[0]["ts"] >= latest_art_ts
+        and not articles.WEB_TERMS.search(question)
+        and re.search(r"读|看|讲|总结|分析|解读|梳理|提炼|概括|评价|锐评|翻译|提取|干了啥|写了啥|说了啥|什么内容|核心|重点|继续|这篇|这份|上面|刚才|其中|接着", question)
+    )
+    rec = named or (recent_files[0] if recent_files and (explicit_file or recent_cont) else None)
+    if rec:
+        if monitor.store and cfg.get("knowledge_enabled", True) and monitor.store.has_document(chat_key, sender, rec["file_name"], min_ts=rec["ts"] - 5):
+            hit = monitor.store.lookup(chat_key, sender, question, title=rec["file_name"])
+            if hit:
+                return hit
+        wait_s = (12.0 if time.time() - rec["ts"] <= 180 else 0.5) if allow_wait else 0.0
+        loaded = _load_and_cache_local_file(
+            sender, rec["file_name"], cfg, ref_ts=rec["ts"], file_size=rec.get("file_size", ""),
+            max_wait_sec=wait_s, question=question,
+        )
+        if loaded:
+            return loaded
+        return dict(has_file=True, file_name=rec["file_name"], file_size=rec.get("file_size", ""),
+                    file_missing=allow_wait, pending_local=not allow_wait, ts=rec["ts"])
+
+    if monitor.store and cfg.get("knowledge_enabled", True):
+        hit = monitor.store.lookup(chat_key, sender, question)
+        if hit and latest_art_ts and not explicit_file and float(hit.get("ts") or 0.0) < latest_art_ts:
+            return None
+        return hit
     return None
 
 
@@ -703,6 +1001,7 @@ def init_db():
                 state.duplicate_image_ids.clear()
                 state.recent_image_records.clear()
                 state.seen_image_hashes.clear()
+                state.files.clear()
                 rows = conn.execute("""SELECT id,ts,sender,content,is_bot,image_path,is_mentioned FROM messages
                     WHERE session_key=? ORDER BY id DESC LIMIT 100""", (key,)).fetchall()
                 for ident, ts, sender, content, bot, image_path, mentioned in reversed(rows):
@@ -710,6 +1009,11 @@ def init_db():
                     state.last_processed_ts = max(state.last_processed_ts, ts)
                     if bot:
                         state.last_bot_db_ts = max(state.last_bot_db_ts, ts)
+                    elif sender and not is_unknown_placeholder_sender(sender):
+                        fm = re.match(r"^\[文件:\s*([^\]]+)\]", content or "")
+                        if fm and not _is_image_attachment_name(fm.group(1)):
+                            state.files.append(dict(owner=sender, file_name=os.path.basename(fm.group(1).strip()),
+                                                    file_size="", seen=ts, file_path=""))
                     for value in {content, re.sub(r"^\[(?:分享文章卡片|引用|附图):.*?\]\s*", "", content or "")}:
                         if value:
                             mark_seen(sender, value, ts=ts)
@@ -2504,7 +2808,19 @@ def generate_reply_with_search(sender, content, cfg, recent_history=None, quote_
         return "没能定位到这次要读的图片，请引用那张图片或以文件形式发送原图。"
     if image_info and image_info.get("ambiguous"):
         return "我找到了多张可能的图片。请指明第几张，或重新发送要看的那张图片。"
-    cards = [] if image_info else articles.select(question, sender, quote_info, card_info, recent_history)
+    if not image_info and not (card_info and card_info.get("is_card")) and not extract_urls(content):
+        resolved_file = resolve_file_for_turn(
+            sender, content, quote_info, file_info, recent_history, cfg, allow_wait=True)
+        if resolved_file:
+            file_info = resolved_file
+    if isinstance(file_info, dict) and file_info.get("file_missing"):
+        fn_disp = file_info.get("file_name") or "该文件"
+        return f"收到了《{fn_disp}》，但微信本地接收目录还没下载完，稍等几秒再喊我读一下，或重新发一下文件。"
+    if isinstance(file_info, dict) and file_info.get("file_error"):
+        fn_disp = file_info.get("file_name") or "该文件"
+        return f"定位到了本地文件《{fn_disp}》，但解析未成功：{file_info['file_error']}"
+    cards = [] if (image_info or (file_info and not (card_info or extract_urls(content)))) else articles.select(
+        question, sender, quote_info, card_info, recent_history)
     for idx, card in enumerate(cards):
         if card.get("title") and not card.get("url") and not card.get("_stamp"):
             owner = (quote_info or {}).get("quoted_sender") or sender
@@ -3260,9 +3576,13 @@ def _process_batch(raw_msgs, chat_img, verified_key, is_in_private_chat, cfg, st
         session_key = verified_key
         if has_file and file_att.get("file_name"):
             fn = file_att["file_name"].strip()
-            log_msg(f"检测到聊天中发送的文件附件: {fn} (大小: {file_att.get('file_size')})")
-            fp = find_received_file(fn)
-            if fp and is_in and Path(fn).suffix.lower() in (".jpg", ".jpeg", ".png", ".bmp", ".webp"):
+            fsize = file_att.get("file_size", "")
+            log_msg(f"检测到聊天中发送的文件附件: {fn} (大小: {fsize})")
+            if is_in and not is_unknown_placeholder_sender(s) and not _is_image_attachment_name(fn):
+                session().files.append(dict(owner=s, file_name=os.path.basename(fn), file_size=fsize, seen=batch_ts, file_path=""))
+            initial_wait = 3.0 if (is_explicit or is_m or is_in_private_chat or trigger_mode == "all" or _is_image_attachment_name(fn)) else 1.5
+            fp = find_received_file(fn, max_wait_sec=initial_wait, ref_ts=batch_ts, file_size=fsize)
+            if fp and is_in and _is_image_attachment_name(fn):
                 try:
                     if Path(fp).stat().st_size > 10*1024*1024:
                         raise ValueError("image too large")
@@ -3277,21 +3597,32 @@ def _process_batch(raw_msgs, chat_img, verified_key, is_in_private_chat, cfg, st
                     img_info = {"has_image": True}
                     has_img = True
             elif fp:
+                if session().files and session().files[-1].get("file_name") == os.path.basename(fn):
+                    session().files[-1]["file_path"] = fp
                 fc = parse_file_content(fp)
                 file_info = {
                     "has_file": True,
                     "file_name": fn,
-                    "file_size": file_att.get("file_size", ""),
+                    "file_size": fsize,
                     "file_path": fp,
-                    "file_content": fc,
-                    "ts": time.time(),
+                    "file_content": fc if not fc.startswith("[错误") else "",
+                    "pending_local": fc.startswith("[错误"),
+                    "ts": batch_ts,
                 }
                 if (cfg.get("knowledge_enabled", True) and not is_unknown_placeholder_sender(s)
-                        and is_in and monitor.store and fc):
+                        and is_in and monitor.store and fc and not fc.startswith("[错误")):
                     monitor.store.document(session_key, s, fn, fc)
                 log_msg(f"成功定位并解析文件 [{fn}] -> {fp} (提取正文长度: {len(fc)} 字)")
             else:
-                log_msg(f"未能即时在磁盘定位文件 [{fn}]")
+                if not _is_image_attachment_name(fn):
+                    file_info = {
+                        "has_file": True,
+                        "file_name": fn,
+                        "file_size": fsize,
+                        "pending_local": True,
+                        "ts": batch_ts,
+                    }
+                log_msg(f"未能即时在磁盘定位文件 [{fn}]，后续提问将按需回扫本地接收目录")
 
         rec_c = c
         if has_card and card_info.get("title"):
@@ -3395,13 +3726,17 @@ def _process_batch(raw_msgs, chat_img, verified_key, is_in_private_chat, cfg, st
                     pass
 
             target_file_info = file_info
-            article_intent = bool(has_card or extract_urls(c) or articles.FOLLOW.search(c)
-                                  or (has_q and re.search(r"🔗|《|http|分享文章卡片", str(q_info.get("quoted_content", "")))))
-            visual = bool(not (article_intent or has_q or has_file) and pictures.VISIBLE.search(c)
+            explicit_card_or_url = bool(
+                has_card or extract_urls(c)
+                or (has_q and re.search(r"🔗|《|http|分享文章卡片", str(q_info.get("quoted_content", "")))
+                    and not re.search(r"\[(?:发送)?文件:", str(q_info.get("quoted_content", ""))))
+            )
+            visual = bool(not (explicit_card_or_url or has_q or has_file or articles.is_file_query(c))
+                          and pictures.VISIBLE.search(c)
                           and not pictures.MULTI.search(c) and not re.search(r"上一张|第[一二三四1-4]张", c))
-            if (not visual and not article_intent and not has_img and not has_file and not target_file_info and monitor.store and cfg.get("knowledge_enabled", True)
-                    and not is_unknown_placeholder_sender(s)):
-                target_file_info = monitor.store.lookup(session_key, s, c)
+            if not visual and not explicit_card_or_url and not has_img and not has_file and not target_file_info:
+                target_file_info = resolve_file_for_turn(s, c, q_info, None, None, cfg, allow_wait=False)
+            article_intent = bool(explicit_card_or_url or (not target_file_info and articles.FOLLOW.search(c)))
 
 
             # 关联当前消息中的图片或本地持久化历史图片

@@ -436,8 +436,8 @@ class Reader:
         return len(selected)
 
     def articles(self, cards, question):
-        if not cards and (web.FOLLOW.search(question) or re.search("两篇|多篇", question)):
-            cache = [c for c in self._recent("article") if c.get("url") and c.get("body")]
+        if not cards and not web.is_file_query(question) and (web.FOLLOW.search(question) or re.search("两篇|多篇", question)):
+            cache = [c for c in self._recent("article", age=1800) if c.get("url") and c.get("body")]
             for c in reversed(cache[:2 if web.COMPARE.search(question) else 1]):
                 cards.append(dict(title=c["title"], source=c["author"]) if c.get("source") == "publisher"
                              else dict(url=c["url"]))

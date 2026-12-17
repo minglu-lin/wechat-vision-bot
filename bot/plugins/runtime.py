@@ -31,6 +31,7 @@ class Conversation:
     audit: list = field(default_factory=list)
     webpage: dict = field(default_factory=dict)
     cards: deque = field(default_factory=lambda: deque(maxlen=12))
+    files: deque = field(default_factory=lambda: deque(maxlen=24))
     last_bot_db_ts: float = 0
     last_processed_ts: float = 0
     last_bot_reply_ts: float = 0

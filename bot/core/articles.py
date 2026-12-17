@@ -14,8 +14,20 @@ from plugins.runtime import remaining_timeout
 MP = "mp.weixin.qq.com"
 LABELS = dict(full="正文已完整提取", partial="仅部分正文", blocked="原文访问受限", title="仅标题",
               search="仅搜索摘要", empty="正文为空", failed="读取失败", images="仅配图", mismatch="原文身份未核实")
-FOLLOW = re.compile(r"这篇|这两篇|上篇|上一篇|上面那篇|前两篇|刚才.{0,3}(?:文章|链接)|继续.{0,5}(?:读|分析|总结|解读)|文中|原文|第.{1,4}[段章节]|文章里|这条链接|公众号")
+_DOC_NOUN = r"(?:论文|文件|文档|附件|表格|研报|合同|代码|\s*(?:pdf|docx?|xlsx?|xls|csv|pptx?)\b)"
+FOLLOW = re.compile(
+    rf"(?:这篇|这两篇|上篇|上一篇|上面那篇|前两篇)(?!{_DOC_NOUN})"
+    r"|刚才.{0,3}(?:文章|链接)|继续.{0,5}(?:读|分析|总结|解读)|文中|原文|第.{1,4}[段章节]|文章里|这条链接|公众号",
+    re.I,
+)
 COMPARE = re.compile(r"两篇|多篇|对比|比较|区别|异同")
+FILE_TERMS = re.compile(r"论文|附件|文件|文档|表格|研报|合同|\b(?:pdf|excel|word|xlsx|xls|docx|csv|ppt|pptx)\b", re.I)
+WEB_TERMS = re.compile(r"公众号|推文|网页|网站|链接|网址|文章卡片")
+
+
+def is_file_query(text):
+    s = str(text or "")
+    return bool(FILE_TERMS.search(s) and not WEB_TERMS.search(s) and not urls(s))
 
 
 def valid_url(url):
@@ -159,6 +171,8 @@ def select(question, sender, quote, card, history):
         title = re.search(r"《([^》]+)》", question)
         if not card and title and re.search("文章|公众号|原文|推文", question):
             card = {"title": title[1]}
+    if is_file_query(question) and not card:
+        return []
     follow = FOLLOW.search(question) or COMPARE.search(question)
     if not sender or (not card and not follow and question and not re.search(r"总结|解读|分析|看下|看看|锐评|评价", question)):
         return [card] if card else []

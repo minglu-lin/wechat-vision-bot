@@ -171,26 +171,54 @@ class Store:
             return
         self._put(chat, sender, "file", os.path.basename(name)[:180], body[:35000])
 
-    def lookup(self, chat, sender, question):
+    def has_document(self, chat, sender, name, min_ts=0.0):
+        if not chat or not sender or not name:
+            return False
+        title = os.path.basename(name)[:180]
+        cutoff = max(float(min_ts or 0.0), time.time() - 7 * 86400)
+        with self.db() as db:
+            row = db.execute("""SELECT 1 FROM notes WHERE chat=? AND sender=? AND kind='file'
+                             AND title=? AND ts>=? LIMIT 1""", (chat, sender, title, cutoff)).fetchone()
+        return row is not None
+
+    def lookup(self, chat, sender, question, title=None):
         with self.db() as db:
             rows = db.execute("""SELECT * FROM notes WHERE chat=? AND sender=? AND kind='file'
                            AND ts>? ORDER BY ts DESC LIMIT 8""", (chat, sender, time.time()-7*86400)).fetchall()
         if not rows:
             return None
-        selected = next((r for r in rows if r["title"] in question), None)
-        if selected is None:
-            explicit = re.search(r"文件|附件|文档|报告|表格|论文|研报|上文|第.{1,5}[页章节行列条]|pdf|excel|word|xlsx|docx|刚才的|继续分析", question, re.I)
-            continuation = (time.time() - rows[0]["ts"] <= 600
-                            and re.search(r"继续|上一份|这份|其中|上面|刚才|接着|再总结|再分析", question))
+        target_title = os.path.basename(title)[:180] if title else None
+        selected = (next((r for r in rows if r["title"] == target_title), None) if target_title
+                    else next((r for r in rows if r["title"] in question), None))
+        if selected is None and not target_title:
+            explicit = re.search(r"文件|附件|文档|报告|表格|论文|研报|合同|上文|第.{1,5}[页章节行列条]|pdf|excel|word|xlsx|xls|docx|csv|刚才的|继续分析", question, re.I)
+            continuation = (time.time() - rows[0]["ts"] <= 1800
+                            and re.search(r"继续|上一份|这份|这篇|这篇文章|其中|上面|刚才|接着|再总结|再分析|干了啥|讲了啥|写了啥|说了啥|总结|分析|解读", question))
             if not (explicit or continuation):
                 return None
             selected = rows[0]
+        if selected is None:
+            return None
         body = selected["body"]
-        if len(body) > 8500:
-            terms = {question[i:i+2].lower() for i in range(len(question)-1)} | set(re.findall(r"[a-z0-9]{2,}",question.lower()))
-            spans = [body[i:i+1350] for i in range(0, len(body), 1200)]
-            picked = sorted(range(len(spans)), key=lambda i: -sum(t in spans[i].lower() for t in terms))[:5]
-            body = "\n…\n".join(spans[i] for i in sorted({0, *picked}))
+        if len(body) > 16000:
+            terms = {question[i:i+2].lower() for i in range(len(question)-1) if question[i:i+2].strip()} | set(re.findall(r"[a-z0-9]{2,}", question.lower()))
+            spans = [body[i:i+1450] for i in range(0, len(body), 1300)]
+            scores = [sum(t in spans[i].lower() for t in terms) for i in range(len(spans))]
+            chosen = {0, min(1, len(spans)-1), len(spans)-1}
+            if max(scores, default=0) > 0:
+                for idx in sorted(range(len(spans)), key=lambda i: (-scores[i], i)):
+                    if len(chosen) >= 10:
+                        break
+                    chosen.add(idx)
+            else:
+                # Cross-lingual summary (e.g. Chinese query on an English PDF): sample front, middle, and conclusion evenly.
+                chosen.add(min(2, len(spans)-1))
+                step = max(1, len(spans) // 7)
+                for idx in range(0, len(spans), step):
+                    if len(chosen) >= 10:
+                        break
+                    chosen.add(idx)
+            body = "\n…\n".join(spans[i] for i in sorted(chosen))
         return dict(has_file=True, file_content=body, file_name=selected["title"], ts=selected["ts"])
 
     def forget(self, chat, sender):

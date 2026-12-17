@@ -438,3 +438,74 @@ class Reading(unittest.TestCase):
             self.assertEqual(infer.call_count, 1)
             parts = infer.call_args.args[2][0]["content"]
             self.assertEqual(sum(p["type"] == "image_url" for p in parts), 2)
+
+    def test_delayed_local_file_beats_cached_article_and_supports_dup_or_ellipsis(self):
+        from core.library import Library, reference
+        from core.reader import Reader
+
+        owner = (self.key, "Alice")
+        lib = Library(self.store)
+        lib.save(owner, "article", reference(URL), dict(
+            status="full", source="link", title="HentaiPark 项目介绍", author="", url=URL,
+            body="HentaiPark 聚合客户端无关正文", image_count=4, read_images=0, cached_at=time.time(),
+        ))
+
+        # 1. File bubble arrives before WeChat finishes writing the large file to disk.
+        file_msg = dict(
+            sender="Alice",
+            content="[发送文件: 138_PuzzleCodeBench_A_Visual_t.pdf]",
+            is_incoming=True,
+            is_mentioned=False,
+            file_attachment=dict(has_file=True, file_name="138_PuzzleCodeBench_A_Visual_t.pdf", file_size="19.0M"),
+        )
+        with patch("time.sleep"):
+            self.assertFalse(self.batch(sample(1), [file_msg]))
+
+        # 2. WeChat finishes downloading (even with duplicate (1) suffix) before the follow-up prompt.
+        dl_dir = self.folder / "account/msg/file/2026-12"
+        dl_dir.mkdir(parents=True, exist_ok=True)
+        local_doc = dl_dir / "138_PuzzleCodeBench_A_Visual_t(1).txt"
+        # Use a real PDF-named file via patched parse_file_content to verify end-to-end local folder rescan.
+        local_pdf = dl_dir / "138_PuzzleCodeBench_A_Visual_t(1).pdf"
+        local_pdf.write_bytes(b"%PDF-1.4 PuzzleCodeBench benchmark")
+        local_doc.unlink(missing_ok=True)
+
+        ask = dict(sender="Alice", content="@Albot 读一下这篇论文", is_incoming=True, is_mentioned=True)
+        with patch.object(bot, "parse_file_content", return_value="PuzzleCodeBench: A Visual Code Benchmark for Multimodal LLMs"):
+            targets = self.batch(sample(2), [ask])
+            self.assertEqual(len(targets), 1)
+            self.assertTrue(targets[0]["file"]["has_file"])
+            self.assertIn("PuzzleCodeBench", targets[0]["file"]["file_content"])
+
+            with patch.object(bot, "_complete_turn", return_value="这是一篇评测视觉代码推理的数据集论文") as turn:
+                reply = bot.generate_reply_with_search(
+                    "Alice", ask["content"], {}, [], file_info=targets[0]["file"])
+                prompt_sent = turn.call_args.args[4]
+                self.assertIn("PuzzleCodeBench", prompt_sent)
+                self.assertNotIn("HentaiPark", prompt_sent)
+                self.assertNotIn("正文已完整提取", reply)
+
+        # 3. Follow-up ("告诉我他干了啥") and cross-user isolation ("Bob")
+        with patch.object(bot, "_complete_turn", return_value="做视觉谜题代码评测") as turn:
+            bot.generate_reply_with_search("Alice", "@Albot 告诉我他干了啥", {}, [])
+            self.assertIn("PuzzleCodeBench", turn.call_args.args[4])
+        self.assertIsNone(bot.resolve_file_for_turn("Bob", "@Albot 读一下这篇论文", {}, None, [], {}))
+
+        # 4. Middle-ellipsis filename matching & cross-chat ownership isolation
+        full_file = dl_dir / "2026_Deep_Reasoning_Architecture_Long_Report_Final.txt"
+        full_file.write_text("Deep Reasoning Full Text", encoding="utf8")
+        found = bot.find_received_file("2026_Deep_Reasoning...Report_Final.txt", max_wait_sec=0.1)
+        self.assertEqual(Path(found).name, full_file.name)
+        with chat("private:Bob"):
+            self.assertIsNone(bot.find_received_file(full_file.name, max_wait_sec=0.1))
+
+        # 5. Multi-day-old article cache never leaks into unnamed follow-ups or paper queries
+        with self.store.db() as db:
+            db.execute("UPDATE reading_cache SET ts=? WHERE chat=? AND sender=?", (time.time() - 2 * 86400, *owner))
+        r = Reader(self.store, owner, {}, None, None, None, lambda *a: None)
+        r.articles([], "总结一下这篇文章")
+        self.assertFalse(r.notes)
+
+
+if __name__ == "__main__":
+    unittest.main()
