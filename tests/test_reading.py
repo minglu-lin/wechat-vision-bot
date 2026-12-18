@@ -506,6 +506,36 @@ class Reading(unittest.TestCase):
         r.articles([], "总结一下这篇文章")
         self.assertFalse(r.notes)
 
+    def test_quoted_image_disambiguates_fuzzy_hint_and_stale_gap(self):
+        old_p = self.folder / "old_img.png"
+        new_p = self.folder / "new_img.png"
+        old_p.write_bytes(png(sample(111)))
+        new_p.write_bytes(png(sample(222)))
+        now = time.time()
+        session().recent_image_records.extend([
+            dict(ts=now - 1920, sender="Alice", image_path=str(old_p), image_type="screenshot",
+                 ocr_and_detail="Q4财报营收汇总表", content="[附图: screenshot] 聊天记录截图"),
+            dict(ts=now - 2, sender="Alice", image_path=str(new_p), image_type="screenshot",
+                 ocr_and_detail="标题为【代征For GG】00后女 base北京 择偶要求", content="[附图: screenshot] 征友信息"),
+        ])
+        # Fuzzy CJK token overlap ("一张征友帖截图" -> "征友帖" -> "征友")
+        q_fuzzy = dict(has_quote=True, quoted_sender="Alice", quoted_content="一张征友帖截图")
+        matched = bot.image_matches("自带带基金是什么意思 @Albot", q_fuzzy, "Bob")
+        self.assertEqual(len(matched), 1)
+        self.assertEqual(matched[0]["image_path"], str(new_p))
+
+        # Generic "[图片]" quote still resolves to the fresh (<3m) image when the older one is >30m stale
+        q_plain = dict(has_quote=True, quoted_sender="Alice", quoted_content="[图片]")
+        matched_plain = bot.image_matches("这是什么意思", q_plain, "Bob")
+        self.assertEqual(len(matched_plain), 1)
+        self.assertEqual(matched_plain[0]["image_path"], str(new_p))
+
+        # Explicit hint matching the 32-minute-old screenshot still selects the older screenshot
+        q_old = dict(has_quote=True, quoted_sender="Alice", quoted_content="一张财报营收截图")
+        matched_old = bot.image_matches("核对一下数字", q_old, "Bob")
+        self.assertEqual(len(matched_old), 1)
+        self.assertEqual(matched_old[0]["image_path"], str(old_p))
+
 
 if __name__ == "__main__":
     unittest.main()

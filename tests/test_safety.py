@@ -110,13 +110,14 @@ class BotTests(unittest.TestCase):
 
     def test_retry_text_only(self):
         bot.init_db()
-        with patch.object(bot, "generate_reply_with_search", return_value="answer") as generate, \
-             patch.object(bot, "x11_send_text", side_effect=[(False, "clipboard"), (True, "OK")]), \
-             patch.object(bot, "recover_wechat_ui_state"), patch("time.sleep"):
-            ok, _, _ = bot.safe_generate_and_reply(
-                dict(sender="Alice", content="test", session_key="group:Team", is_explicit=True), self.cfg, [])
-            self.assertTrue(ok)
-            self.assertEqual(generate.call_count, 1)
+        for reason in ("clipboard", "target changed"):
+            with patch.object(bot, "generate_reply_with_search", return_value="answer") as generate, \
+                 patch.object(bot, "x11_send_text", side_effect=[(False, reason), (True, "OK")]), \
+                 patch.object(bot, "recover_wechat_ui_state"), patch("time.sleep"):
+                ok, _, _ = bot.safe_generate_and_reply(
+                    dict(sender="Alice", content="test", session_key="group:Team", is_explicit=True), self.cfg, [])
+                self.assertTrue(ok)
+                self.assertEqual(generate.call_count, 1)
 
     def test_no_false_image_success(self):
         with patch.object(images, "_get_config", return_value=self.cfg), \
@@ -168,6 +169,7 @@ class BotTests(unittest.TestCase):
             (True, [key] * 3 + [""], [blank] * 3 + [pasted], 0, False),
             (True, [key] * 12, [blank] * 3 + [pasted] * 9, 1, False),
             (True, [key] * 5, [blank] * 3 + [pasted, sent], 1, True),
+            (True, [key] * 7, [blank] * 5 + [pasted, sent], 1, True),
         ):
             xtest.reset_mock()
             capture = MagicMock(side_effect=[(img, [win]) for img in frames])

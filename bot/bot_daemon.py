@@ -1574,7 +1574,7 @@ if register_image_sender:
     register_image_sender(x11_send_image)
 
 
-def save_incoming_image(sender, img_info, chat_img, msg_ts=None):
+def save_incoming_image(sender, img_info, chat_img, msg_ts=None, msg_content=""):
     """
     当接收到图片时，即刻将高清图片切片保存到本地磁盘，并返回本地路径。
     使用随机文件名，不在磁盘路径中暴露昵称。
@@ -1626,6 +1626,7 @@ def save_incoming_image(sender, img_info, chat_img, msg_ts=None):
             "image_path": local_path,
             "image_type": img_info.get("image_type", "图片"),
             "ocr_and_detail": img_info.get("ocr_and_detail", ""),
+            "content": str(msg_content or img_info.get("_msg_content", "")),
             **{k: img_info.get(k) for k in ("_screen_pos", "_bounds", "_stamp", "_captured", "_attachment")},
         }
         session().recent_image_records.append(record)
@@ -3162,7 +3163,7 @@ def safe_generate_and_reply(target, cfg, recent_history, prefix_sender=False, pr
                         log_msg("历史摘要异常")
                 return True, answer, concurrent
             # No retry after Enter or a change of chat. Only definitely pre-paste failures are safe.
-            if status not in ("clipboard", "desktop unavailable"):
+            if status not in ("clipboard", "desktop unavailable", "target changed"):
                 break
             time.sleep(.4)
         return False, "", concurrent
@@ -3522,7 +3523,7 @@ def _process_batch(raw_msgs, chat_img, verified_key, is_in_private_chat, cfg, st
                 msg_item["_dup_img_skip"] = True
                 continue
             if m_s not in ["我们自己", "bot", "AIbot", "Albot", "aibot"] and not is_unknown_placeholder_sender(m_s):
-                pre_saved = save_incoming_image(m_s, r_img, chat_img, msg_ts=batch_ts)
+                pre_saved = save_incoming_image(m_s, r_img, chat_img, msg_ts=batch_ts, msg_content=m_c)
                 if pre_saved:
                     if session().recent_image_records and session().recent_image_records[-1]["image_path"] == pre_saved:
                         session().recent_image_records[-1]["_order"] = idx
@@ -3642,7 +3643,7 @@ def _process_batch(raw_msgs, chat_img, verified_key, is_in_private_chat, cfg, st
         if is_in and has_img and img_info and s not in ["我们自己", "bot", "AIbot", "Albot", "aibot"]:
             if not saved_img_path:
                 # 留存气泡切片供后续查找
-                saved_img_path = save_incoming_image(s, img_info, chat_img, msg_ts=batch_ts)
+                saved_img_path = save_incoming_image(s, img_info, chat_img, msg_ts=batch_ts, msg_content=c)
             if saved_img_path:
                 img_info["local_path"] = saved_img_path
             if not is_unknown_placeholder_sender(s):

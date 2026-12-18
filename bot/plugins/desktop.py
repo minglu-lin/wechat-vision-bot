@@ -151,7 +151,7 @@ def deliver(data, mime, capture, load_config, click, display, xtest, X, XK):
             return False, "draft"
         pasted_once = True
         press(XK.XK_v, ctrl=True)
-        for attempt in range(7 if source else 1):
+        for attempt in range(7 if source else 4):
             time.sleep(.55 if source and attempt == 0 else .25)
             pasted, windows = capture()
             if not verified(pasted, windows):

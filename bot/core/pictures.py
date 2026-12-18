@@ -219,10 +219,28 @@ def choose(records, sender, text, quote, now, limit=3600):
     if not candidates:
         return []
     if quoted and len(candidates) > 1:
-        hint = re.sub(r"[\[【]?(图片|照片|截图|image|chart|缩略图)[\]】]?", "", detail).strip()
-        hits = [r for r in candidates if len(hint) >= 4 and hint in r.get("ocr_and_detail", "").lower()]
+        hint = re.sub(r"[\[【]?(?:附图[:：]\s*\S+|图片|照片|截图|image|chart|缩略图)[\]】]?", "", detail).strip()
+        hint = re.sub(r"^(?:一[张幅个份段条]|这[张幅个]|那[张幅个]|发了?(?:一[张幅])?|关于)\s*", "", hint).strip()
+
+        def _hay(rec):
+            return (str(rec.get("ocr_and_detail", "")) + " " + str(rec.get("content", ""))).lower()
+
+        hits = [r for r in candidates if len(hint) >= 3 and hint in _hay(r)]
         if len(hits) == 1:
             return hits
+        if len(hint) >= 2 and not hits:
+            tokens = set(re.findall(r"[a-z0-9]{2,}", hint))
+            cjk = re.sub(r"[^\u4e00-\u9fff]", "", hint)
+            tokens.update(cjk[i:i+2] for i in range(len(cjk) - 1))
+            if tokens:
+                scored = [(sum(t in _hay(r) for t in tokens), idx, r) for idx, r in enumerate(candidates)]
+                scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                best_score = scored[0][0]
+                second_score = scored[1][0] if len(scored) > 1 else 0
+                if best_score >= 1 and best_score >= second_score + 1 and (second_score == 0 or best_score >= second_score * 2):
+                    return [scored[0][2]]
+        if now - candidates[-1]["ts"] <= 180 and candidates[-1]["ts"] - candidates[-2]["ts"] > 300:
+            return [candidates[-1]]
         if not multi and not re.search(r"最新|最后|第[一二三四1-4]张|上一张", text):
             return [{"ambiguous": True}]
     recent = [r for r in candidates if candidates[-1]["ts"]-r["ts"] <= 180][-4:]
