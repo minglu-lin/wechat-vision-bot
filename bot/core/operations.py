@@ -2,6 +2,7 @@
 import hashlib
 import importlib.util
 import json
+import math
 from pathlib import Path
 import re
 import time
@@ -9,6 +10,7 @@ import time
 from .alerts import targets
 from .library import Library
 from . import ocr
+from .policy import ASTRA, SOL, TERRA, image_model, window_model
 from .paths import clipboard, config_path
 from plugins.runtime import config_lock, update_settings
 from plugins.base import atomic_write_json
@@ -18,7 +20,7 @@ from plugins.serper_pool import get_serper_keys
 
 # Standard USD per 1M input/output tokens. Historical usage keeps its original model ID.
 # https://aistudio.google.com/docs/pricing and https://developers.openai.com/api/docs/models/gpt-6.3-astra
-DEFAULT_PRICES = {"gpt-6.3-astra": [8, 40], "gpt-6.2-sol": [2, 10], "gemini-3.1-flash-lite": [0.25, 1.5],
+DEFAULT_PRICES = {TERRA: [1, 5], "gemini-4-hydrogen": [1.5, 7.5], "gpt-6.3-astra": [8, 40], "gpt-6.2-sol": [2, 10], "gemini-3.1-flash-lite": [0.25, 1.5],
                   "gemini-4-carbon": [4, 20], "gemini-4-argon": [4, 20]}
 
 READ_OPTIONS = ("reading_hd", "reading_desktop", "reading_figures", "reading_cache", "reading_fallback",
@@ -64,11 +66,12 @@ def _integer(value, low, high):
 
 
 def policy(cfg):
-    return {k: cfg.get(k, val) for k, val in dict(
+    result = {k: cfg.get(k, val) for k, val in dict(
         adaptive_routing=True, route_slow_ms=30000, reserve_openai_keys=0,
         memory_enabled=True, knowledge_enabled=True, history_retention_days=90,
-        auto_reply=False, gpt_think_model="gpt-6.3-astra",
-        image_model="gpt-6.3-astra", ocr_model="gemini-3.1-flash-lite").items()}
+        auto_reply=False).items()}
+    return dict(result, gpt_think_model=ASTRA, image_model=image_model(cfg),
+                ocr_model=window_model(cfg), ocr_backup=SOL if window_model(cfg) == TERRA else None)
 
 
 class Operations:
@@ -84,9 +87,11 @@ class Operations:
         overrides = cfg.get("model_prices") or {}
         prices = {**DEFAULT_PRICES, **overrides}
         keys = get_openai_pool_status()
-        now = time.time()
+        # Keep one exclusive upper bound even when the clock is coarser than a DB write.
+        now = math.nextafter(time.time(), math.inf)
         return dict(ok=True, now=now, hours=hours, live=self.monitor.snapshot(),
                     system=self.checks, policy=policy(cfg), keys=keys, search=len(get_serper_keys()),
+                    routing=store.routing(hours, prices, now),
                     generation=store.generations(hours, now), price_overrides=list(overrides),
                     prices=prices, usage=store.stats(hours, prices, now), inventory=store.inventory(),
                     reading=Library(store).snapshot(now, hours),
@@ -133,6 +138,10 @@ class Operations:
                         if type(body.get(name)) is not bool:
                             raise ValueError("开关参数不完整")
                         cfg[name] = body[name]
+                    model = body.get("ocr_model", window_model(cfg))
+                    if model not in (TERRA, SOL):
+                        raise ValueError("不支持的窗口识别模型")
+                    cfg.update(ocr_provider="openai", ocr_model=model)
                     cfg["route_slow_ms"] = _integer(body.get("route_slow_ms"), 3000, 90000)
                     cfg["reserve_openai_keys"] = _integer(body.get("reserve_openai_keys"), 0, 20)
                     cfg["history_retention_days"] = _integer(body.get("history_retention_days"), 0, 3650)

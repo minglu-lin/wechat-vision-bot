@@ -149,7 +149,7 @@ class HighResolution(unittest.TestCase):
         self.model = partial(inference.request_model, lambda: {}, lambda *_: None)
         with patch.object(inference, "get_active_openai_keys", return_value=["fake"]), \
                 patch.object(inference.monitor, "store", self.store), \
-                patch("urllib.request.urlopen", side_effect=[io.BytesIO(json.dumps(x).encode()) for x in (first, second)]) as api:
+                patch("core.metrics.open_model", side_effect=[io.BytesIO(json.dumps(x).encode()) for x in (first, second)]) as api:
             self.run_image()
         self.assertEqual(api.call_count, 2)
         req = api.call_args.args[0]

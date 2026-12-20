@@ -13,10 +13,10 @@ The [router](bot/bot_daemon.py) selects a model for each task based on key avail
 
 | Task | Routing | Configuration |
 |---|---|---|
-| Screen OCR | Gemini `gemini-3.1-flash-lite`, with `gemini-4-hydrogen` as a fallback | `ocr_provider`, `ocr_model` |
+| Window OCR | Use `gpt-6.1-terra` first. Sol reviews errors and conflicting fields. The panel also offers Sol alone. Each frame has a shared 60 s budget and at most 3 HTTP attempts. | `ocr_model` |
 | Chat, image understanding and reasoning | When an OpenAI key is available, `gpt-6.3-astra` handles routine tasks at low effort and complex tasks at medium effort | `gpt_think_model` |
 | Image verification | GPT-6.2 Sol reviews unclear images, numeric discrepancies or failed reads after the initial GPT-6.3 Astra pass. | `reading_fallback` |
-| Explicit requests and failover | Users can request `gemini-4-carbon` or `gemini-4-hydrogen`. If OpenAI is unavailable, the router tries Carbon or switches to Hydrogen during Carbon cooldown. Some errors trigger `kimi-for-coding-highspeed` | `gemini_api_key`, `kimi_api_key` |
+| Failover | Only OpenAI can receive inference requests. Ordinary turns can move to Sol under load. Deep and visual tasks start on Astra. Retired model commands receive a local notice. | `adaptive_routing` |
 | Image generation and editing | Use the latest generated image for the same sender and conversation for up to one hour. Explicit resends reuse the PNG. | image_model |
 
 The generation panel separates provider results, outgoing thumbnail confirmation and text replies. Local confirmation cannot establish receipt by another device. Token estimates use standard prices unless overridden and exclude image tool charges and cache discounts.
@@ -96,10 +96,16 @@ chmod 600 ~/wechat_bot/config.json
 nano ~/wechat_bot/config.json
 ```
 
-1. Replace `admin_password` and set `focus_chat`, `admin_users`, `bot_names` and `system_prompt`. If `auto_switch_private` is enabled, an empty admin list allows every private sender.
-2. Set `gemini_api_key` for screen OCR and `openai_api_key` for chat and images. Use a separate `kimi_api_key` for Kimi failover. Both Gemini and Kimi can fall back to the legacy `api_key` field, so prefer provider-specific fields.
+1. Replace `admin_password` and set `focus_chat`, `admin_users`, `bot_names` and `system_prompt`. If `auto_switch_private` is enabled, an empty admin list disables private replies.
+2. Set `openai_api_key` or configure the ordered pool below. A distinct `OPENAI_API_KEY` environment value is a final candidate and stays out of the configuration file. Remove obsolete provider environment variables.
 3. For multiple OpenAI keys, list them in priority order under `openai_api_keys`. Entries can be strings or objects with `key`, `label` and `reset_day`. Start with an empty single-key field to avoid prepending an old key. The [pool](bot/plugins/openai_pool.py) writes the primary key and reset state back to the file. Rate limits cause a short cooldown. Exhausted keys become eligible at midnight UTC+8 on their monthly reset day.
 4. Set `serper_api_key` or `serper_api_keys` for search and `amap_api_key` for maps. The template disables `box_sync_sensitive`. Keep real credentials, chat databases, screenshots and logs out of Git.
+
+### OpenAI-only migration
+
+Back up the running version, database and settings, then stop the bot at an idle point. Run `python3 -B scripts/migrate_openai.py /path/to/config.json` to preview field names, then repeat with `--apply`. The migration preserves independent integration settings and price overrides. Do not restore the original credentials when rolling back. Select Sol alone from Models and Usage to disable Terra, or pause replies if the destination is unclear. Only the official OpenAI endpoints accept model traffic. The bot will not follow model redirects.
+
+Each frame is counted once. HTTP attempts include key changes and model reviews. The panel separates total frame success, successful request P95, blocked routes, actual legacy calls and estimated charges. Historical rows retain their original model and have no inferred key IDs. The observation target requires at least 24 hours and 200 frames, 99% frame success, P95 at most six seconds and zero legacy calls. Check sender and mention accuracy separately.
 
 #### Conversation checks and retention
 

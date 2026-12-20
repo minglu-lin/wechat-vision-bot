@@ -21,7 +21,8 @@ import secrets
 import base64
 import io
 import time
-from core.metrics import category, monitor
+from core.policy import ASTRA, CHAT, RESPONSES, image_model
+from core.metrics import retrying, category, monitor
 from . import generation as jobs
 from .runtime import session, private_dir, current_task, remaining_timeout
 from PIL import Image
@@ -118,15 +119,6 @@ def _get_config():
     return settings()
 
 
-def _resolve_openai_responses_url(cfg: dict) -> str:
-    base_url = (cfg.get("openai_base_url") or "https://api.openai.com/v1/chat/completions").strip()
-    if base_url.endswith("/responses"):
-        return base_url
-    if "/chat/completions" in base_url:
-        return base_url.replace("/chat/completions", "/responses")
-    return base_url.rstrip("/") + "/responses"
-
-
 def _encode_ref_image_b64(ref_path: str, max_side: int = 1536) -> str:
     with Image.open(ref_path) as im:
         im = im.convert("RGB")
@@ -144,11 +136,6 @@ def _check_image(payload, stage):
     data = payload.get("data") or []
     if data and (data[0].get("b64_json") or data[0].get("url")):
         return
-    candidates = payload.get("candidates") or []
-    if candidates:
-        for part in candidates[0].get("content", {}).get("parts", []):
-            if (part.get("inlineData") or {}).get("data"):
-                return
     raise ValueError("Missing generated image")
 
 
@@ -301,7 +288,7 @@ class GenerateImagePlugin(BasePlugin):
     def execute(self, prompt: str = "", aspect_ratio: str = "1:1", use_ref_image: bool = False,
                 ref_image_path: str = None, **kwargs) -> dict:
         cfg = _get_config()
-        model = (cfg.get("image_model") or "gpt-6.3-astra").strip()
+        model = image_model(cfg)
         p = prompt.strip() if isinstance(prompt, str) else ""
         target = (current_task() or {}).get("target", {})
         text = (current_task() or {}).get("image_query") or re.sub(r"^@\S+\s+", "", target.get("content") or "").strip() or p
@@ -356,49 +343,33 @@ class GenerateImagePlugin(BasePlugin):
     def _generate(job, cfg, prompt, ratio, ref):
         from .openai_pool import get_active_openai_keys, handle_openai_http_error
         model = job["model"]
-        openai_first = model.lower().startswith(("gpt-", "chatgpt-", "o1", "o3", "o4"))
-        gemini_key = cfg.get("api_key") or cfg.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY", "")
-        keys = list(dict.fromkeys(get_active_openai_keys()))
-        routes = [("openai", model if openai_first else "gpt-6.3-astra", key) for key in keys]
-        if gemini_key.startswith(("AQ.", "AIza")):
-            fallback = [("gemini", m, gemini_key) for m in dict.fromkeys(
-                ["gemini-3-pro-image", "gemini-2.5-flash-image"] if openai_first else [model, "gemini-3-pro-image"])]
-            routes = routes + fallback if openai_first else fallback + routes
-
-        for provider, name, key in routes:
-            if name.startswith("gpt-image-") and ref:
-                name = "gpt-6.3-astra"
+        if cfg.get("openai_base_url", CHAT) != CHAT:
+            monitor.blocked()
+            raise ValueError("Unapproved image endpoint")
+        if model.startswith("gpt-image-") and ref:
+            model = ASTRA
+        reason = ""
+        for key in get_active_openai_keys(model=model):
             remaining_timeout(1)
-            jobs.update(job, attempts=job["attempts"]+1, model=name)
+            jobs.update(job, attempts=job["attempts"]+1, model=model)
             try:
-                if provider == "openai":
-                    url = _resolve_openai_responses_url(cfg)
-                    if name.startswith("gpt-image-"):
-                        raw = _generate_via_openai_images_api(key, url, name, prompt, aspect_ratio=ratio, timeout=60)
+                with retrying(reason):
+                    if model.startswith("gpt-image-"):
+                        raw = _generate_via_openai_images_api(key, RESPONSES, model, prompt, aspect_ratio=ratio, timeout=60)
                     else:
-                        raw = _generate_via_openai_responses(key, url, name, prompt, aspect_ratio=ratio,
+                        raw = _generate_via_openai_responses(key, RESPONSES, model, prompt, aspect_ratio=ratio,
                                                              ref_b64=ref, timeout=65)
-                else:
-                    parts = [{"text": prompt}]
-                    if ref:
-                        parts.append({"inlineData": {"mimeType": "image/png", "data": ref}})
-                    req = urllib.request.Request(
-                        f"https://generativelanguage.googleapis.com/v1beta/models/{name}:generateContent",
-                        data=json.dumps({"contents": [{"parts": parts}]}).encode(),
-                        headers={"Content-Type": "application/json", "x-goog-api-key": key})
-                    res = monitor.request(req, remaining_timeout(40), name, "image", validate=_check_image)
-                    raw = next((base64.b64decode(part["inlineData"]["data"])
-                                for part in res["candidates"][0]["content"]["parts"] if "inlineData" in part), None)
                 if not raw:
                     raise ValueError("missing image")
                 return raw
             except urllib.error.HTTPError as exc:
-                # Only an explicit refusal before generation permits another billable attempt.
-                if provider == "openai":
-                    handle_openai_http_error(key, exc.code, exc.read(8192).decode("utf8", "ignore"))
                 if exc.code not in (401, 402, 403, 429):
                     raise
+                reason = handle_openai_http_error(key, exc.code, getattr(exc, "model_body", ""), model=model,
+                                                  retry_after=(exc.headers or {}).get("Retry-After"))
                 jobs.update(job, reason=category(exc))
+                if reason == "shared_limit":
+                    break
         return None
 
     @staticmethod
@@ -563,7 +534,7 @@ class SearchImagePlugin(BasePlugin):
                                 }
                     except Exception:
                         continue
-        except Exception as e:
+        except Exception:
             pass
 
         return {"error": f"未能检索或下载到与‘{kw}’相关的有效图片"}

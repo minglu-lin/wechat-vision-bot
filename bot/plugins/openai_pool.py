@@ -7,8 +7,7 @@ OpenAI / GPT API Key Pool Manager with Monthly Auto-Reset
 - Hard quota exhaustion pauses a key until its configured reset day.
 - Authentication and permission errors get a separate, temporary quarantine.
   and seamlessly fails over to the next active key.
-- Distinguishes hard quota exhaustion from transient RPM/TPM rate limits
-  (which only trigger a short 60s in-memory cooldown and immediate failover).
+- Separates key authentication, model permissions and shared RPM/TPM limits.
 - Automatically re-activates exhausted keys once `now >= exhausted_until`.
 """
 
@@ -18,6 +17,7 @@ import json
 import os
 from .base import atomic_write_json
 from .runtime import config_lock
+from core.policy import ASTRA, SOL, TERRA, google_key
 from core.paths import config_path as get_config_path
 import threading
 import time
@@ -37,9 +37,6 @@ def mask_openai_key(k: str) -> str:
     if len(k) <= 12:
         return "***"
     return "id:" + _key_id(k)
-
-
-
 
 
 def compute_next_reset_dt(reset_day: int, now_dt: datetime = None) -> datetime:
@@ -79,7 +76,7 @@ def _normalize_entries_unlocked(cfg: dict) -> tuple:
         for idx, item in enumerate(raw_list):
             if isinstance(item, str):
                 k = item.strip()
-                if len(k) < 10 or k in seen:
+                if len(k) < 10 or google_key(k) or k in seen:
                     changed = True
                     continue
                 seen.add(k)
@@ -95,7 +92,7 @@ def _normalize_entries_unlocked(cfg: dict) -> tuple:
                 changed = True
             elif isinstance(item, dict):
                 k = str(item.get("key") or "").strip()
-                if len(k) < 10 or k in seen:
+                if len(k) < 10 or google_key(k) or k in seen:
                     changed = True
                     continue
                 seen.add(k)
@@ -110,7 +107,7 @@ def _normalize_entries_unlocked(cfg: dict) -> tuple:
                 })
 
     legacy_key = str(cfg.get("openai_api_key") or cfg.get("gpt_api_key") or "").strip()
-    if len(legacy_key) >= 10 and legacy_key not in seen:
+    if len(legacy_key) >= 10 and not google_key(legacy_key) and legacy_key not in seen:
         entries.insert(0, {
             "key": legacy_key,
             "label": "key1-reset30",
@@ -139,7 +136,7 @@ def _refresh_and_sync_unlocked(cfg: dict, now_ts: float = None) -> tuple:
             e["exhausted_until_str"] = ""
             e["exhausted_at"] = ""
             e["exhausted_reason"] = ""
-            revived.append(f"{e['label']}({mask_openai_key(e['key'])})")
+            revived.append(mask_openai_key(e["key"]))
             changed = True
 
     active = [e["key"] for e in entries if float(e.get("exhausted_until") or 0) <= now_ts]
@@ -153,7 +150,19 @@ def _refresh_and_sync_unlocked(cfg: dict, now_ts: float = None) -> tuple:
     return entries, changed, revived
 
 
-def get_active_openai_keys(now_ts: float = None) -> list:
+def _sources(entries):
+    env = os.environ.get("OPENAI_API_KEY", "").strip()
+    if len(env) >= 10 and not google_key(env) and all(e["key"] != env for e in entries):
+        return entries + [dict(key=env, reset_day=27, source="env")]
+    return entries
+
+
+def _until(kid, model):
+    return max(_temp_cooldowns.get(kid, 0), _temp_cooldowns.get((kid, model), 0),
+               _temp_cooldowns.get(("*", model), 0))
+
+
+def get_active_openai_keys(now_ts: float = None, *, model=None) -> list:
     """Return ordered list of currently usable OpenAI API keys (auto-reviving keys past their reset day)."""
     if now_ts is None:
         now_ts = time.time()
@@ -182,19 +191,9 @@ def get_active_openai_keys(now_ts: float = None) -> list:
             if _temp_cooldowns[kid] <= now_ts:
                 del _temp_cooldowns[kid]
 
-        for e in entries:
-            eu = float(e.get("exhausted_until") or 0)
-            if eu > now_ts:
-                continue
-            kid = _key_id(e["key"])
-            if _temp_cooldowns.get(kid, 0) > now_ts:
-                continue
-            keys.append(e["key"])
-
-        env_k = os.environ.get("OPENAI_API_KEY", "").strip()
-        if (len(env_k) >= 10 and env_k not in {e["key"] for e in entries}
-                and _temp_cooldowns.get(_key_id(env_k), 0) <= now_ts):
-            keys.append(env_k)
+        for e in _sources(entries):
+            if max(float(e.get("exhausted_until") or 0), _until(_key_id(e["key"]), model)) <= now_ts:
+                keys.append(e["key"])
 
     for r in revived_msg:
         print(f"[OpenAIPool] 🔄 Key 已到达月度刷新日，自动恢复可用: {r}", flush=True)
@@ -210,7 +209,7 @@ def classify_openai_http_error(http_code: int, err_body: str = "") -> str:
     body = str(err_body or "").lower()
     if http_code == 401:
         return "authentication"
-    if http_code == 403:
+    if http_code == 403 or (http_code == 404 and code == "model_not_found"):
         return "permission"
     if http_code not in (402, 429):
         return "other"
@@ -268,10 +267,23 @@ def mark_openai_key_temp_cooldown(api_key: str, seconds: int = 60):
         _temp_cooldowns[_key_id(api_key)] = time.time() + max(5, int(seconds))
 
 
-def handle_openai_http_error(api_key: str, http_code: int, err_body: str = "") -> str:
+def handle_openai_http_error(api_key, http_code, err_body="", *, model=None, retry_after=None):
     kind = classify_openai_http_error(http_code, err_body)
     if kind == "quota_exhausted":
-        mark_openai_key_exhausted(api_key, reason=f"HTTP {http_code} quota_exhausted")
+        if not mark_openai_key_exhausted(api_key, reason=f"HTTP {http_code} quota_exhausted"):
+            reset = compute_next_reset_dt(27)
+            mark_openai_key_temp_cooldown(api_key, reset.timestamp()-time.time())
+    elif kind in ("permission", "rate_limited") and model:
+        # A 429 without an explicit key scope can be organization/project wide.
+        shared = kind == "rate_limited" and "per api key" not in err_body.lower()
+        delay = 300 if kind == "permission" else 60
+        if str(retry_after).isdigit():
+            delay = min(86400, max(5, int(retry_after)))
+        with _lock:
+            scope = ("*" if shared else _key_id(api_key), model)
+            _temp_cooldowns[scope] = max(_temp_cooldowns.get(scope, 0), time.time()+delay)
+        if shared:
+            kind = "shared_limit"
     elif kind in ("rate_limited", "authentication", "permission", "billing_error"):
         mark_openai_key_temp_cooldown(api_key, seconds=60 if kind == "rate_limited" else 300)
     print(f"[OpenAIPool] {_key_id(api_key)} HTTP {http_code} {kind}", flush=True)
@@ -291,10 +303,12 @@ def get_openai_pool_status(now_ts: float = None) -> dict:
 
         items = []
         active_cnt = 0
-        for idx, e in enumerate(entries):
+        for idx, e in enumerate(_sources(entries)):
             eu = float(e.get("exhausted_until") or 0)
             kid = _key_id(e["key"])
-            tc = _temp_cooldowns.get(kid, 0)
+            blocked = {model: _until(kid, model) for model in (TERRA, SOL, ASTRA)
+                       if _until(kid, model) > now_ts}
+            tc = min(blocked.values()) if len(blocked) == 3 else _temp_cooldowns.get(kid, 0)
             if eu > now_ts:
                 st = "exhausted"
             elif tc > now_ts:
@@ -304,7 +318,7 @@ def get_openai_pool_status(now_ts: float = None) -> dict:
                 active_cnt += 1
             items.append({
                 "index": idx + 1,
-                "id": kid,
+                "id": kid, "source": e.get("source", "config"), "blocked": blocked,
                 "label": f"Key {idx+1}",
                 "resume": max(eu,tc) if st != "active" else None,
                 "masked": mask_openai_key(e["key"]),
@@ -314,7 +328,9 @@ def get_openai_pool_status(now_ts: float = None) -> dict:
                 "exhausted_until_str": e.get("exhausted_until_str", ""),
                 "exhausted_reason": "quota" if st == "exhausted" else "",
             })
-        return {"total": len(items), "active_count": active_cnt, "keys": items}
+        counts = {model: sum(e["status"] == "active" and model not in e["blocked"] for e in items)
+                  for model in (TERRA, SOL, ASTRA)}
+        return {"total": len(items), "active_count": active_cnt, "keys": items, "by_model": counts}
 
 def manage_openai_key(action, body):
     path = get_config_path()
@@ -325,9 +341,9 @@ def manage_openai_key(action, body):
         if action == "add":
             key = str(body.get("key") or "").strip()
             day = int(body.get("reset_day", 27))
-            if not 16 <= len(key) <= 512 or any(not 33 <= ord(c) <= 126 for c in key) or not 1 <= day <= 31:
+            if google_key(key) or not 16 <= len(key) <= 512 or any(not 33 <= ord(c) <= 126 for c in key) or not 1 <= day <= 31:
                 raise ValueError("请检查密钥格式与重置日")
-            if any(e["key"] == key for e in entries):
+            if key == os.environ.get("OPENAI_API_KEY", "").strip() or any(e["key"] == key for e in entries):
                 raise ValueError("此密钥已在池中")
             entries.append(dict(key=key, reset_day=day, label=f"key{len(entries)+1}"))
         elif action == "select":

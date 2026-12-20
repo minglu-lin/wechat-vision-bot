@@ -36,7 +36,8 @@ from core.inference import request_model
 from core.vision import ScanRetry, recognize
 from core.paths import base_dir, config_path, received_dir
 from core.attachments import parse_file_content
-from core.metrics import monitor
+from core.metrics import monitor, failure_reason, retrying
+from core.policy import ASTRA, SOL, retired_command, window_model
 from core import articles, pictures
 from core.articles import urls as extract_urls
 from core.library import Library
@@ -89,9 +90,6 @@ _png_cache = {
 _SESSION_SECRET = os.urandom(32)
 _login_lock = threading.Lock()
 _login_failures = {}  # client_ip -> list[float]
-_carbon_fail_streak = 0
-_carbon_cooldown_until = 0.0
-_openai_cooldown_until = 0.0
 recent_logs = []
 last_send_ts = 0.0
 import difflib
@@ -1502,8 +1500,15 @@ def recover_wechat_ui_state():
         log_msg(f"微信 UI 自愈重置异常: {e}")
 
 
+def reply_available():
+    return bool(get_active_openai_keys(model=ASTRA) or get_active_openai_keys(model=SOL))
+
+
 def send_verified(data, mime):
     with monitor.phase("send", "图片" if mime == "image/png" else "文字") as outcome:
+        if not reply_available():
+            outcome["error"] = "no_key"
+            return False, "no_key"
         ok, reason = deliver(data, mime, capture_screen_pil, load_config, x11_click, display, xtest, X, XK)
         if not ok:
             outcome["error"] = reason
@@ -1710,39 +1715,22 @@ def call_routed_llm(provider: str, model_name: str, messages: list, tools: list 
 
 
 class TaskModelRouter:
-    """
-    智能多模型分流路由引擎
-    1. Gemini 3.1 Flash Lite (gemini-3.1-flash-lite): X11 微信窗口后台截屏视觉 OCR 感知、消息边界与多模态元素精准提取（自动降级备选 Gemini 4 Hydrogen）
-    2. OpenAI GPT-6.3 Astra (gpt-6.3-astra): 统一主力问答、常规多模态看图 (effort=low)、深度思考/编程数理推理 (effort=medium) 以及 AI 生图/垫图改图
-    3. Gemini 4 Carbon (gemini-4-carbon): 显式指定与 OpenAI 异常/冷却期一级容灾兜底通道
-    4. Gemini 4 Hydrogen (gemini-4-hydrogen): 高速显式指定与二级容灾降级通道
-    5. Kimi (kimi-for-coding-highspeed): 充裕额度三级备用容灾通道
-    """
-
+    """Keep deep, visual and tool work on Astra. Only divert ordinary turns on congestion."""
     DEEP_REASONING_PATTERNS = [
         r'(?:写一段?|编写|实现|手写|设计)(?:个|一个)?(?:代码|程序|脚本|算法|函数|类|模块)',
         r'(?:代码|程序|算法)(?:重构|优化|调试|排查|分析|实现)',
         r'(?:leetcode|动态规划|二叉树|红黑树|快速排序|递归|贪心|图论)',
         r'(?:数学证明|公式推导|求导|微积分|拉格朗日|矩阵|线性代数|特征值|傅里叶|偏微分)',
         r'(?:深度思考|深度分析|底层原理|架构设计|形式化验证|博弈论|深度解读|底层逻辑|推演)',
-        r'(?:gpt|6\.2\s*astra|astra模型|6\.1\s*sol|sol模型)',
-    ]
-
-    MULTIMODAL_IMAGE_PATTERNS = [
-        r'(?:看下?|看一看|识别|分析|提取|读|读一读|读下?|解释|说明)(?:这张?|这个?|上面这个?|附件)?(?:图|照片|图片|截图)',
-        r'(?:图里|照片里|截图里|图片里)(?:写了什么|有什么|是啥|报错|文字|内容|排名|数据|表格|信息)',
-        r'(?:能读|读这个|看这个|查这个|解析这个).*(?:图|照片|图片)',
-        r'(?:gemini[-\s]*4?[-\s]*hydro(?:gen)?|4[-\s]*hydro(?:gen)?)',
+        r'(?:gpt|6\.3\s*astra|astra模型|6\.2\s*sol|sol模型)',
     ]
 
     @classmethod
     def route(cls, content: str, quote_info: dict = None, image_info: dict = None, file_info: dict = None, card_info: dict = None) -> dict:
         c = (content or "").strip().lower()
         cfg = load_config()
-        gpt_think_model = cfg.get("gpt_think_model", "gpt-6.3-astra")
-        available = get_active_openai_keys()
-        has_openai_key = bool(available)
-
+        if retired_command(strip_bot_mentions(c)):
+            return dict(provider="disabled", model="", reason="指定模型已停用")
         has_img = bool(image_info and image_info.get("has_image"))
         has_code_file = False
         if file_info and file_info.get("file_name"):
@@ -1750,86 +1738,24 @@ class TaskModelRouter:
             if f_ext in [".py", ".ts", ".js", ".go", ".rs", ".cpp", ".c", ".java", ".sql"]:
                 has_code_file = True
 
-        # 1. 当用户显式点名要求使用 Gemini 4 Hydrogen (Hydro) 时分流至 gemini-4-hydrogen；常规读图/看图交由下方主力多模态模型 (gpt-6.3-astra) 精读并联动工具！
-        if re.search(r'(?:gemini[-\s]*4?[-\s]*hydro(?:gen)?|4[-\s]*hydro(?:gen)?|(?<![a-z])hydro(?:gen)?\s*模型|(?:用|切|换|走|指定)\s*hydro(?:gen)?(?![a-z]))', c):
-            log_msg("【模型分流路由】用户显式指定 -> 分流至 Gemini 4 Hydrogen")
-            return {
-                "provider": "gemini",
-                "model": "gemini-4-hydrogen",
-                "reason": "显式指定 (Gemini 4 Hydrogen)",
-                "reasoning_effort": None,
-            }
-
-        # 显式指定 Gemini 4 Carbon
-        if re.search(r'(?:gemini[-\s]*4|(?:用|切|换|走|指定|gemini|4)[-\s]*carbon(?![a-z])|(?<![a-z])carbon\s*模型)', c):
-            log_msg("【模型分流路由】用户显式指定 -> 分流至 Gemini 4 Carbon")
-            return {
-                "provider": "gemini",
-                "model": "gemini-4-carbon",
-                "reason": "显式指定 (Gemini 4 Carbon)",
-                "reasoning_effort": None,
-            }
-
-        openai_available = has_openai_key and (time.time() >= _openai_cooldown_until)
-
-        # 2. 深度思考：复杂编程/算法/数学证明/深度推理/复杂代码分析 -> 采用 GPT-6.3 Astra (effort=medium)
-        if openai_available and ((has_code_file and any(kw in c for kw in ["debug", "排查", "报错", "重构", "优化", "实现", "分析", "为什么", "bug"])) or any(re.search(p, c) for p in cls.DEEP_REASONING_PATTERNS)):
-            log_msg(f"【模型分流路由】深度思考/高难度编程/数理逻辑推理 -> 分流至 OpenAI {gpt_think_model} (effort=medium)")
-            return {
-                "provider": "openai",
-                "model": gpt_think_model,
-                "reason": f"深度思考与逻辑推理 ({gpt_think_model})",
-                "reasoning_effort": "medium",
-            }
-
-        # 3. 主力日常问答与常规多模态图文理解 -> 统一采用 OpenAI GPT-6.3 Astra (effort=low)
-        if (openai_available and not has_img and not file_info and cfg.get("adaptive_routing", True)
-                and (cfg.get("gemini_api_key") or cfg.get("api_key")) and time.time() >= _carbon_cooldown_until
-                and "gpt" not in c and "openai" not in c and monitor.store):
+        deep = (has_code_file and any(kw in c for kw in ("debug", "排查", "报错", "重构", "优化", "实现", "分析", "为什么", "bug")))
+        deep = deep or any(re.search(p, c) for p in cls.DEEP_REASONING_PATTERNS)
+        if (not deep and not has_img and not file_info and not card_info and cfg.get("adaptive_routing", True)
+                and "openai" not in c and monitor.store):
             try:
-                slow = monitor.store.congested(gpt_think_model, cfg.get("route_slow_ms", 30000))
-                reserve = len(available) <= cfg.get("reserve_openai_keys", 0)
-                if slow or reserve:
-                    return dict(provider="gemini", model="gemini-4-carbon", reasoning_effort=None,
+                slow = monitor.store.congested(ASTRA, cfg.get("route_slow_ms", 30000))
+                reserve = len(get_active_openai_keys(model=ASTRA)) <= cfg.get("reserve_openai_keys", 0)
+                if (slow or reserve) and get_active_openai_keys(model=SOL):
+                    return dict(provider="openai", model=SOL, reasoning_effort="low",
                                 reason="普通任务分流 · " + ("响应缓慢" if slow else "保留可用密钥"))
             except sqlite3.Error:
-                pass
-        if openai_available:
-            tag_mode = "多模态图文+工具联动" if has_img else "主力日常问答"
-            log_msg(f"【模型分流路由】{tag_mode} -> 分流至 OpenAI {gpt_think_model} (effort=low)")
-            return {
-                "provider": "openai",
-                "model": gpt_think_model,
-                "reason": f"{tag_mode} ({gpt_think_model})",
-                "reasoning_effort": "low",
-            }
-
-        # 4. OpenAI 不可用或处于冷却期 -> 自动平滑降级至 Gemini 4 Carbon / Hydrogen
-        if time.time() < _carbon_cooldown_until:
-            log_msg("【模型分流路由】OpenAI 冷却中且 Gemini 4 Carbon 熔断冷却 -> 自动平滑切至 Gemini 4 Hydrogen")
-            return {
-                "provider": "gemini",
-                "model": "gemini-4-hydrogen",
-                "reason": "OpenAI/Carbon 冷却期降级 (Gemini 4 Hydrogen)",
-                "reasoning_effort": None,
-            }
-
-        log_msg("【模型分流路由】OpenAI 不可用或冷却中 -> 容灾分流至 Gemini 4 Carbon")
-        return {
-            "provider": "gemini",
-            "model": "gemini-4-carbon",
-            "reason": "OpenAI 不可用容灾兜底 (Gemini 4 Carbon)",
-            "reasoning_effort": None,
-        }
+                log_msg("拥堵统计不可用，保持主路由")
+        return dict(provider="openai", model=ASTRA, reasoning_effort="medium" if deep else "low",
+                    reason="深度推理" if deep else "图文理解" if has_img else "常规对话")
 
 
 def call_llm_chat(messages, tools=None, timeout=75, override_model=None):
-    model = override_model or "gemini-4-carbon"
-    provider = "kimi" if "kimi" in model.lower() else "gemini"
-    return call_routed_llm(provider, model, messages, tools=tools, timeout=timeout)
-
-
-call_kimi_chat = call_llm_chat
+    return call_routed_llm("openai", override_model or ASTRA, messages, tools=tools, timeout=timeout)
 
 
 def parse_recent_messages_with_vision(chat_img, bot_names, last_replied_user="", session_active=False, chat_box=None, is_private_chat=False):
@@ -2190,7 +2116,7 @@ def _strip_cot_and_tool_blocks(text: str) -> str:
         return ""
     text = re.sub(r'<think>[\s\S]*?</think>', '', text, flags=re.IGNORECASE)
     text = re.sub(r'<tool_call>[\s\S]*?</tool_call>', '', text, flags=re.IGNORECASE)
-    # Strip Gemini [~fn_name(...)~] pseudo-tool call blocks
+    # Strip legacy [~fn_name(...)~] pseudo-tool call blocks
     text = re.sub(r'\[~\s*[a-zA-Z_][a-zA-Z0-9_]*\s*\([\s\S]*?\)\s*~\]', '', text)
     if any(k in text for k in ["Execute search", "Use tools", "Let's search", "Let's call", "tool_calls", "web_search("]):
         m_cot = re.search(r'(?:Execute search|Use tools|Let\'s search|Let\'s call)[\s\S]*?[）\)]\s*(?=[\u4e00-\u9fa5])', text)
@@ -2555,7 +2481,7 @@ def _attach_sources(sender, content, quote_info, file_info):
 def _complete_turn(sender, content, image_info, system_instruction, user_query, provider,
                    target_model, tools, route_reason, route_effort, visual_parts=None):
     def _build_user_payload(text_q, cur_provider):
-        if visual_parts and cur_provider in ("gemini", "openai", "gpt"):
+        if visual_parts and cur_provider in ("openai", "gpt"):
             return [{"type": "text", "text": text_q}, *visual_parts]
         return text_q
 
@@ -2564,7 +2490,7 @@ def _complete_turn(sender, content, image_info, system_instruction, user_query, 
         {"role": "user", "content": _build_user_payload(user_query, provider)},
     ]
 
-    global _carbon_fail_streak, _carbon_cooldown_until, _openai_cooldown_until
+    fallback_reason = ""
     final_reply = ""
     collected_tool_outputs = []
     tool_rounds_used = 0
@@ -2576,14 +2502,13 @@ def _complete_turn(sender, content, image_info, system_instruction, user_query, 
             # 支持最多 2 轮渐进式工具调用（如 第1轮 web_search -> 第2轮 read_webpage 深读表格 -> 第3轮总结输出）
             active_tools = tools if (tools and tool_rounds_used < 2 and loop_idx < 2) else None
             log_msg(f"模型调用 [服务商={provider}, 模型={target_model}, 策略={route_reason}] 第 {loop_idx+1} 轮 (tools={'开' if active_tools else '关-强制总结'})...")
-            req_timeout = 45 if provider in ("openai", "gpt") else (38 if target_model == "gemini-4-carbon" else 35)
+            req_timeout = 45
             monitor.route = {"provider": provider, "model": target_model, "effort": route_effort, "reason": str(route_reason or "")[:100]}
-            with monitor.phase("model", target_model):
+            with monitor.phase("model", target_model), retrying(fallback_reason):
                 res = call_routed_llm(provider, target_model, messages, tools=active_tools, timeout=req_timeout, reasoning_effort=route_effort)
                 if not res.get("choices") or not res["choices"][0].get("message"):
                     raise ValueError("Empty model response")
-            if target_model == "gemini-4-carbon":
-                _carbon_fail_streak = 0
+            fallback_reason = ""
             choice = res["choices"][0]
             msg = choice["message"]
 
@@ -2638,7 +2563,7 @@ def _complete_turn(sender, content, image_info, system_instruction, user_query, 
                 continue
 
             content_text = (msg.get("content") or "").strip()
-            # 拦截模型在无 tools 模式下吐出的纯文本伪工具指令（如 Gemini 的 [~web_search(queries=[...])~]），代为执行真实检索后再生成总结
+            # 拦截模型在无 tools 模式下吐出的纯文本伪工具指令（如 [~web_search(queries=[...])~]），代为执行真实检索后再生成总结
             pseudo_queries = _extract_pseudo_web_search_queries(content_text)
             if pseudo_queries and plugin_manager and not pseudo_search_executed and loop_idx < 3:
                 pseudo_search_executed = True
@@ -2676,127 +2601,25 @@ def _complete_turn(sender, content, image_info, system_instruction, user_query, 
                     elif is_high_risk:
                         final_reply = "此会话未获得临时分享授权或服务暂不可用，未生成分享链接。"
                 break
-            # 如果 OpenAI (gpt-6.3-astra) 返回空内容，自动切换 Gemini 4 Carbon 兜底
-            if provider in ("openai", "gpt"):
-                log_msg(f"OpenAI ({target_model}) 返回空内容，自动切换备用 Gemini 4 Carbon 直接生成回答...")
-                provider = "gemini"
-                target_model = "gemini-4-carbon"
-                route_reason = "OpenAI 空返回容灾切换至 Gemini 4 Carbon"
-                route_effort = None
-                fallback_query = user_query
-                if collected_tool_outputs:
-                    fallback_query += "\n\n【系统已为你检索到的实时参考资料】：\n" + "\n".join(collected_tool_outputs)
-                    tools = None
-                messages = [
-                    {"role": "system", "content": system_instruction},
-                    {"role": "user", "content": _build_user_payload(fallback_query, provider)},
-                ]
-                continue
-            # 如果 Gemini 4 Carbon 返回空内容，自动切换 Gemini 4 Hydrogen 兜底
-            elif target_model == "gemini-4-carbon":
-                log_msg("Gemini 4 Carbon 返回空内容，自动切换备用 Gemini 4 Hydrogen 直接生成回答...")
-                target_model = "gemini-4-hydrogen"
-                route_reason = "Carbon 空返回容灾降级"
-                fallback_query = user_query
-                if collected_tool_outputs:
-                    fallback_query += "\n\n【系统已为你检索到的实时参考资料】：\n" + "\n".join(collected_tool_outputs)
-                    tools = None
-                messages = [
-                    {"role": "system", "content": system_instruction},
-                    {"role": "user", "content": _build_user_payload(fallback_query, provider)},
-                ]
-                continue
-            # 如果 Kimi 返回空内容，自动切 Gemini 4 Hydrogen 兜底
-            elif provider == "kimi":
-                log_msg("Kimi 返回空内容，自动切换备用 Gemini 4 Hydrogen 直接生成回答...")
-                provider = "gemini"
-                target_model = "gemini-4-hydrogen"
-                route_reason = "Kimi 空返回容灾降级"
-                fallback_query = user_query
-                if collected_tool_outputs:
-                    fallback_query += "\n\n【系统已为你检索到的实时参考资料】：\n" + "\n".join(collected_tool_outputs)
-                    tools = None
-                messages = [
-                    {"role": "system", "content": system_instruction},
-                    {"role": "user", "content": _build_user_payload(fallback_query, provider)},
-                ]
-                continue
-        except Exception as e:
-            log_msg(f"模型 [{provider}/{target_model}] 请求异常 (第 {loop_idx+1} 轮): {e}")
-            # 容灾自动分流降级：如果 OpenAI (gpt-6.3-astra) 异常，记录短时 429 冷却并无缝切换至 Gemini 4 Carbon
-            if provider in ("openai", "gpt"):
-                if any(code_s in str(e) for code_s in ("429", "401", "402", "403", "无可用 Key")) and not get_active_openai_keys():
-                    _openai_cooldown_until = time.time() + 90
-                log_msg(f"OpenAI ({target_model}) 异常，重置上下文并切换至 Gemini 4 Carbon 继续重试...")
-                provider = "gemini"
-                target_model = "gemini-4-carbon"
-                route_reason = "OpenAI 异常容灾切换至 Gemini 4 Carbon"
-                route_effort = None
-                fallback_query = user_query
-                if collected_tool_outputs:
-                    fallback_query += "\n\n【系统已为你检索到的实时参考资料】：\n" + "\n".join(collected_tool_outputs)
-                    tools = None
-                messages = [
-                    {"role": "system", "content": system_instruction},
-                    {"role": "user", "content": _build_user_payload(fallback_query, provider)},
-                ]
-                continue
-            # 如果 Gemini 4 Carbon 异常，记录连续失败熔断并降级至 Gemini 4 Hydrogen
-            elif target_model == "gemini-4-carbon":
-                _carbon_fail_streak += 1
-                if _carbon_fail_streak >= 2:
-                    _carbon_cooldown_until = time.time() + 600
-                    log_msg(f"⚠️ Gemini 4 Carbon 连续失败 {_carbon_fail_streak} 次，触发 10 分钟熔断冷却保护！")
-                log_msg("Gemini 4 Carbon 异常，重置上下文并降级至 Gemini 4 Hydrogen 继续重试...")
-                target_model = "gemini-4-hydrogen"
-                route_reason = "Carbon 异常容灾降级"
-                fallback_query = user_query
-                if collected_tool_outputs:
-                    fallback_query += "\n\n【系统已为你检索到的实时参考资料】：\n" + "\n".join(collected_tool_outputs)
-                    tools = None
-                messages = [
-                    {"role": "system", "content": system_instruction},
-                    {"role": "user", "content": _build_user_payload(fallback_query, provider)},
-                ]
-                continue
-            # 如果 Gemini 4 Hydrogen 发生异常，尝试切换 Kimi 兜底
-            elif provider == "gemini":
-                log_msg("Gemini 服务异常，尝试切换备用 Kimi 进行快速容灾重试...")
-                provider = "kimi"
-                target_model = "kimi-for-coding-highspeed"
-                route_reason = "Gemini 异常容灾降级至 Kimi"
-                fallback_query = user_query
-                if collected_tool_outputs:
-                    fallback_query += "\n\n【系统已为你检索到的实时参考资料】：\n" + "\n".join(collected_tool_outputs)
-                tools = None
-                messages = [
-                    {"role": "system", "content": system_instruction},
-                    {"role": "user", "content": _build_user_payload(fallback_query, provider)},
-                ]
-                continue
-            # 如果 Kimi 超时或出错，无缝切换 Gemini 4 Hydrogen 兜底
-            elif provider == "kimi":
-                log_msg("Kimi 服务调用异常，重置干净上下文并自动切换备用 Gemini 4 Hydrogen 进行快速容灾重试...")
-                provider = "gemini"
-                target_model = "gemini-4-hydrogen"
-                route_reason = "Kimi 异常容灾降级"
-                fallback_query = user_query
-                if collected_tool_outputs:
-                    fallback_query += "\n\n【系统已为你检索到的实时参考资料】：\n" + "\n".join(collected_tool_outputs)
-                    tools = None
-                messages = [
-                    {"role": "system", "content": system_instruction},
-                    {"role": "user", "content": _build_user_payload(fallback_query, provider)},
-                ]
-                continue
-            break
+            raise ValueError("Empty reply")
+        except Exception as exc:
+            fallback_reason = failure_reason(exc)
+            log_msg(f"对话模型 {target_model} 失败 {fallback_reason}")
+            if target_model != ASTRA or expired() or (current_task() or {}).get("image_job"):
+                break
+            target_model = SOL
+            route_reason = "Astra 异常转 Sol · "+fallback_reason
+            # Retain the messages and completed tool results, including visual input.
 
     return final_reply
 
 
-def generate_reply_with_search(sender, content, cfg, recent_history=None, quote_info=None, image_info=None, file_info=None, card_info=None, force_provider=None):
+def generate_reply_with_search(sender, content, cfg, recent_history=None, quote_info=None, image_info=None, file_info=None, card_info=None):
     # 0. Fast-Path Direct Execution (0 Token, <100ms ultra-low latency)
     question = strip_bot_mentions(content)
+    if retired_command(question):
+        monitor.blocked()
+        return "指定的模型已停用，请去掉模型指令后重试。"
     if current_task():
         current_task()["image_query"] = question
     if (plugin_manager and not file_info and not card_info and image_jobs.direct(question)
@@ -2847,17 +2670,6 @@ def generate_reply_with_search(sender, content, cfg, recent_history=None, quote_
     target_model = route_info["model"]
     route_reason = route_info["reason"]
     route_effort = route_info.get("reasoning_effort")
-    if force_provider == "gemini":
-        if provider in ("kimi", "openai", "gpt"):
-            provider = "gemini"
-            target_model = "gemini-4-carbon"
-            route_reason = "重试切换 Gemini 4 Carbon 兜底"
-            route_effort = None
-        elif target_model == "gemini-4-carbon":
-            target_model = "gemini-4-hydrogen"
-            route_reason = "重试降级至 Gemini 4 Hydrogen 快速响应"
-            route_effort = None
-
     plugin_tools = plugin_manager.get_openai_tools() if plugin_manager else []
     tools = plugin_tools
 
@@ -2916,12 +2728,6 @@ def generate_reply_with_search(sender, content, cfg, recent_history=None, quote_
             if isinstance(chart_res, dict) and chart_res.get("image_sent_to_wechat") is True:
                 log_msg(f"【前置数据制图引擎】成功渲染并发送 {chart_res.get('name')} ({chart_res.get('symbol')}) 走势图！")
                 image_info = None
-                if target_model == "gemini-4-hydrogen" and "显式指定" not in str(route_reason) and force_provider != "gemini":
-                    rerouted = TaskModelRouter.route(content, quote_info=quote_info, image_info=None, file_info=file_info, card_info=card_info)
-                    provider = rerouted["provider"]
-                    target_model = rerouted["model"]
-                    route_reason = rerouted["reason"]
-                    route_effort = rerouted.get("reasoning_effort")
                 if chart_res.get("type") == "financial_comparison_chart":
                     user_query += (
                         f"\n\n【系统已通过本机真实数据脚本将多标的同图对标走势图直接绘制并发送到了微信群聊窗口中】（已按区间中位数 0% 线性对标轴自然对齐，避免首日锚定拉扯；顶部卡片与下方数据同时保留真实期初至期末累计涨跌幅，零AI生图，数据100%真实）：\n"
@@ -3111,11 +2917,10 @@ def safe_generate_and_reply(target, cfg, recent_history, prefix_sender=False, pr
                 answer = generate_reply_with_search(
                     sender, content, cfg, recent_history=recent_history,
                     quote_info=target.get("quote"), image_info=target.get("image"),
-                    file_info=target.get("file"), card_info=target.get("card"),
-                    force_provider="gemini" if attempt else None)
+                    file_info=target.get("file"), card_info=target.get("card"))
             except Exception as err:
                 log_msg(f"生成异常 {type(err).__name__}")
-            if answer or current_task()["actions"]:
+            if answer or current_task()["actions"] or current_task().get("model_attempted"):
                 break
         job = current_task().get("image_job")
         if job:
@@ -3374,10 +3179,10 @@ def _recognize_frame(key, *args, **kwargs):
                 return []
         elif not cfg.get("focus_chat") or key != "group:" + cfg["focus_chat"]:
             return []
-        with monitor.phase("ocr", cfg.get("ocr_model", "gemini-3.1-flash-lite")):
+        with monitor.phase("ocr", window_model(cfg)):
             result = parse_recent_messages_with_vision(*args, **kwargs)
-        if expired():
-            raise TimeoutError("OCR deadline exceeded")
+            if expired():
+                raise TimeoutError("OCR deadline exceeded")
         return result
 
 
@@ -4003,7 +3808,10 @@ def monitor_loop():
                     blocked_checks = 0
                     select_chat(verified_key)
                     state = session()
-                    if (operations and not inflight and not pending_scan and not reply_task_queue
+                    available = reply_available()
+                    if not available:
+                        reply_task_queue.clear()
+                    if (available and operations and not inflight and not pending_scan and not reply_task_queue
                             and time.monotonic() >= next_alert):
                         next_alert = time.monotonic()+12
                         if operations.alerts.deliver(verified_key, time.time()):
@@ -4052,6 +3860,12 @@ def monitor_loop():
                                 diff.paste(0, mask=anim_mask)
                             mean_diff = ImageStat.Stat(diff).mean[0]
                             if force_rescan or (mean_diff > 1.2 and (time.time() - last_check_reply_ts > 1.8)):
+                                if pending_scan is None and scan_retry.stale(verified_key, cur_crop.tobytes(), time.monotonic()):
+                                    prev_crop = cur_crop
+                                    scan_retry.clear()
+                                    force_rescan = False
+                                    log_msg("失败画面已过期，等待新消息")
+                                    continue
                                 if pending_scan is None and scan_retry.waiting(verified_key, cur_crop.tobytes(), time.monotonic()):
                                     time.sleep(.5)
                                     continue
@@ -4110,7 +3924,7 @@ def monitor_loop():
                                         anim_mask = None
                                     prev_crop = new_crop
 
-                                    if reply_candidates:
+                                    if reply_candidates and available:
                                         if is_in_private_chat:
                                             # 1对1私聊中，同一次读取仅回复最新的一条指令/问题，其余历史气泡仅静默标记已读，绝不并发入队
                                             last = reply_candidates[-1]

@@ -5,6 +5,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 import json
 import os
+import secrets
 import threading
 import time
 
@@ -71,7 +72,7 @@ def chat(key):
 
 @contextmanager
 def reply_task(key, target, budget=165):
-    token = _task.set({"target": target, "actions": {}, "deadline": target.get("queued_at", time.monotonic()) + budget})
+    token = _task.set({"id": secrets.token_hex(6), "target": target, "actions": {}, "deadline": target.get("queued_at", time.monotonic()) + budget})
     try:
         with chat(key):
             yield

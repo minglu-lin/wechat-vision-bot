@@ -55,7 +55,7 @@ class Workflows(unittest.TestCase):
         m = Monitor()
         m.store = self.store
         with patch("core.inference.monitor", m), patch.object(bot, "load_config", return_value=self.settings), \
-                patch("urllib.request.urlopen") as api:
+                patch("core.metrics.open_model") as api:
             for payload, tools, role in [
                 ({"choices": [{"message": {"content": " "}}]}, None, "model"),
                 ({"output": []}, [{"type": "function", "function": {"name": "demo"}}], "model"),
@@ -95,7 +95,7 @@ class Workflows(unittest.TestCase):
     def test_usage_cutoff_is_consistent_across_dashboard_tables(self):
         with self.store.db() as db:
             for t in (6399, 6400, 9999, 10001):
-                db.execute("INSERT INTO api_usage VALUES(?,?,?,?,?,?,?,?)", (t, "sample", "model", 1, 0, 5, 1, "format"))
+                db.execute("INSERT INTO api_usage(ts,model,stage,elapsed,ok,input,output,category) VALUES(?,?,?,?,?,?,?,?)", (t, "sample", "model", 1, 0, 5, 1, "format"))
         with patch("time.time", return_value=10000):
             data = self.store.stats(1, {})
         self.assertEqual(data["models"][0]["calls"], 2)
@@ -109,11 +109,11 @@ class Workflows(unittest.TestCase):
         from plugins import image_tools
         m = Monitor()
         m.store = self.store
-        with patch.object(image_tools, "monitor", m), patch("urllib.request.urlopen") as api:
+        with patch.object(image_tools, "monitor", m), patch("core.metrics.open_model") as api:
             api.return_value = io.BytesIO(b'{"output":[{"type":"message"}]}')
             with self.assertRaises(ValueError):
-                image_tools._generate_via_openai_responses("example", "https://example.invalid/v1/responses",
-                                                            "sample", "test")
+                image_tools._generate_via_openai_responses("example", "https://api.openai.com/v1/responses",
+                                                            "gpt-6.3-astra", "test")
         self.assertEqual(self.store.stats(1, {})["errors"], [dict(category="format", n=1)])
 
     def test_ocr_cooldown_applies_only_to_unchanged_failed_crop(self):
@@ -217,7 +217,7 @@ class Workflows(unittest.TestCase):
         self.store.preference("group:Team", "Alice", "group context only")
         with chat("group:Team"), patch.object(bot.monitor, "store", self.store), \
              patch.object(bot, "load_config", return_value=self.settings), \
-             patch("urllib.request.urlopen") as api, \
+             patch("core.metrics.open_model") as api, \
              patch.object(bot.plugin_manager, "match_fast_path", return_value=(False, None)), \
              patch.object(bot, "log_msg"):
             api.return_value = io.BytesIO(json.dumps(dict(
@@ -240,14 +240,14 @@ class Workflows(unittest.TestCase):
              patch.object(bot, "get_active_openai_keys", return_value=["one"]), patch.object(bot, "log_msg"):
             self.assertEqual(bot.TaskModelRouter.route("hi")["provider"], "openai")
             cfg["reserve_openai_keys"] = 1
-            self.assertEqual(bot.TaskModelRouter.route("hi")["provider"], "gemini")
+            self.assertEqual(bot.TaskModelRouter.route("hi")["model"], "gpt-6.2-sol")
             cfg["reserve_openai_keys"] = 0
             for i in range(3):
                 self.store.usage("gpt-6.3-astra", "model", 36000, True, {})
-            self.assertEqual(bot.TaskModelRouter.route("hi")["provider"], "gemini")
+            self.assertEqual(bot.TaskModelRouter.route("hi")["model"], "gpt-6.2-sol")
             self.assertEqual(bot.TaskModelRouter.route("编写代码")["reasoning_effort"], "medium")
             self.assertEqual(bot.TaskModelRouter.route("用 GPT 回答")["provider"], "openai")
-            self.assertEqual(bot.TaskModelRouter.route("用 Hydrogen")["model"], "gemini-4-hydrogen")
+            self.assertEqual(bot.TaskModelRouter.route("用 Hydrogen")["provider"], "disabled")
             cfg["adaptive_routing"] = False
             self.assertEqual(bot.TaskModelRouter.route("hi")["provider"], "openai")
 

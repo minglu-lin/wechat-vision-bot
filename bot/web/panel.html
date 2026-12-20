@@ -26,13 +26,27 @@ section{display:none;gap:18px;min-width:0}section.active{display:grid}article,.s
 <article><div class="head"><h2>部署检查</h2><button data-op="check">重新自检</button></div><div class="row" id="checks"></div><p class="note" id="checktime"></p></article>
 </section>
 <section id="models">
-<article><div class="head"><h2>调用与用量</h2><span id="cost"></span></div><div id="modeltable"></div><div id="failures" class="row"></div><p class="note">统计模型接口的每次请求，包含重试、截图识别与生图。单价为美元 / 百万 Token。费用按当前单价和完整用量估算，均价只计入可计价请求。未计缓存折扣、长上下文阶梯、图片生成工具等额外费用，不代表实际账单。</p></article>
+<article>
+<div class="head"><h2>微信窗口识别</h2><span id="routehealth"></span></div>
+<div id="scanroute" class="row"></div>
+<div class="stats" id="scanstats"></div>
+<p id="scancost" class="note"></p>
+<p class="note" id="observation"></p>
+<div id="scanoutcomes"></div>
+<details><summary>最近 12 帧 · 复核与耗时</summary><div id="scanframes"></div></details>
+</article>
+<article><div class="head"><h2>调用与用量</h2><span id="cost"></span></div><div id="modeltable"></div>
+<details><summary>按密钥和任务查看用量</summary><div id="breakdown"></div></details>
+<details><summary>最近 12 次请求 · 模型、密钥与重试</summary><div id="requestlog"></div></details><div id="failures" class="row"></div><p class="note">统计模型接口的每次请求，包含重试、截图识别与生图。单价为美元 / 百万 Token。费用按当前单价和完整用量估算，均价只计入可计价请求。未计缓存折扣、长上下文阶梯、图片生成工具等额外费用，不代表实际账单。</p></article>
 <div class="grid"><article><div class="head"><h2>路由与数据保留</h2></div>
 <form id="policy" class="fields">
+<label class="wide">窗口识别方案<select name="ocr_model">
+<option value="gpt-6.1-terra">Terra 首读，Sol 复核</option>
+<option value="gpt-6.2-sol">仅使用 Sol</option></select></label>
 <label class="check wide"><input type="checkbox" name="adaptive_routing">智能分流普通对话</label>
 <label>慢请求阈值（秒）<input name="seconds" type="number" min="3" max="90" required></label>
-<label>为复杂任务保留的可用密钥数<input type="number" name="reserve_openai_keys" min="0" max="20" required></label>
-<div class="note wide">五分钟内最近五次中，至少三次失败或超时，或可用密钥数降至保留值时，普通问题可转交 Gemini。深度推理和看图优先保留 GPT。</div>
+<label>普通对话分流阈值（可用密钥数）<input type="number" name="reserve_openai_keys" min="0" max="20" required></label>
+<div class="note wide">近 5 分钟最近 5 次 Astra 对话中，至少 3 次失败或响应慢，或可用密钥数降至保留值时，普通问题可转交 Sol。深度推理和看图优先使用 Astra。每帧识别最多 3 次请求，共享 60 秒。</div>
 <label class="check"><input type="checkbox" name="memory_enabled">个人偏好和主题摘要</label>
 <label class="check"><input type="checkbox" name="knowledge_enabled">按会话和用户索引附件</label>
 <label class="wide">新聊天记录保留天数（0 关闭自动清理）<input name="history_retention_days" type="number" min="0" max="3650" required></label>
@@ -120,7 +134,7 @@ let current=null,policyDirty=false,loading=false,busy=false,refreshPending=false
 $('policy').oninput=()=>{policyDirty=true};
 function toast(message,bad=false){clearTimeout(toastTimer);txt('toast',message);$('toast').className=bad?'bad':'ok';$('toast').hidden=false;toastTimer=setTimeout(()=>$('toast').hidden=true,4200)}
 const tag=(s,k='')=>'<span class="tag '+k+'">'+esc(s)+'</span>';
-const label={capture:'桌面采集',session:'会话校验',ocr:'截图识别',model:'模型推理',send:'客户端确认',image:'图片生成',visual:'图片识别',sections:'长文分段',armed:'等待触发',pending:'待匹配会话',confirmed:'已确认',uncertain:'结果未知',expired:'已过期',cancelled:'已取消',sending:'提交中',ok:'正常',running:'处理中',idle:'暂无样本',failed:'失败',stalled:'停滞',paused:'已暂停',file:'文件索引',summary:'主题摘要',preference:'偏好',exhausted:'额度用尽',temp_cooldown:'冷却中',active:'可用',rate_or_quota:'限流或额度',authentication:'认证失败',permission:'权限受限',billing:'账务异常',timeout:'超时',format:'响应格式',provider:'服务端异常',transport:'网络异常',request:'请求错误',target:'会话不匹配',no_window:'未发现窗口',clipboard:'剪贴板异常',unconfirmed:'未确认',draft:'已有草稿','target changed':'目标改变','desktop unavailable':'桌面不可用','paste unconfirmed':'粘贴未确认'};
+const label={capture:'桌面采集',session:'会话校验',ocr:'截图识别',model:'模型推理',send:'客户端确认',image:'图片生成',visual:'图片识别',sections:'长文分段',armed:'等待触发',pending:'待匹配会话',confirmed:'已确认',uncertain:'结果未知',expired:'已过期',cancelled:'已取消',sending:'提交中',ok:'正常',running:'处理中',idle:'暂无样本',failed:'失败',stalled:'停滞',paused:'已暂停',file:'文件索引',summary:'主题摘要',preference:'偏好',exhausted:'额度用尽',temp_cooldown:'冷却中',active:'可用',rate_or_quota:'限流或额度',no_key:'无可用密钥',quota_exhausted:'额度耗尽',rate_limited:'限流',shared_limit:'共享限流',billing_error:'账务异常',authentication:'认证失败',permission:'权限受限',billing:'账务异常',timeout:'超时',format:'响应格式',provider:'服务端异常',transport:'网络异常',request:'请求错误',target:'会话不匹配',no_window:'未发现窗口',clipboard:'剪贴板异常',unconfirmed:'未确认',draft:'已有草稿','target changed':'目标改变','desktop unavailable':'桌面不可用','paste unconfirmed':'粘贴未确认'};
 const status=s=>tag(label[s]||s,['ok','confirmed','active'].includes(s)?'ok':['failed','stalled','uncertain','exhausted'].includes(s)?'bad':['pending','temp_cooldown'].includes(s)?'warn':['running','armed'].includes(s)?'blue':'');
 const empty=s=>'<div class="empty">'+esc(s)+'</div>';
 function table(id,head,rows,msg='所选时段暂无记录'){
@@ -232,6 +246,29 @@ function generationPanel(g){
  table('generation_requests',['请求时间','模型','耗时','接口结果'],g.requests.map(r=>[at(r.ts),esc(r.model),ms(r.elapsed),r.ok?tag('成功','ok'):tag(reasons[r.category]||label[r.category]||r.category||'失败','bad')]),'暂无生图接口请求');
  table('generation_table',['时间','方式','模型','生成','图片发送','文字回复','请求 / 发送次数','原因'],g.recent.map(r=>[at(r.ts),esc(modes[r.mode]||r.mode),esc(r.model||'—'),stage(r.generation),stage(r.delivery),stage(r.reply),r.attempts+' / '+r.send_attempts,esc([r.reason,r.reply_reason].filter(Boolean).map(k=>reasons[k]||k).join(' · ')||'—')]),'所选时间段暂无生图任务');
 }
+function routingPanel(d,usd){
+ const r=d.routing,o=r.observation,p=d.policy,keys=d.keys.by_model;
+ const names={...label,shared_limit:'共享限流',rate_limited:'限流',quota_exhausted:'额度耗尽',no_key:'无可用密钥',section:'分段摘要',internal:'内部异常',conflict:'数字冲突',unclear:'图像不清',sections:'文章分段',visual:'图片精读',image:'生图',billing_error:'账务异常'};
+ const name=k=>esc(names[k]||k||'—'), rate=x=>x.frames?pct(+(x.success*100/x.frames).toFixed(2)):'—';
+ const available=(keys[p.ocr_model]||keys[p.ocr_backup]||0)>0;
+ const warn=!d.keys.active_count?'密钥池不可用，已停止自动发送':!(keys['gpt-6.3-astra']||keys['gpt-6.2-sol'])?'对话模型均不可用，已停止自动发送':!available?'窗口识别无可用密钥':o.gemini?'出现旧模型请求':d.live.metrics_errors?'统计写入异常':'';
+ if(warn){$('online').className='tag dot bad';txt('online',warn)}
+ html('routehealth',warn?tag(warn,'bad'):tag('仅 OpenAI','ok'));
+ const route=[p.ocr_model,p.ocr_backup].filter(Boolean);
+ html('scanroute',route.map((v,i)=>tag((i?'复核 ':'首读 ')+v+' · '+keys[v]+' 把可用',keys[v]?'blue':'bad')).join(' '));
+ const stats=[['识别帧数',num(r.frames),'成功 '+r.success+' 帧'],['按帧成功率',rate(r),'复核 '+r.reviews+' 帧'],
+ ['成功请求 P95',r.p95==null?'—':ms(r.p95),'窗口请求 '+num(r.requests)+' 次'],['Gemini 实际请求',num(r.gemini),'已拦截旧路由 '+r.blocked+' 次']];
+ html('scanstats',stats.map(([k,v,sub])=>'<div class="stat"><small>'+k+'</small><strong>'+v+'</strong><small>'+sub+'</small></div>').join(''));
+ const billed=r.breakdown.filter(x=>x.stage==='ocr'&&x.cost!=null);
+ const total=billed.reduce((s,x)=>s+x.cost,0), known=billed.reduce((s,x)=>s+x.known,0);
+ txt('scancost','窗口 Token 费用估算 '+usd(known?total:null)+' · 已计价 '+known+' / '+r.requests+' 次 · 每次均价 '+usd(known?total/known:null));
+ const met=o.success>=o.frames*.99&&o.p95!=null&&o.p95<=6000&&!o.gemini&&!d.live.metrics_errors;
+ txt('observation','上线观察 · '+at(o.start)+' 起，'+duration(Math.max(0,Math.floor(d.now-o.start)))+'，'+o.frames+' 帧，成功率 '+rate(o)+'，P95 '+(o.p95==null?'—':ms(o.p95))+'，Gemini 请求 '+o.gemini+' 次。'+(o.ready?(met?'达到统计目标。':'未达到统计目标。'):'待满 24 小时且累计 200 帧。')+'目标为成功率 ≥99%、成功请求 P95 ≤6 秒。上方指标按所选时间段统计，仅含上线后的数据。');
+ table('scanoutcomes',['最终模型','复核原因','识别结果','帧数'],r.outcomes.map(x=>[esc(x.model||'未请求'),name(x.reason),x.error?name(x.error):tag('成功','ok'),x.n]),'等待第一帧识别');
+ table('scanframes',['时间','任务 ID','最终模型','请求数','复核原因','耗时','结果'],r.recent.map(x=>[at(x.ts),esc(x.task_id),esc(x.model||'未请求'),x.attempts,name(x.reason),ms(x.elapsed),x.error?name(x.error):tag('成功','ok')]));
+ table('breakdown',['密钥 ID','模型','环节','成功 / 请求','平均耗时','用量完整','估算美元'],r.breakdown.map(x=>[esc(x.key_id||'—'),esc(x.model),name(x.stage),x.success+' / '+x.n,ms(x.ms),x.known+' / '+x.n,usd(x.cost)]));
+ table('requestlog',['时间','提供方','模型','密钥 ID','任务 ID','重试原因','结果'],d.usage.recent.map(x=>[at(x.ts),esc(x.provider||'—'),esc(x.model),esc(x.key_id||'—'),esc(x.task_id||'—'),name(x.retry),x.ok?tag('成功','ok'):name(x.category)]));
+}
 function render(d){
  if(d.generation)generationPanel(d.generation);
  readingPanel(d);
@@ -259,15 +296,16 @@ function render(d){
  txt('checktime','最近检查 '+at(d.system.checked)+' · 版本 '+(d.system.release?.slice(0,8)||'未记录')+' · 统计写入失败 '+d.live.metrics_errors+' 次');
  const priced=rows.reduce((a,r)=>a+(r.cost==null?0:r.known),0);
  const usd=v=>v==null?'—':'$'+v.toFixed(6);
+ routingPanel(d,usd);
  txt('cost','Token 估算 '+cost+' · 已计价 '+priced+' / '+n+' 次');
  table('modeltable',['模型','请求','成功率','平均耗时','输入 / 输出 Token','单价 · 入 / 出','用量完整','费用 · 入 / 出','平均每次','估算美元'],rows.map(r=>[esc(r.model),r.calls,pct(+(r.success*100/r.calls).toFixed(1)),ms(r.latency),num(r.input)+' / '+num(r.output),d.prices[r.model]?.map(num).join(' / ')||'待配置',r.known+' / '+r.calls,r.cost==null?'—':usd(r.cost_in)+' / '+usd(r.cost_out),usd(r.average),usd(r.cost)]));
  html('failures',d.usage.errors.map(r=>tag((label[r.category]||r.category)+' × '+r.n,'bad')).join(' '));
  html('modelslist',[...new Set([d.policy.gpt_think_model,d.policy.image_model,d.policy.ocr_model,...Object.keys(d.prices),...rows.map(r=>r.model)])].map(m=>'<option value="'+esc(m)+'"></option>').join(''));
  table('pricetable',['模型','输入','输出','来源'],Object.entries(d.prices).map(([k,v])=>[esc(k),num(v[0]),num(v[1]),d.price_overrides?.includes(k)?'自定义':'标准']),'暂未配置计费单价');
  if(!policyDirty){const form=$('policy').elements; for(const k of ['adaptive_routing','memory_enabled','knowledge_enabled'])form[k].checked=d.policy[k];
- form.seconds.value=d.policy.route_slow_ms/1000;form.reserve_openai_keys.value=d.policy.reserve_openai_keys;form.history_retention_days.value=d.policy.history_retention_days}
+ form.ocr_model.value=d.policy.ocr_model;form.seconds.value=d.policy.route_slow_ms/1000;form.reserve_openai_keys.value=d.policy.reserve_openai_keys;form.history_retention_days.value=d.policy.history_retention_days}
  txt('keytotal','可用 '+d.keys.active_count+' / '+d.keys.total);
- table('keytable',['密钥标识','状态','每月重置','预计恢复','优先级'],d.keys.keys.map(k=>[esc(k.masked),status(k.status),k.reset_day+' 日',at(k.resume),k.is_primary?tag('首选','blue'):k.status==='active'?btn('select',k.id,'设为首选'):'—']),'密钥池为空');
+ table('keytable',['密钥 ID','来源','状态','模型限制 · 恢复时间','每月重置','预计恢复','优先级'],d.keys.keys.map(k=>[esc(k.id),k.source==='env'?'环境变量':'配置文件',status(k.status),Object.entries(k.blocked).map(([m,t])=>esc(m)+' · '+at(t)).join('<br>')||'—',k.reset_day+' 日',at(k.resume),k.is_primary?tag('首选','blue'):k.status==='active'&&k.source!=='env'?btn('select',k.id,'设为首选'):'—']),'密钥池为空');
  table('librarytable',['会话','用户','类型','名称','字符数','更新','管理'],d.inventory.map(r=>[chat(r.chat),esc(r.sender),tag(label[r.kind]),'<div class="break">'+esc(r.title)+'</div>',num(r.size),at(r.ts),btn('forget',r.id,'删除','class="danger" data-ts="'+r.ts+'"')]),'还没有个人记忆或文件索引');
  const old=$('targets').value,options=d.targets.map(v=>'<option value="'+esc(v)+'">'+chat(v)+'</option>').join('');
  if($('targets').dataset.signature!==options){html('targets',options);$('targets').dataset.signature=options;if(d.targets.includes(old))$('targets').value=old}

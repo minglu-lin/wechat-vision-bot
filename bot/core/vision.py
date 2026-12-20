@@ -8,6 +8,8 @@ import re
 import time
 
 from .pictures import usable
+from .metrics import failure_reason, retrying, window_attempt
+from .policy import TERRA, SOL, window_model
 
 
 class ScanRetry:
@@ -17,16 +19,26 @@ class ScanRetry:
 
     def clear(self):
         self.frame = None
-        self.delay = self.until = 0
+        self.delay = self.until = self.since = 0
 
     def failed(self, key, crop, now):
         frame = key, crop
+        if frame != self.frame:
+            self.since = now
         self.delay = min(60, 2*self.delay) if frame == self.frame else 5
         self.frame = frame
         self.until = now + self.delay
 
+    def stale(self, key, crop, now):
+        return (key, crop) == self.frame and now-self.since >= 165
+
     def waiting(self, key, crop, now):
         return now < self.until and (key, crop) == self.frame
+
+
+def valid_box(box):
+    return (isinstance(box, list) and len(box) == 4 and all(type(n) in (int, float) and 0 <= n <= 1000 for n in box)
+            and box[0] < box[2] and box[1] < box[3])
 
 
 def decode_messages(text):
@@ -50,8 +62,23 @@ def decode_messages(text):
                 or any(row.get(k) is not None and not isinstance(row[k], dict)
                        for k in ("quote", "article_card", "file_attachment", "referenced_image"))):
             raise ValueError("Invalid OCR message")
+        for flag in ("is_incoming", "is_mentioned", "is_top_clipped", "is_followup"):
+            if flag in row and type(row[flag]) is not bool:
+                raise ValueError("Invalid message flag")
+        if row.get("is_top_clipped"):
+            continue
+        sender = row.get("sender", "").strip()
+        if sender in ("", "未知", "未知用户", "未知群友", "群友"):
+            raise ValueError("Missing sender")
+        if "is_incoming" in row and row["is_incoming"] == (sender.lower() == "bot"):
+            raise ValueError("Conflicting direction")
+        if not row.get("is_incoming", True) and (row.get("is_mentioned") or row.get("is_followup")):
+            raise ValueError("Outgoing invocation")
         for field in ("article_card", "referenced_image", "file_attachment", "quote"):
             obj = row.get(field) or {}
+            box = obj.get("box_2d")
+            if box and not valid_box(box):
+                raise ValueError("Invalid message box")
             for name in ("title", "source", "url", "file_name", "quoted_sender", "quoted_content", "image_type", "ocr_and_detail"):
                 if name in obj and not isinstance(obj[name], str):
                     obj[name] = ""
@@ -185,48 +212,31 @@ def recognize(load_config, log_msg, call_routed_llm, is_explicit_bot_invocation,
             ],
         }
     ]
-    res = None
-    last_v_err = None
-    cfg = load_config()
-    ocr_provider = cfg.get("ocr_provider", "gemini")
-    ocr_model = cfg.get("ocr_model", "gemini-3.1-flash-lite")
-
-    if ocr_provider in ("openai", "gpt"):
-        vision_models = [
-            ("openai", ocr_model, "low"),
-            ("gemini", "gemini-3.1-flash-lite", None),
-            ("gemini", "gemini-4-hydrogen", "low"),
-        ]
-    else:
-        vision_models = [
-            ("gemini", ocr_model, None),
-            ("gemini", "gemini-4-hydrogen", "low"),
-        ]
-
-    for v_attempt, (v_provider, v_model, v_effort) in enumerate(vision_models):
+    primary = window_model(load_config())
+    models = (TERRA, SOL) if primary == TERRA else (SOL,)
+    reason = ""
+    for model in models:
+        window_attempt(reason)
         try:
-            v_timeout = 30 if v_provider in ("openai", "gpt") else (22 if v_model == "gemini-4-hydrogen" else 15)
-            v_temp = None if (v_provider in ("openai", "gpt") and any(v_model.lower().startswith(p) for p in ["gpt-6", "o1", "o3", "o4"])) else 0.1
-            v_format = {"type": "json_object"} if v_provider in ("openai", "gpt") else None
-            res = call_routed_llm(
-                v_provider,
-                v_model,
-                messages,
-                timeout=v_timeout,
-                temperature=v_temp,
-                reasoning_effort=v_effort,
-                response_format=v_format,
-            )
+            with retrying(reason):
+                res = call_routed_llm("openai", model, messages, timeout=28, temperature=None,
+                                      reasoning_effort="low", response_format={"type": "json_object"})
+            msgs = decode_messages(res["choices"][0]["message"].get("content"))
+            for row in msgs:
+                explicit = is_explicit_bot_invocation(row["content"])
+                if not is_private_chat and row.get("is_incoming", True) and (
+                        explicit != row.get("is_mentioned", explicit)):
+                    raise ValueError("Conflicting mention")
+                if (explicit or row.get("is_mentioned") or row.get("is_followup") or is_private_chat) and (
+                        "is_incoming" not in row or "is_mentioned" not in row):
+                    raise ValueError("Incomplete recipient")
             break
-        except Exception as ve:
-            last_v_err = ve
-            log_msg(f"视觉读图请求异常 [{v_provider}/{v_model}] (第 {v_attempt+1}/{len(vision_models)} 次): {ve}")
-            if v_attempt < len(vision_models) - 1:
-                time.sleep(0.4)
-    if res is None:
-        raise last_v_err
+        except Exception as exc:
+            reason = failure_reason(exc)
+            log_msg(f"窗口识别失败 [{model}] {reason}")
+            if model == SOL:
+                raise
 
-    msgs = decode_messages(res["choices"][0]["message"].get("content"))
     for m in msgs:
         art_card = m.get("article_card") or {}
         ref_img = m.get("referenced_image")
@@ -241,8 +251,7 @@ def recognize(load_config, log_msg, call_routed_llm, is_explicit_bot_invocation,
                 if name.startswith("_") or name in ("local_path", "batch", "ambiguous"):
                     obj.pop(name)
             box = obj.get("box_2d")
-            if not (isinstance(box, list) and len(box) == 4 and all(type(n) in (int, float) and 0 <= n <= 1000 for n in box)
-                    and box[0] < box[2] and box[1] < box[3]):
+            if not valid_box(box):
                 obj.pop("box_2d", None)
             elif chat_box and field in ("article_card", "referenced_image"):
                 cw, ch = chat_img.size

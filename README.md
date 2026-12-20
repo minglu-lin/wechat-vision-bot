@@ -13,13 +13,13 @@
 
 | 任务 | 模型与行为 | 配置字段 |
 |---|---|---|
-| 屏幕识别 | Gemini `gemini-3.1-flash-lite`，失败时可重试 `gemini-4-hydrogen` | `ocr_provider`、`ocr_model` |
+| 微信窗口识别 | 首读 gpt-6.1-terra，校验失败或模型不可用时由 gpt-6.2-sol 复核。每帧共享 60 秒、最多 3 次 HTTP 请求，可在面板切为仅 Sol | `ocr_model` |
 | 日常对话、看图、复杂推理 | 有可用 OpenAI 密钥时优先用 `gpt-6.3-astra`。日常任务用 low，复杂任务用 medium | `gpt_think_model` |
 | 图片二次识别 | 首轮默认使用 GPT-6.3 Astra。首轮不清晰、数字冲突或识别失败时，使用 GPT-6.2 Sol 复核。 | `reading_fallback` |
-| 指定模型或故障切换 | 可点名 `gemini-4-carbon` 或 `gemini-4-hydrogen`。OpenAI 不可用时优先尝试 Carbon，Carbon 冷却时转 Hydrogen。部分异常还会触发 `kimi-for-coding-highspeed` | `gemini_api_key`、`kimi_api_key` |
-| 生图、改图 | [图片插件](bot/plugins/image_tools.py)默认用 `gpt-6.3-astra`，可用密钥不足或额度明确被拒绝时尝试已配置的备用通道 | `image_model` |
+| 对话分流与故障切换 | 普通对话拥堵或可用密钥不足时分流至 Sol，Astra 异常也可由 Sol 接手。点名已停用的模型时本地提示 | `adaptive_routing` |
+| 生图、改图 | [图片插件](bot/plugins/image_tools.py) 默认使用 Astra。明确拒绝后可换 OpenAI 密钥，共享限流、超时或结果未知时停止。重发复用 PNG | image_model |
 
-只改通用字段 `model` 无法切换全部任务。截图、聊天内容和图片提示词可能发给相应服务，包括备用服务。启用前请确认聊天参与者知情，并核对各服务的数据处理方式。
+窗口截图、对话和图片提示词可能发送给 OpenAI。启用前请确认参与者知情。模型请求仅允许访问 OpenAI 官方接口，不跟随重定向。
 
 ## 连续改图与投递确认
 
@@ -187,10 +187,16 @@ chmod 600 ~/wechat_bot/config.json
 nano ~/wechat_bot/config.json
 ```
 
-1. 更换 `admin_password`，设置 `focus_chat`、`admin_users`、`bot_names` 和 `system_prompt`。开启 `auto_switch_private` 时请填写管理员昵称，空列表会允许所有私聊发送者。
-2. 在 `gemini_api_key` 填写截图识别用的密钥，在 `openai_api_key` 填写对话和生图用的密钥。Kimi 备用通道使用独立的 `kimi_api_key`。旧字段 `api_key` 会被 Gemini 和 Kimi 共用，新配置请使用各自的专用字段。
+1. 更换 `admin_password`，设置 `focus_chat`、`admin_users`、`bot_names` 和 `system_prompt`。开启 `auto_switch_private` 时请填写管理员昵称，空列表会关闭私聊回复。
+2. 设置 `openai_api_key` 或下方密钥池。环境变量 `OPENAI_API_KEY` 去重后作为末位候选，仅在内存中使用。请从服务环境中移除旧模型密钥。
 3. 多个 OpenAI 密钥可按优先顺序填入 `openai_api_keys`，每项可写成密钥字符串或含 `key`、`label`、`reset_day` 的对象。使用列表时将单密钥字段留空，避免旧密钥被优先插入。[密钥池](bot/plugins/openai_pool.py)会回写可用主密钥和恢复时间。短期限流触发临时冷却，额度耗尽按每月指定日期的 UTC+8 零点恢复。
 4. 搜索插件支持 `serper_api_key` 或 `serper_api_keys`，地图插件使用 `amap_api_key`。模板默认关闭 `box_sync_sensitive`。请勿提交真实配置、聊天数据库、截图或日志。
+
+### 旧配置迁移与回退
+
+用 `python3 -B scripts/migrate_openai.py /实际路径/config.json` 预览变更字段。确认队列空闲，备份程序、配置和数据库并停止机器人，再追加 `--apply` 写入。重复执行不会重复改动。保留独立业务配置、历史用量和自定义单价。旧模型不参与推理，无需在其他项目中吊销密钥。若 Terra 异常，在「模型与用量」选择「仅使用 Sol」并保存策略。若无法确定发送对象，先暂停自动回复。恢复时使用已验证的纯 OpenAI 配置。
+
+每帧只统计一次识别结果，每次换钥、复核单独计入请求。历史数据不推断密钥或任务编号。面板单列被阻止的路由、实际旧模型请求及费用估算。上线观察至少 24 小时、200 帧，目标为按帧成功率 ≥99%、成功请求 P95 ≤6 秒、Gemini 请求为零。指标反映处理状态，发言人和 @ 准确性需另行核对。共享限流按模型冷却，权限不足仅暂停对应密钥与模型，全池失效时暂停自动发送。
 
 #### 会话验证和数据保留
 

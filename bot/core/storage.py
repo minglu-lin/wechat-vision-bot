@@ -1,5 +1,6 @@
 """SQLite-backed, per-person data and de-identified request measurements."""
 from contextlib import contextmanager
+import math
 import os
 import re
 import sqlite3
@@ -16,6 +17,11 @@ class Store:
                     ts REAL, model TEXT, stage TEXT, elapsed INTEGER, ok INTEGER,
                     input INTEGER, output INTEGER, category TEXT);
                 CREATE INDEX IF NOT EXISTS usage_ts ON api_usage(ts);
+                CREATE TABLE IF NOT EXISTS ai_events (
+                    ts REAL, kind TEXT, model TEXT, task_id TEXT, reason TEXT, attempts INTEGER,
+                    error TEXT, elapsed INTEGER);
+                CREATE INDEX IF NOT EXISTS ai_ts ON ai_events(ts);
+                CREATE TABLE IF NOT EXISTS ai_rollout (id INTEGER PRIMARY KEY, started REAL);
                 CREATE TABLE IF NOT EXISTS image_jobs (
                     id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, mode TEXT, model TEXT, generation TEXT,
                     delivery TEXT, reply TEXT, reason TEXT, reply_reason TEXT,
@@ -33,6 +39,11 @@ class Store:
                 CREATE TABLE IF NOT EXISTS finance_history (
                     ts REAL, asset TEXT, start TEXT, end TEXT, source TEXT, change REAL, drawdown REAL, volatility REAL);
             """)
+            db.execute("INSERT OR IGNORE INTO ai_rollout VALUES(1,?)", (time.time(),))
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(api_usage)")}
+            for col in ("provider", "key_id", "task_id", "retry"):
+                if col not in columns:
+                    db.execute("ALTER TABLE api_usage ADD COLUMN "+col+" TEXT")
         if os.name == "posix":
             os.chmod(self.path, 0o600)
 
@@ -46,7 +57,13 @@ class Store:
         finally:
             conn.close()
 
-    def usage(self, model, stage, elapsed, ok, usage, category=""):
+    def audit(self, kind, model=None, task_id=None, reason="", attempts=0, error="", elapsed=0):
+        with self.db() as db:
+            db.execute("INSERT INTO ai_events VALUES(?,?,?,?,?,?,?,?)",
+                       (time.time(), kind, model, task_id, reason, attempts, error, elapsed))
+
+    def usage(self, model, stage, elapsed, ok, usage, category="", *,
+              provider=None, key_id=None, task_id=None, retry=None):
         def tokens(*names):
             for name in names:
                 value = usage.get(name)
@@ -55,14 +72,17 @@ class Store:
         inp = tokens("input_tokens", "prompt_tokens", "promptTokenCount")
         out = tokens("output_tokens", "completion_tokens", "candidatesTokenCount")
         with self.db() as db:
-            db.execute("INSERT INTO api_usage VALUES(?,?,?,?,?,?,?,?)",
-                       (time.time(), model[:100], stage, int(elapsed), int(ok), inp, out, category))
+            db.execute("""INSERT INTO api_usage(ts,model,stage,elapsed,ok,input,output,category,provider,key_id,task_id,retry)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                       (time.time(), model[:100], stage, int(elapsed), int(ok), inp, out, category, provider, key_id, task_id, retry))
 
     def stats(self, hours, prices, now=None):
         with self.db() as db:
             db.execute("BEGIN")
             end = time.time() if now is None else now
             start = end - hours * 3600
+            if now is None:
+                end = math.nextafter(end, math.inf)
             rows = db.execute("""SELECT model,COUNT(*) calls,SUM(ok) success,ROUND(AVG(elapsed)) latency,
                 SUM(input) input,SUM(output) output,COUNT(input+output) known,
                 SUM(CASE WHEN output IS NOT NULL THEN input END) bill_in,
@@ -79,14 +99,52 @@ class Store:
                     item["cost"] = item["cost_in"] + item["cost_out"]
                     item["average"] = item["cost"]/item["known"]
                 models.append(item)
-            trend = [dict(r) for r in db.execute("""SELECT CAST((ts-?)/? AS INTEGER) bucket,
+            trend = [dict(r) for r in db.execute("""SELECT MIN(23,CAST((ts-?)/? AS INTEGER)) bucket,
                 count(*) calls,sum(ok) success FROM api_usage WHERE ts>=? AND ts<? GROUP BY bucket ORDER BY bucket""",
                                                 (start, hours*150, start, end))]
             failures = [dict(r) for r in db.execute("""SELECT category, COUNT(*) n FROM api_usage
                 WHERE ts>=? AND ts<? AND ok=0 GROUP BY category ORDER BY n DESC""", (start, end))]
-            recent = [dict(r) for r in db.execute("""SELECT ts,model,stage,elapsed,ok,category FROM api_usage
-                WHERE ts>=? AND ts<? ORDER BY ts DESC LIMIT 12""", (start, end))]
+            recent = [dict(r) for r in db.execute("""SELECT ts,model,stage,elapsed,ok,category,provider,key_id,task_id,retry FROM api_usage
+                WHERE ts>=? AND ts<? ORDER BY ts DESC,rowid DESC LIMIT 12""", (start, end))]
             return dict(models=models, trend=trend, errors=failures, recent=recent)
+
+    def routing(self, hours, prices, now=None):
+        end = math.nextafter(time.time(), math.inf) if now is None else now
+        with self.db() as db:
+            db.execute("BEGIN")
+            started = db.execute("SELECT started FROM ai_rollout WHERE id=1").fetchone()[0]
+            bounds = (max(started, end-hours*3600), end)
+            rollout = (started, end)
+
+            def window(span):
+                counts = dict(db.execute("""SELECT count(*) frames, count(CASE WHEN error='' THEN 1 END) success,
+                    count(CASE WHEN reason<>'' THEN 1 END) reviews FROM ai_events
+                    WHERE kind='frame' AND ts>=? AND ts<?""", span).fetchone())
+                def count(sql):
+                    return db.execute("SELECT count(*) FROM "+sql+" AND ts>=? AND ts<?", span).fetchone()[0]
+                times = [r[0] for r in db.execute("""SELECT elapsed FROM api_usage WHERE stage='ocr'
+                    AND ok=1 AND ts>=? AND ts<? ORDER BY elapsed""", span)]
+                return dict(counts, p95=times[math.ceil(.95*len(times))-1] if times else None,
+                            requests=count("api_usage WHERE stage='ocr'"),
+                            blocked=count("ai_events WHERE kind='blocked'"),
+                            gemini=count("api_usage WHERE (provider='gemini' OR model LIKE 'gemini%')"))
+
+            selected = window(bounds)
+            observation = window(rollout) if bounds != rollout else selected.copy()
+            observation.update(start=started, ready=end-started >= 86400 and observation["frames"] >= 200)
+            recent = [dict(r) for r in db.execute("""SELECT ts,model,task_id,reason,attempts,error,elapsed
+                FROM ai_events WHERE kind='frame' AND ts>=? AND ts<? ORDER BY ts DESC,rowid DESC LIMIT 12""", bounds)]
+            outcomes = [dict(r) for r in db.execute("""SELECT model,reason,error,count(*) n
+                FROM ai_events WHERE kind='frame' AND ts>=? AND ts<? GROUP BY model,reason,error ORDER BY n DESC""", bounds)]
+            requests = []
+            for row in db.execute("""SELECT key_id,model,stage,count(*) n,sum(ok) success,count(input+output) known,
+                    sum(CASE WHEN output IS NOT NULL THEN input END) inp,
+                    sum(CASE WHEN input IS NOT NULL THEN output END) out, round(avg(elapsed)) ms
+                    FROM api_usage WHERE ts>=? AND ts<? GROUP BY key_id,model,stage ORDER BY n DESC""", bounds):
+                rates = prices.get(row["model"])
+                cost = (rates[0]*row["inp"]+rates[1]*row["out"])/1e6 if rates and row["known"] else None
+                requests.append(dict(row, cost=cost))
+            return dict(selected, recent=recent, outcomes=outcomes, breakdown=requests, observation=observation)
 
     def save_job(self, job):
         with self.db() as db:
@@ -112,8 +170,8 @@ class Store:
                 ORDER BY ts DESC,id DESC LIMIT 1""", (chat, sender, now-3600, now)).fetchone()
 
     def generations(self, hours, now=None):
-        now = time.time() if now is None else now
-        bounds = (now-hours*3600, now)
+        end = math.nextafter(time.time(), math.inf) if now is None else now
+        bounds = (end-hours*3600, end)
         with self.db() as db:
             db.execute("BEGIN")
             totals = db.execute("""SELECT count(*) total, count(CASE WHEN generation='ok' THEN 1 END) generated,
@@ -238,6 +296,7 @@ class Store:
             db.execute("DELETE FROM image_jobs WHERE ts<?", (now-30*86400,))
             db.execute("""UPDATE image_jobs SET chat='',sender='',filename='',prompt=''
                           WHERE ts<? AND chat!=''""", (now-3600,))
+            db.execute("DELETE FROM ai_events WHERE ts<?", (now-90*86400,))
             db.execute("DELETE FROM api_usage WHERE ts<?", (now-90*86400,))
             db.execute("DELETE FROM reading_events WHERE ts<?", (now-30*86400,))
             db.execute("DELETE FROM picture_stats WHERE ts<?", (now-30*86400,))

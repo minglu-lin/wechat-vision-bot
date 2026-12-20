@@ -44,8 +44,6 @@ class ImageJobs(unittest.TestCase):
         mock(patch("plugins.openai_pool.get_active_openai_keys", return_value=["fake"]))
         mock(patch.object(bot, "log_msg"))
         mock(patch.object(bot, "call_llm_chat", side_effect=AssertionError("unexpected chat")))
-        mock(patch.object(bot, "_openai_cooldown_until", 0))
-        mock(patch.object(bot, "_carbon_cooldown_until", 0))
         mock(patch.object(bot, "save_msg"))
         self.api = mock(patch.object(images, "_generate_via_openai_responses", return_value=png("blue")))
         self.send = mock(patch.object(images, "_IMAGE_SENDER", return_value=(True, "UI confirmed")))
@@ -141,7 +139,7 @@ class ImageJobs(unittest.TestCase):
 
     def test_carbon_and_costs(self):
         from core.operations import DEFAULT_PRICES
-        self.assertEqual(bot.TaskModelRouter.route("用 Carbon 计算")["model"], "gemini-4-carbon")
+        self.assertEqual(bot.TaskModelRouter.route("用 Carbon 计算")["provider"], "disabled")
         self.store.usage("gemini-4-argon", "visual", 10, True, dict(input_tokens=5955, output_tokens=1168))
         self.store.usage("gemini-4-argon", "visual", 10, False, {})
         row = self.store.stats(24, DEFAULT_PRICES)["models"][0]

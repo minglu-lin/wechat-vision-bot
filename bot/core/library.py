@@ -109,12 +109,12 @@ class Library:
                             WHERE kind=? AND ts>? ORDER BY ts DESC LIMIT 100""", (kind, now-TTL))]
                 summary = [dict(row) for row in db.execute("""SELECT status,source,count(*) n,sum(hit) hits,
                            sum(elapsed) elapsed,sum(tokens) tokens,count(tokens) reported FROM reading_events
-                           WHERE kind=? AND ts>=? AND ts<? GROUP BY status,source""", (kind, now-hours*3600, now))]
+                           WHERE kind=? AND ts>=? AND ts<=? GROUP BY status,source""", (kind, now-hours*3600, now))]
                 out[kind] = dict(items=items, summary=summary)
             out["picture"]["detail"] = [dict(row) for row in db.execute("""
                 SELECT source,result,ocr,count(*) n, sum(clarity) clarity, sum(clarity<45) low,
                        sum(conflicts) conflicts,sum(zooms) zooms,sum(parts) parts
-                FROM picture_stats WHERE ts>=? AND ts<? GROUP BY source,result,ocr""", (now-hours*3600, now))]
+                FROM picture_stats WHERE ts>=? AND ts<=? GROUP BY source,result,ocr""", (now-hours*3600, now))]
             out["picture"]["saved"] = dict(db.execute("""
                 SELECT count(*) n,coalesce(sum(length(data)),0) bytes FROM picture_files WHERE ts>?""",
                 (now-TTL,)).fetchone())

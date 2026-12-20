@@ -27,6 +27,7 @@ def main():
         os.replace(tmp.name, root / "release.json")
     from core.operations import selfcheck
     from core.paths import config_path
+    from core.policy import migrate
     from plugins import plugin_manager
     report = selfcheck()
     checks = report["checks"]
@@ -34,6 +35,8 @@ def main():
     if checks["config"]:
         with open(config_path(), encoding="utf8") as f:
             cfg = json.load(f)
+        checks["openai_only"] = cfg == migrate(cfg) and not any(os.environ.get(k) for k in (
+            "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_API_KEY"))
         checks["fields"] = all(cfg.get(k) for k in ("admin_password", "focus_chat"))
     print(json.dumps(report))
     if not all(checks.values()):
