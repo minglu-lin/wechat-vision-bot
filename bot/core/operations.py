@@ -96,6 +96,9 @@ class Operations:
                     prices=prices, usage=store.stats(hours, prices, now), inventory=store.inventory(),
                     reading=Library(store).snapshot(now, hours),
                     reading_policy={k: cfg.get(k, True) for k in READ_OPTIONS},
+                    charting=store.chart_stats(hours, now),
+                    finance_policy=dict(finance_charts=cfg.get("finance_charts", True),
+                                        finance_context_minutes=cfg.get("finance_context_minutes", 15)),
                     alerts=self.alerts.list(), targets=targets(cfg), markets=store.markets())
 
     def command(self, body):
@@ -129,11 +132,16 @@ class Operations:
                     raise ValueError("记录已变更，请刷新")
         elif action == "preview":
             return dict(ok=True, count=self.preview(_integer(body.get("days"), 0, 3650)))
-        elif action in ("policy", "price"):
+        elif action in ("policy", "price", "finance_policy"):
             path = config_path()
             with config_lock(path):
                 cfg = json.loads(Path(path).read_text(encoding="utf8"))
-                if action == "policy":
+                if action == "finance_policy":
+                    if type(body.get("finance_charts")) is not bool:
+                        raise ValueError("请指定行情图发送开关")
+                    cfg["finance_charts"] = body["finance_charts"]
+                    cfg["finance_context_minutes"] = _integer(body.get("finance_context_minutes"), 1, 60)
+                elif action == "policy":
                     for name in ("memory_enabled", "knowledge_enabled", "adaptive_routing"):
                         if type(body.get(name)) is not bool:
                             raise ValueError("开关参数不完整")

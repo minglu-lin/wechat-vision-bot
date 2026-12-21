@@ -3,7 +3,7 @@
 """
 Financial & Macroeconomic Data Chart Plugin (Zero-AI Local Script Renderer)
 Integrates directly with Buffett Terminal (https://buffett.lmlu.de/) for US equity
-valuation / safety-margin overlays & OHLCV data, plus Yahoo Finance v8, EastMoney,
+valuation overlays, plus Yahoo Finance daily prices, EastMoney,
 Tencent Smartbox, and World Bank APIs for global equities (US/KR/JP/TW/HK/CN/EU),
 indices, commodities, FX, treasury yields, crypto, and macroeconomic indicators.
 
@@ -14,6 +14,7 @@ and dispatches the PNG directly into WeChat via X11 clipboard.
 import json
 import math
 import statistics
+import sqlite3
 import os
 import re
 import time
@@ -26,9 +27,15 @@ from typing import Any, Dict, List, Optional, Tuple
 from PIL import Image, ImageDraw, ImageFont
 
 from .base import BasePlugin
-from .runtime import private_dir
+from .runtime import private_dir, current_task, session, expired
+from core import finance
+from core.finance import MarketError
+from core.metrics import monitor
+from core.paths import settings
 from core.markets import observations
 import calendar
+import threading
+from copy import deepcopy
 from .image_tools import get_image_sender
 from .stock import NAME_TO_CODE, StockDataEngine, StockQuantPlugin
 
@@ -252,16 +259,18 @@ def parse_period_spec(period_str: str) -> Tuple[str, str, Optional[int], str]:
         now = datetime.now(TZ_BJ)
         days = max(5, (now - datetime(now.year, 1, 1, tzinfo=TZ_BJ)).days + 1)
         return "ytd", "1d", days, "今年以来"
-    if s in ("max", "all", "全部", "历史", "上市以来", "全周期"):
-        return "max", "1mo", None, "历史全周期"
-    if "半年" in s:
+    if s in ("max", "all", "全部", "历史", "上市以来", "全周期", "历史全周期", "全部历史", "ipo", "ipo以来"):
+        return "max", "1d", None, "历史全周期"
+    if s in ("半年","近半年","最近半年","过去半年"):
         return "6mo", "1d", 185, "近半年"
 
     # Match explicit code like 1mo, 3mo, 6mo, 1y, 2y, 3y, 5y, 10y, 30d
-    m_code = re.search(r'(\d+)\s*(mo|m|y|yr|w|wk|d)\b', s)
+    m_code = re.fullmatch(r'(\d+)\s*(mo|m|y|yr|w|wk|d)\b', s)
     if m_code:
         num = int(m_code.group(1))
         unit = m_code.group(2)
+        if not 0 < num <= 100000:
+            raise MarketError("period","请指定有效的时间范围。")
         if unit in ("d",):
             days = max(5, num)
             return _period_window(days, f"近{days}天")
@@ -294,6 +303,8 @@ def parse_period_spec(period_str: str) -> Tuple[str, str, Optional[int], str]:
     if m_cn:
         raw_n, unit = m_cn.group(1), m_cn.group(2)
         num_f = float(raw_n) if raw_n.isdigit() else float(_CN_NUM_MAP.get(raw_n, 1))
+        if not 0 < num_f <= 100000 or (unit=="年" and num_f>500):
+            raise MarketError("period","请指定有效的时间范围。")
         if unit == "年":
             days = int(num_f * 365.25) + 2
             n_lbl = f"{int(num_f)}" if num_f == int(num_f) else f"{num_f}"
@@ -324,11 +335,11 @@ def parse_period_spec(period_str: str) -> Tuple[str, str, Optional[int], str]:
             d_int = max(5, int(round(num_f)))
             return _period_window(d_int, f"近{d_int}天")
 
-    return "1y", "1d", 366, "近1年"
+    raise MarketError("period", "无法识别时间范围，请指定起止日期。")
 
 
 class MarketChartDataEngine:
-    """Multi-source market & macro series fetcher integrated with buffett.lmlu.de."""
+    """One stock feed for charts, analysis and alerts. Macro series retain their own sources."""
 
     @staticmethod
     def _tc_to_yahoo(tc_or_code: str, market_type: str, clean_code: str) -> str:
@@ -378,73 +389,64 @@ class MarketChartDataEngine:
         except Exception:
             return None
 
-    @classmethod
-    def search_buffett_pool(cls, query: str) -> Optional[str]:
-        q = (query or "").strip()
-        if not q or re.search(r'[\u4e00-\u9fff]', q):
-            return None
-        try:
-            pool = _http_get_json(f"{BUFFETT_BASE_URL}/api/pool?q={urllib.parse.quote(q)}", timeout=4)
-            items = pool.get("items") or []
-            if items:
-                return str(items[0].get("ticker") or "").upper() or None
-        except Exception:
-            pass
-        return None
+    # Public, normalized daily series only. Never reuse a shorter window for an earlier request.
+    _snapshots = {}
+    _snapshot_lock = threading.Lock()
 
     @classmethod
-    def fetch_yahoo_chart(cls, yf_symbol: str, yf_range: str = "1y", yf_interval: str = "1d") -> Optional[Dict[str, Any]]:
-        url = (
-            f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(yf_symbol)}"
-            f"?range={yf_range}&interval={yf_interval}&includePrePost=false"
+    def fetch_yahoo_chart(cls, yf_symbol, *, since=0):
+        with cls._snapshot_lock:
+            cached = cls._snapshots.get(yf_symbol)
+        if cached and cached[0] > time.monotonic() and cached[1] <= since:
+            return deepcopy(cached[2])
+
+        series = cls._download_daily(yf_symbol, since)
+        series["captured"] = datetime.now(TZ_BJ).strftime("%m-%d %H:%M:%S")
+        if len(series["bars"]) <= 16000:
+            with cls._snapshot_lock:
+                cls._snapshots.pop(yf_symbol, None)
+                if len(cls._snapshots) >= 8:
+                    cls._snapshots.pop(next(iter(cls._snapshots)))
+                cls._snapshots[yf_symbol] = (time.monotonic() + 60, since, series)
+            return deepcopy(series)
+        return series
+
+    @staticmethod
+    def _download_daily(yf_symbol, since):
+        # Explicit daily bars avoid automatic monthly downsampling of range=max.
+        params = urllib.parse.urlencode(
+            dict(
+                period1=since,
+                period2=int(time.time()) + 86400,
+                interval="1d",
+                events="splits",
+                includeAdjustedClose="true",
+            )
         )
-        try:
-            raw = _http_get_json(url, timeout=8)
-            results = (raw.get("chart") or {}).get("result") or []
-            if not results:
-                return None
-            r0 = results[0]
-            meta = r0.get("meta") or {}
-            timestamps = r0.get("timestamp") or []
-            quote = ((r0.get("indicators") or {}).get("quote") or [{}])[0]
-            closes = quote.get("close") or []
-            opens = quote.get("open") or []
-            highs = quote.get("high") or []
-            lows = quote.get("low") or []
-            vols = quote.get("volume") or []
+        url = (
+            "https://query1.finance.yahoo.com/v8/finance/chart/"
+            + urllib.parse.quote(yf_symbol, safe="")
+            + "?"
+            + params
+        )
 
-            bars = []
-            for i, ts in enumerate(timestamps):
-                c_val = closes[i] if i < len(closes) else None
-                if c_val is None:
-                    continue
-                dt_str = datetime.fromtimestamp(ts, tz=TZ_BJ).strftime("%Y-%m-%d")
-                o_val = opens[i] if (i < len(opens) and opens[i] is not None) else c_val
-                h_val = highs[i] if (i < len(highs) and highs[i] is not None) else c_val
-                l_val = lows[i] if (i < len(lows) and lows[i] is not None) else c_val
-                v_val = vols[i] if (i < len(vols) and vols[i] is not None) else 0
-                bars.append({
-                    "ts": ts,
-                    "date": dt_str,
-                    "open": float(o_val),
-                    "high": float(h_val),
-                    "low": float(l_val),
-                    "close": float(c_val),
-                    "volume": float(v_val or 0),
-                })
-            if len(bars) < 2:
-                return None
-            return {
-                "symbol": meta.get("symbol", yf_symbol),
-                "name": meta.get("shortName") or meta.get("longName") or yf_symbol,
-                "currency": meta.get("currency") or "",
-                "exchange": meta.get("exchangeName") or "",
-                "regularMarketPrice": meta.get("regularMarketPrice") or bars[-1]["close"],
-                "bars": bars,
-                "source": "Yahoo Finance",
-            }
-        except Exception:
-            return None
+        def reference():
+            # Corroborate a suspect adjustment boundary without substituting quotes.
+            if not re.fullmatch(r"\d{4,5}\.HK", yf_symbol):
+                return {}
+            code = "hk" + yf_symbol.split(".")[0].zfill(5)
+            data = _http_get_json(
+                "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=" + code + ",day,,,650,",
+                timeout=6,
+            )
+            return {row[0]: float(row[2]) for row in data["data"][code].get("day", [])}
+
+        raw = _http_get_json(url, timeout=10)
+        results = (raw.get("chart") or {}).get("result") or []
+        if not results:
+            raise MarketError("source", "Yahoo Finance 未返回该标的日线，请检查股票代码。")
+        return finance.yahoo_series(yf_symbol, results[0], reference)
+
 
     @classmethod
     def fetch_macro_series(cls, macro_cfg: Dict[str, Any], slice_days: Optional[int]) -> Optional[Dict[str, Any]]:
@@ -518,292 +520,100 @@ class MarketChartDataEngine:
         return None
 
     @classmethod
-    def _fetch_bars_for_symbol(
-        cls,
-        yf_sym: str,
-        raw_q: str,
-        yf_range: str,
-        yf_interval: str,
-        slice_days: Optional[int],
-        disp_name: str = "",
-        tc_quote_name: str = "",
-        mkt_type: str = "unknown",
-        kline_code: str = "",
-        secid: str = "",
-        clean_code: str = "",
-    ) -> Tuple[List[Dict[str, Any]], str, str, str, Optional[Dict[str, Any]]]:
-        """Fetch historical bars for a resolved Yahoo/market symbol.
-        Returns (bars, currency, final_name, source_label, bt_data).
-        """
-        bt_data = None
-        if re.fullmatch(r'[A-Z\-]{1,6}', yf_sym) and not yf_sym.endswith(("-USD", "=F", "=X")):
-            bt_data = cls.fetch_buffett_terminal_data(yf_sym)
-
-        bars: List[Dict[str, Any]] = []
-        currency = ""
-        final_name = disp_name or tc_quote_name or ""
-        source_label = ""
-
-        # Use Buffett Terminal's own 5y adjusted daily bars directly when period <= 5y
-        if (bt_data and len(bt_data.get("bars") or []) >= 2
-                and yf_range in ("1mo", "3mo", "6mo", "ytd", "1y", "2y", "5y")
-                and (datetime.fromisoformat(bt_data["bars"][-1]["date"][:10]) -
-                     datetime.fromisoformat(bt_data["bars"][0]["date"][:10])).days >= (slice_days or 0) - 7):
-            bars = bt_data["bars"]
-            currency = bt_data.get("currency") or "USD"
-            final_name = final_name or bt_data.get("company_name") or yf_sym
-            source_label = "Buffett Terminal (buffett.lmlu.de)"
-        elif yf_sym == "^HSTECH":
-            # Yahoo Finance lacks ^HSTECH index series; fetch true Hang Seng Tech Index points directly, fallback to 3033.HK
-            limit_n = 1500 if slice_days is None else min(1500, max(120, int(slice_days * 0.85)))
-            kl = StockDataEngine.fetch_klines("hkHSTECH", "100.HSTECH", "hk_index", limit=limit_n)
-            if kl and len(kl) >= 2:
-                bars = kl
-                currency = "点"
-                final_name = final_name or "恒生科技指数"
-                source_label = "Tencent / EastMoney Quote"
-            else:
-                yf_res = cls.fetch_yahoo_chart("3033.HK", yf_range=yf_range, yf_interval=yf_interval)
-                if yf_res and len(yf_res.get("bars") or []) >= 2:
-                    bars = yf_res["bars"]
-                    currency = yf_res.get("currency") or "HKD"
-                    final_name = "恒生科技 ETF (3033.HK)"
-                    source_label = "Yahoo Finance"
-        else:
-            cn_idx_direct_map = {
-                "000001.SS": ("sh000001", "1.000001", "上证综合指数"),
-                "000300.SS": ("sh000300", "1.000300", "沪深 300 指数"),
-                "000905.SS": ("sh000905", "1.000905", "中证 500 指数"),
-                "000852.SS": ("sh000852", "1.000852", "中证 1000 指数"),
-                "000688.SS": ("sh000688", "1.000688", "科创 50 指数"),
-                "000698.SS": ("sh000698", "1.000698", "科创 100 指数"),
-                "399001.SZ": ("sz399001", "0.399001", "深证成指"),
-                "399006.SZ": ("sz399006", "0.399006", "创业板指"),
-                "899050.BJ": ("bj899050", "0.899050", "北证 50 指数"),
-            }
-            yf_upper = (yf_sym or "").upper()
-            if yf_upper in cn_idx_direct_map:
-                # Directly fetch true A-share index points from Tencent/EastMoney (Yahoo frequently returns 1-bar or broken data for CN indices,
-                # and stripping .SS would erroneously collide 000905.SS with SZ stock sz000905!)
-                idx_kcode, idx_secid, idx_def_name = cn_idx_direct_map[yf_upper]
-                limit_n = 1500 if slice_days is None else min(1500, max(120, int(slice_days * 0.85)))
-                kl = StockDataEngine.fetch_klines(idx_kcode, idx_secid, "cn_index", limit=limit_n)
-                if kl and len(kl) >= 2:
-                    bars = kl
-                    currency = "点"
-                    final_name = final_name or idx_def_name
-                    source_label = f"Tencent / EastMoney Quote ({idx_kcode})"
-                else:
-                    yf_res = cls.fetch_yahoo_chart(yf_sym, yf_range=yf_range, yf_interval=yf_interval)
-                    if yf_res and len(yf_res.get("bars") or []) >= 2:
-                        bars = yf_res["bars"]
-                        currency = "点"
-                        final_name = final_name or yf_res.get("name") or idx_def_name
-                        source_label = "Yahoo Finance"
-            else:
-                yf_res = cls.fetch_yahoo_chart(yf_sym, yf_range=yf_range, yf_interval=yf_interval)
-                if yf_res and len(yf_res.get("bars") or []) >= 2:
-                    bars = yf_res["bars"]
-                    if yf_sym in ("^TNX", "^TYX"):
-                        currency = "%"
-                    elif yf_sym.startswith("^") or yf_sym == "DX-Y.NYB":
-                        currency = "点"
-                    else:
-                        currency = yf_res.get("currency") or ""
-                    final_name = final_name or yf_res.get("name") or yf_sym
-                    source_label = "Buffett Terminal + Yahoo Finance" if bt_data else "Yahoo Finance"
-                else:
-                    if mkt_type == "unknown":
-                        # Preserve .SS/.SZ/.BJ suffix so SH codes (e.g. 000xxx.SS) never collide with SZ A-shares!
-                        q_norm_in = (yf_sym or raw_q).strip()
-                        clean_code, mkt_type, _, kline_code, secid = StockDataEngine.normalize_symbol(q_norm_in)
-                    if mkt_type != "unknown" and kline_code:
-                        # Fallback to Tencent / EastMoney K-lines for CN indices / A-shares / HK / BJ-shares
-                        limit_n = min(1500, max(60, int((slice_days or 365) * 0.75)))
-                        kl = StockDataEngine.fetch_klines(kline_code, secid, mkt_type, limit=limit_n)
-                        if kl:
-                            bars = kl
-                            currency = "点" if "index" in mkt_type else ("CNY" if mkt_type == "a_share" else ("HKD" if "hk" in mkt_type else "USD"))
-                            final_name = final_name or disp_name or clean_code
-                            source_label = f"Tencent / EastMoney Quote ({kline_code})"
-        return bars, currency, final_name, source_label, bt_data
+    def resolve_symbol(cls, query):
+        q = str(query or "").strip()
+        if not q:
+            raise MarketError("symbol", "请提供股票代码。")
+        if re.fullmatch(r"(?:\d{1,5}\.HK|HK\d{4,5}|\d{5})", q, re.I):
+            return finance.canonical(q), ""
+        if q.lower() in GLOBAL_ASSET_ALIASES:
+            return GLOBAL_ASSET_ALIASES[q.lower()]
+        if re.fullmatch(r"\^[A-Za-z0-9.]+|[A-Za-z0-9]{1,12}[.\-=][A-Za-z0-9]{1,6}", q):
+            return q.upper().replace(".SH", ".SS"), ""
+        code, kind, tc, _, _ = StockDataEngine.normalize_symbol(q)
+        if kind != "unknown" and code:
+            return cls._tc_to_yahoo(tc, kind, code), q if q in NAME_TO_CODE else ""
+        # Never substitute a different asset after a resolved symbol failed to load.
+        candidates = StockDataEngine.search_stock_candidates(q, allow_web_search=False)
+        unique = {finance.canonical(c) for c, _ in candidates if c}
+        if len(unique) == 1:
+            return unique.pop(), q
+        raise MarketError("symbol", "无法唯一确认标的，请提供带交易所后缀的股票代码。")
 
     @classmethod
-    def resolve_and_fetch(cls, raw_symbol: str, period_str: str = "1y") -> Dict[str, Any]:
-        q = (raw_symbol or "").strip()
-        if not q:
-            return {"error": "未提供股票或经济指标名称"}
-
-        yf_range, yf_interval, slice_days, period_label = parse_period_spec(period_str)
-        q_low = q.lower().strip()
-
-        # 1. Check Macroeconomic Indicators first
-        for mk in sorted(MACRO_ALIASES.keys(), key=len, reverse=True):
-            if q_low == mk or (len(mk) >= 3 and mk in q_low):
-                m_res = cls.fetch_macro_series(MACRO_ALIASES[mk], slice_days)
-                if m_res:
-                    if slice_days is not None:
-                        bars = m_res["bars"]
-                        last = BuffettChartRenderer._parse_bar_ordinal(bars[-1]["date"])[0]
-                        cutoff = _calendar_cutoff(datetime.fromordinal(last), period_label, slice_days).toordinal()
-                        m_res["bars"] = [b for b in bars if BuffettChartRenderer._parse_bar_ordinal(b["date"])[0] >= cutoff]
-                        if len(m_res["bars"]) < 2:
-                            return {"error": "所选区间内宏观数据不足，请扩大时间范围"}
-                    m_res["period_label"] = f"{m_res['bars'][0]['date']} ~ {m_res['bars'][-1]['date']}"
-                    return m_res
-
-        # 2. Check Global & Commodity / FX / Bond / Crypto Aliases
-        yf_sym = ""
-        disp_name = ""
-        for ak in sorted(GLOBAL_ASSET_ALIASES.keys(), key=len, reverse=True):
-            if q_low == ak or (len(ak) >= 2 and ak in q_low):
-                yf_sym, disp_name = GLOBAL_ASSET_ALIASES[ak]
-                break
-
-        # 3. Direct Yahoo suffix code (e.g. 000660.KS, 7203.T, 0700.HK, 600519.SS, BTC-USD, ^TNX)
-        if not yf_sym and re.fullmatch(r'[\^A-Za-z0-9]{1,8}(?:[\.\-][A-Za-z0-9]{1,4})?', q):
-            if "." in q or "-" in q or q.startswith("^"):
-                yf_sym = q.upper()
-                disp_name = yf_sym
-
-        # 4. StockDataEngine normalization (covers NAME_TO_CODE + A-share 6-digit + HK 4/5-digit + Tencent Smartbox lookup)
-        tc_quote_name = ""
-        clean_code, mkt_type, tc_code, kline_code, secid = "", "unknown", "", "", ""
-        if not yf_sym:
-            clean_code, mkt_type, tc_code, kline_code, secid = StockDataEngine.normalize_symbol(q)
-            if mkt_type != "unknown" and clean_code:
-                yf_sym = cls._tc_to_yahoo(tc_code, mkt_type, clean_code)
-                try:
-                    q_rt = StockDataEngine.fetch_realtime_quote(tc_code, mkt_type, clean_code)
-                    if isinstance(q_rt, dict) and q_rt.get("name"):
-                        tc_quote_name = q_rt["name"]
-                except Exception:
-                    pass
-
-        # 5. Buffett Terminal Pool search fallback for English company names
-        if not yf_sym:
-            bt_found = cls.search_buffett_pool(q)
-            if bt_found:
-                yf_sym = bt_found
-
-        bars: List[Dict[str, Any]] = []
-        currency = ""
-        final_name = ""
-        source_label = ""
-        bt_data = None
-        resolved_via = ""
-
-        tried_syms = set()
-        if yf_sym:
-            tried_syms.add(yf_sym.upper())
-            bars, currency, final_name, source_label, bt_data = cls._fetch_bars_for_symbol(
-                yf_sym=yf_sym,
-                raw_q=q,
-                yf_range=yf_range,
-                yf_interval=yf_interval,
-                slice_days=slice_days,
-                disp_name=disp_name,
-                tc_quote_name=tc_quote_name,
-                mkt_type=mkt_type,
-                kline_code=kline_code,
-                secid=secid,
-                clean_code=clean_code,
-            )
-
-        # 6. Automatic Multi-Stage Online Discovery Fallback (Smartbox -> Yahoo Search -> Google Serper Web Search API)
-        # Triggered whenever symbol wasn't recognized OR initial candidate returned no real historical bars.
-        if not bars or len(bars) < 2:
-            def _try_candidate(raw_cand: str, via_tag: str) -> bool:
-                nonlocal yf_sym, bars, currency, final_name, source_label, bt_data, resolved_via
-                c_sym = (raw_cand or "").strip()
-                if not c_sym:
-                    return False
-                c_yf = ""
-                c_name = ""
-                c_clean, c_mkt, c_tc, c_kl, c_sec = "", "unknown", "", "", ""
-                if re.fullmatch(r'[\^A-Za-z0-9]{1,8}(?:[\.\-][A-Za-z0-9]{1,4})?', c_sym) and ("." in c_sym or "-" in c_sym or c_sym.startswith("^")):
-                    c_yf = c_sym.upper()
-                    c_clean, c_mkt, c_tc, c_kl, c_sec = StockDataEngine.normalize_symbol(c_yf)
-                else:
-                    c_clean, c_mkt, c_tc, c_kl, c_sec = StockDataEngine.normalize_symbol(c_sym)
-                    if c_mkt != "unknown" and c_clean:
-                        c_yf = cls._tc_to_yahoo(c_tc, c_mkt, c_clean)
-                if not c_yf or c_yf.upper() in tried_syms:
-                    return False
-                tried_syms.add(c_yf.upper())
-                if c_mkt != "unknown" and c_tc:
-                    try:
-                        q_rt2 = StockDataEngine.fetch_realtime_quote(c_tc, c_mkt, c_clean)
-                        if isinstance(q_rt2, dict) and q_rt2.get("name"):
-                            c_name = q_rt2["name"]
-                    except Exception:
-                        pass
-                b2, cur2, fn2, src2, bt2 = cls._fetch_bars_for_symbol(
-                    yf_sym=c_yf,
-                    raw_q=c_sym,
-                    yf_range=yf_range,
-                    yf_interval=yf_interval,
-                    slice_days=slice_days,
-                    disp_name="",
-                    tc_quote_name=c_name,
-                    mkt_type=c_mkt,
-                    kline_code=c_kl,
-                    secid=c_sec,
-                    clean_code=c_clean,
+    def resolve_and_fetch(
+        cls, raw_symbol, period_str="1y", *, start_date=None, end_date=None, after_split=False
+    ):
+        try:
+            start, end = finance.bounds(start_date, end_date)
+            if type(after_split) is not bool:
+                raise MarketError("dates", "拆股筛选参数无效。")
+            period, _, days, label = parse_period_spec(period_str)
+            explicit = bool(start or end or after_split)
+            macro = MACRO_ALIASES.get(raw_symbol.strip().lower())
+            if macro:
+                if after_split:
+                    raise MarketError("split_missing", "宏观指标不适用拆股筛选。")
+                series = cls.fetch_macro_series(macro, None if explicit else days)
+                if not series:
+                    raise MarketError("source", "宏观指标暂不可用。")
+                for b in series["bars"]:
+                    if len(b["date"]) == 4:
+                        b["date"] += "-01-01"
+                    elif len(b["date"]) == 7:
+                        b["date"] += "-01"
+            else:
+                symbol, display = cls.resolve_symbol(raw_symbol)
+                if not symbol:
+                    raise MarketError("symbol", "无法确认股票代码。")
+                since = 0
+                if start:
+                    since = (
+                        int(datetime.fromisoformat(start).replace(tzinfo=TZ_BJ).timestamp()) - 45 * 86400
+                    )
+                elif not explicit and days is not None:
+                    since = int(time.time()) - (days + 50) * 86400
+                elif end and end < "1970-01-01":
+                    since = -2208988800
+                series = cls.fetch_yahoo_chart(symbol, since=since)
+                if not series or finance.canonical(series["symbol"]) != symbol:
+                    raise MarketError("symbol", "行情接口返回代码不符。")
+                finance.check_series(series["bars"])
+                series.update(
+                    name=display or series.get("name") or symbol,
+                    is_macro=False,
+                    ref_line=None,
+                    buffett=None,
                 )
-                if b2 and len(b2) >= 2:
-                    yf_sym, bars, currency, final_name, source_label, bt_data = c_yf, b2, cur2, fn2, src2, bt2
-                    resolved_via = via_tag
-                    return True
-                return False
-
-            # Stage A: Tencent Smartbox + Yahoo Finance Search (fast, structured)
-            discovered_fast = StockDataEngine.search_stock_candidates(q, allow_web_search=False)
-            recovered = False
-            for cand_s, via_t in discovered_fast[:3]:
-                if _try_candidate(cand_s, via_t):
-                    recovered = True
-                    break
-
-            # Stage B: Google Serper Web Search API ("<query> 股票代码 stock ticker") -> extract & verify real bars
-            if not recovered:
-                web_cands = StockDataEngine.resolve_via_web_search(q)
-                for cand_s in web_cands[:3]:
-                    if _try_candidate(cand_s, "web_search"):
-                        recovered = True
-                        break
-
-        if not yf_sym and (not bars or len(bars) < 2):
-            return {"error": f"未能识别股票或经济指标‘{q}’（已尝试联网检索股票代码）"}
-
-        if not bars or len(bars) < 2:
-            return {"error": f"暂无‘{q}’({yf_sym}) 的有效历史价格序列数据"}
-
-        # Slice bars to exact requested calendar window if needed
-        bars = sorted(bars, key=lambda b: b["date"])
-        if slice_days is not None:
-            last_dt = datetime.strptime(bars[-1]["date"][:10], "%Y-%m-%d")
-            cutoff = _calendar_cutoff(last_dt, period_label, slice_days).strftime("%Y-%m-%d")
-            bars = [b for b in bars if b["date"][:10] >= cutoff]
-            if len(bars) < 2:
-                return {"error": "所选区间内有效数据不足"}
-            if (datetime.fromisoformat(bars[0]["date"][:10]) - datetime.fromisoformat(cutoff)).days > 7:
-                period_label = f"{bars[0]['date'][:10]} ~ {bars[-1]['date'][:10]}"
-
-        out_res = {
-            "symbol": yf_sym,
-            "name": final_name or yf_sym,
-            "currency": currency,
-            "bars": bars,
-            "period_label": period_label,
-            "buffett": bt_data if (bt_data and bt_data.get("has_analysis")) else None,
-            "is_macro": False,
-            "ref_line": None,
-            "source": source_label,
-        }
-        if resolved_via:
-            out_res["resolved_via"] = resolved_via
-        return out_res
+                if symbol in ("^TNX", "^TYX"):
+                    series["currency"] = "%"
+                elif symbol.startswith("^") or symbol == "DX-Y.NYB":
+                    series["currency"] = "点"
+            bars = series["bars"]
+            if not explicit and days is not None and not macro:
+                cutoff = (
+                    _calendar_cutoff(datetime.fromisoformat(bars[-1]["date"]), label, days)
+                    .date()
+                    .isoformat()
+                )
+                series["bars"] = [b for b in bars if b["date"] >= cutoff]
+            finance.select_range(
+                series, start, end, after_split, ipo=period == "max" and days is None and not macro
+            )
+            if explicit:
+                label = "拆股后" if after_split else "指定区间"
+            elif macro:
+                label = "宏观历史"
+            elif period == "max" and days is None:
+                label = "上市以来"
+            if series.get("splits"):
+                label += " · 拆股复权"
+            series["period_label"] = label
+            return series
+        except MarketError as e:
+            return {"error": str(e), "reason": e.code}
+        except (OSError, KeyError, IndexError, ValueError, TypeError, OverflowError):
+            return {"error": "行情接口异常或数据不完整，未使用其他报价替代。", "reason": "source"}
 
 
 class BuffettChartRenderer:
@@ -922,14 +732,15 @@ class BuffettChartRenderer:
 
         stats = cls._compute_stats(bars, is_macro=is_macro)
 
-        # Downsample dense series to <= 420 plot points while preserving exact global high/low indices
-        plot_bars = bars
+        # Compute indicators on every trading day before sampling dense paths for display.
+        indices = list(range(len(bars)))
+        split_days = {e["date"]: e["ratio"] for e in chart_data.get("splits", [])}
         if len(bars) > 420:
-            step = len(bars) / 400.0
-            keep_indices = set([0, len(bars) - 1, stats["high_idx"], stats["low_idx"]])
-            for k in range(400):
-                keep_indices.add(min(len(bars) - 1, int(k * step)))
-            plot_bars = [bars[i] for i in sorted(keep_indices)]
+            keep = {0, len(bars)-1, stats["high_idx"], stats["low_idx"]}
+            keep.update(int(k*len(bars)/400) for k in range(400))
+            keep.update(i for i,b in enumerate(bars) if b["date"] in split_days)
+            indices = sorted(keep)
+        plot_bars = [bars[i] for i in indices]
 
         # 2x supersampling canvas
         S = 2
@@ -980,6 +791,8 @@ class BuffettChartRenderer:
 
         date_span = f"{bars[0]['date']} ~ {bars[-1]['date']}"
         sub_line = f"周期: {chart_data.get('period_label', '')} ({date_span})   ·   单位/币种: {currency or '-'}   ·   来源: {chart_data.get('source', '')}"
+        if chart_data.get("captured"):
+            sub_line += f"   ·   采集 {chart_data['captured']} (UTC+8)"
         draw.text((pad_x, y_hdr + 40 * S), sub_line, font=f_sub, fill=(148, 163, 184, 255))
 
         # Right side price & period change badge
@@ -1112,7 +925,7 @@ class BuffettChartRenderer:
         def idx_to_x(i: int) -> int:
             if n_pts <= 1:
                 return plot_left + pw_inner // 2
-            return int(plot_left + 8 * S + (i / (n_pts - 1)) * pw_inner)
+            return int(plot_left + 8 * S + (indices[i] / (len(bars)-1)) * pw_inner)
 
         # Horizontal grid lines & Y-axis labels
         grid_steps = 5
@@ -1134,12 +947,19 @@ class BuffettChartRenderer:
             if 0 < t_i < tick_count - 1:
                 odraw.line([(tx, plot_top), (tx, price_bot)], fill=(51, 65, 85, 65), width=1 * S)
             dlbl = plot_bars[b_idx]["date"][:10]
-            if len(dlbl) == 10 and n_pts > 90:
+            if len(dlbl) == 10 and n_pts > 250 and 0 < t_i < tick_count - 1:
                 dlbl = dlbl[:7]
             db = odraw.textbbox((0, 0), dlbl, font=f_axis)
             dw = db[2] - db[0]
             dx = max(plot_left, min(plot_right - dw, tx - dw // 2))
             odraw.text((dx, y_xtick), dlbl, font=f_axis, fill=(148, 163, 184, 230))
+
+        for i, bar in enumerate(plot_bars):
+            if bar["date"] not in split_days:
+                continue
+            x = idx_to_x(i)
+            for y in range(plot_top + 3*S, price_bot, 8*S):
+                odraw.line([(x,y),(x,y+4*S)], fill=(167,139,250,140), width=S)
 
         # Buffett Buy Zone Band (if applicable)
         if draw_bz and bz_low is not None and bz_high is not None:
@@ -1191,17 +1011,18 @@ class BuffettChartRenderer:
         legend_items = [("指标读数" if is_macro else "收盘价", line_rgb)]
         if is_macro and ref_line is not None:
             legend_items.append((f"参考基准 ({cls._fmt_num(float(ref_line), currency)})", (245, 158, 11)))
-        if not is_macro and len(plot_bars) >= 25:
+        if not is_macro and len(plot_bars) > 20:
+            closes = [b["close"] for b in bars]
             ma_short_w = 20
-            ma_long_w = 60 if len(plot_bars) >= 65 else 0
-            ma_s = cls._moving_avg(p_closes, ma_short_w)
-            s_pts = [(idx_to_x(i), val_to_y(v)) for i, v in enumerate(ma_s) if v is not None]
+            ma_long_w = 60 if len(plot_bars) > 60 else 0
+            ma_s = cls._moving_avg(closes, ma_short_w)
+            s_pts = [(idx_to_x(i), val_to_y(v)) for i, v in enumerate(ma_s[j] for j in indices) if v is not None]
             if len(s_pts) >= 2:
                 odraw.line(s_pts, fill=(245, 158, 11, 215), width=2 * S, joint="curve")
                 legend_items.append((f"MA{ma_short_w}", (245, 158, 11)))
             if ma_long_w:
-                ma_l = cls._moving_avg(p_closes, ma_long_w)
-                l_pts = [(idx_to_x(i), val_to_y(v)) for i, v in enumerate(ma_l) if v is not None]
+                ma_l = cls._moving_avg(closes, ma_long_w)
+                l_pts = [(idx_to_x(i), val_to_y(v)) for i, v in enumerate(ma_l[j] for j in indices) if v is not None]
                 if len(l_pts) >= 2:
                     odraw.line(l_pts, fill=(96, 165, 250, 210), width=2 * S, joint="curve")
                     legend_items.append((f"MA{ma_long_w}", (96, 165, 250)))
@@ -1217,6 +1038,10 @@ class BuffettChartRenderer:
         lx, ly = pts[-1]
         odraw.ellipse([lx - 5 * S, ly - 5 * S, lx + 5 * S, ly + 5 * S], fill=line_rgb + (255,), outline=(248, 250, 252, 255), width=2 * S)
 
+        visible = [d for d in sorted(split_days) if bars[0]["date"] <= d <= bars[-1]["date"]]
+        if visible:
+            last_event = visible[-1]
+            legend_items.append((f"拆股生效 {last_event}  ×{split_days[last_event]:g}", (167,139,250)))
         # Plot Legend (top-left inside plot)
         leg_x = plot_left + 14 * S
         leg_y = plot_top + 10 * S
@@ -1234,7 +1059,9 @@ class BuffettChartRenderer:
             (False, p_min_i, stats["low_val"], (252, 165, 165, 255)),
         ]:
             cx = idx_to_x(idx_pin)
-            cy = val_to_y(plot_bars[idx_pin]["close"])
+            cy = val_to_y(pin_val)
+            odraw.line([(cx, cy), (cx, val_to_y(plot_bars[idx_pin]["close"]))],
+                       fill=pin_col[:3]+(165,), width=S)
             lbl = f"{'最高' if is_hi else '最低'} {cls._fmt_num(pin_val, '%' if currency == '%' else '')}"
             bb = odraw.textbbox((0, 0), lbl, font=f_pin)
             lw = (bb[2] - bb[0]) + 12 * S
@@ -1287,7 +1114,9 @@ class BuffettChartRenderer:
                 summary = summary[:77] + "…"
             odraw.text((pad_x + 14 * S, fy1 + 38 * S), f"核心结论：{summary}", font=f_bt_txt, fill=(219, 228, 240, 245))
         else:
-            wm = "Buffett Terminal Visual Engine · https://buffett.lmlu.de  |  Real-Data Script Render (Zero-AI)"
+            wm = "最大回撤按每日收盘价计算 · 当日数据可能尚未收盘" if not is_macro else "宏观数据 · 按观测日期绘制"
+            if split_days:
+                wm = "仅拆股复权，不含分红再投资 · " + wm
             wb = odraw.textbbox((0, 0), wm, font=f_kpi_sub)
             odraw.text((W - pad_x - (wb[2] - wb[0]), H - 34 * S), wm, font=f_kpi_sub, fill=(100, 116, 139, 220))
 
@@ -1852,7 +1681,7 @@ class FinancialChartPlugin(BasePlugin):
     description = (
         "通过本机真实金融/宏观经济数据脚本直接绘制高清走势图（非AI生图）并发送到微信聊天中。"
         "支持单标的走势图与 2~5 支多标的同图叠加对比走势图（自动按共同起点 0% 归一化对齐，双标的使用等比例锁定左右双价格轴，股价 1 与 1000 也可同图精准对比）。"
-        "融合 https://buffett.lmlu.de/ 巴菲特安全边际估值击球区数据，支持全球股票（美股/韩股如海力士000660.KS/日股/港股/A股）、"
+        "股价取自 Yahoo Finance 日线，支持起止日期、上市以来、拆股后及拆股复权。支持全球股票（美股/韩股如海力士000660.KS/日股/港股/A股）、"
         "大盘指数、黄金原油大宗商品、汇率、美债收益率、加密货币以及中国/美国 CPI、PPI、PMI、M2、GDP 等宏观经济指标的多周期（1月~10年）价格图表。"
     )
     parameters = {
@@ -1867,6 +1696,9 @@ class FinancialChartPlugin(BasePlugin):
                 "items": {"type": "string"},
                 "description": "多支股票/指数/资产同图对比列表（2~5支），例如 ['上证指数', '纳指'] 或 ['NVDA', 'TSM', '000660.KS']；系统会自动按共同起点归一化并对标双轴同图绘制",
             },
+            "start_date":{"type":"string","description":"起始日 YYYY-MM-DD，包含当日"},
+            "end_date":{"type":"string","description":"截止日 YYYY-MM-DD，包含当日"},
+            "after_split":{"type":"boolean","description":"只画最近一次拆股生效日及之后"},
             "period": {
                 "type": "string",
                 "description": "时间跨度，例如：'1m'(1个月)、'3m'(3个月)、'6m'(半年)、'ytd'(今年以来)、'1y'(1年，默认)、'3y'(3年)、'5y'(5年)、'10y'(10年)、'max'(全部历史)",
@@ -1913,6 +1745,13 @@ class FinancialChartPlugin(BasePlugin):
         r'(?:放[在到]?同一?[个张幅]图|合[在并到]?一[张个幅]图|同图(?:对比|展示|绘制|走势)?|画在一[起张个]|放一起|一起画|叠在一[起张])'
     )
 
+    _TICKERS = re.compile(
+        r"(?<![A-Za-z0-9.])(?:\d{1,5}\.HK|HK\d{4,5}|\d{4,6}\.(?:KS|KQ|SS|SZ|BJ|TW|T)|"
+        r"(?:sh|sz|bj)?\d{5,6}|[A-Z]{1,5}\.[A-Z]{1,3})(?![A-Za-z0-9.])",re.I)
+    _US_TICKER = re.compile(r"(?<![a-zA-Z0-9.^=\-])(?!(?:RSI|EMA|MACD|MA|IPO|ETF|K|GDP|PMI|CPI|PPI|YTD|MAX|VS|AI)(?![A-Z]))"
+                            r"[A-Z]{1,5}(?:-[A-Z])?(?![a-zA-Z0-9.^=\-])")
+    _NO_CHART = re.compile(r"(?:(?:别|不要|不用|无需|不想|为什么|为啥|怎么又).{0,8}(?:画|发图|制图|绘图|绘制)|画的(?:是|啥)|数据源是哪)")
+    _REDRAW = re.compile(r"(?:重[新]?画(?:图|一下)?|再画(?:图|一下)?|让你画图|只画|重绘|重做走势|换成|改成|改为|只看|只要|只显示)")
     _PAREN_TICKER_RE = re.compile(
         r'[（\(]((?:sh|sz|bj)?\d{6}|\d{4,5}\.HK|\d{4,6}\.(?:KS|KQ|SS|SZ|BJ|TW|T)|[A-Z]{1,5}(?:\-[A-Z]{1,3})?|\^[A-Z0-9]+)[）\)]'
     )
@@ -1975,6 +1814,14 @@ class FinancialChartPlugin(BasePlugin):
         if any(w in t for w in ["重制", "P图", "p图", "把图里", "把照片", "壁纸", "表情包", "头像", "长啥样", "照片"]):
             return False
 
+        if cls._NO_CHART.search(t):
+            return False
+        if "图" not in t and not re.search(r"(?:绘制|画|作图|制图|曲线)",t) and re.search(r"分析|如何|怎么看|怎么样|判断|预测",t):
+            return False
+        if re.search(r"(?:绘制|画|作图|制图|生成.*图|走势图|曲线)",t) and (
+                cls._TICKERS.search(t) or finance.POST.search(t) or finance.IPO.search(t)
+                or (cls._US_TICKER.search(t) and finance._DATE.search(t))):
+            return True
         explicit_chart_word = bool(re.search(
             r'(?:走势图|股价图|价格图|行情图|k线图|K线图|折线图|曲线图|估值图|分时图|对比图)',
             t,
@@ -2254,15 +2101,100 @@ class FinancialChartPlugin(BasePlugin):
         return merged, resolved_per
 
     @classmethod
-    def extract_chart_intent(
+    def extract_chart_intent(cls, text, recent_history=None, quote_info=None):
+        if not cls.is_chart_generation_request(text):
+            return None
+        cleaned, window = finance.parse_window(cls._clean_query_mentions(text))
+        tokens = sorted(
+            [*cls._TICKERS.finditer(cleaned), *cls._US_TICKER.finditer(cleaned)], key=lambda m: m.start()
+        )
+        tickers = list(dict.fromkeys(finance.canonical(m.group()) for m in tokens))
+        m_per = cls._PERIOD_EXTRACT_RE.search(cleaned)
+        period = window.pop("period", m_per.group(1) if m_per else "1y")
+        if not tickers:
+            tickers = [finance.canonical(m.group(1)) for m in cls._PAREN_TICKER_RE.finditer(cleaned)]
+        if tickers and not (len(tickers) == 1 and re.search(r"(?:和|与|跟|对比|同图|一起画|分别)", cleaned)):
+            intent = dict(symbol=tickers[0]) if len(tickers) == 1 else dict(symbols=tickers)
+            if len(tickers) > 1 and cls._SEPARATE_CHART_RE.search(cleaned):
+                intent["mode"] = "separate"
+            return dict(intent, period=period, **window)
+        if not tickers and (
+            re.fullmatch(r"(?:他|它|这只|该股|这个)?[，, ]*(?:只画|重画|再画|只看|只要)?[ 的]*", cleaned) or not cleaned
+        ):
+            return None
+        intent = cls._extract_legacy(cleaned, recent_history, quote_info)
+        if intent:
+            intent.update(window)
+            if finance.IPO.search(text) or m_per:
+                intent["period"] = period
+        return intent
+
+    @classmethod
+    def turn_intent(cls, text, sender, history, quote, cfg):
+        t = cls._clean_query_mentions(text)
+        if cls._NO_CHART.search(t):
+            return None
+        explicit = cls.is_chart_generation_request(text)
+        saved = session().charts.get(sender)
+        if saved and time.monotonic() - saved[0] > int(cfg.get("finance_context_minutes", 15)) * 60:
+            session().charts.pop(sender, None)
+            saved = None
+        shorthand = cls._REDRAW.search(t) and (
+            finance.POST.search(t)
+            or re.fullmatch(r"(?:.*让你画图|(?:把它|请)?(?:重新画|重画|再画|重绘)(?:图|一下|一张|一次)?)[！!。 ]*", t)
+            or (
+                (finance.IPO.search(t) or cls._PERIOD_EXTRACT_RE.search(t) or finance._DATE.search(t))
+                and len(t) < 44
+            )
+        )
+        if saved and len(t) < 60 and (finance._DATE.search(t) or finance.POST.search(t)) and not explicit:
+            if not shorthand and re.search(r"提醒|日程|会议|计划|出生|生日|截至日期", t):
+                return None
+            residue, _ = finance.parse_window(t)
+            shorthand = shorthand or re.fullmatch(
+                r"(?:就|那|请|从|到|至|只看|看|的|开始|起|之后|以后|结束|为止|这段|时间|区间|[，,！!。 \-])*", residue
+            )
+        if not explicit and not shorthand:
+            return None
+        cleaned, fields = finance.parse_window(t)
+        known = (
+            cls._TICKERS.search(cleaned)
+            or cls._US_TICKER.search(cleaned)
+            or cls._find_alias_in_text(cleaned)
+        )
+        if shorthand and not known:
+            if saved:
+                prev = saved[1].copy()
+                per = cls._PERIOD_EXTRACT_RE.search(cleaned)
+                if fields or per:
+                    for k in ("period", "start_date", "end_date", "after_split"):
+                        prev.pop(k, None)
+                    prev.update(fields)
+                    prev.setdefault("period", per.group() if per else "1y")
+                return prev
+            if finance.POST.search(t):
+                raise MarketError("context", "请提供股票代码，我没有找到你刚刚的走势图。")
+            if not explicit:
+                return None
+        scoped = [h for h in history or [] if h.get("sender") == sender]
+        result = cls.extract_chart_intent(text, scoped, quote)
+        if result:
+            return result
+        if saved and not known and not re.search(r"[a-zA-Z0-9]{3,}", cleaned):
+            prev = saved[1].copy()
+            prev.update(fields)
+            return prev
+        raise MarketError("symbol", "请补充股票代码和需要绘制的时间范围。")
+
+
+    @classmethod
+    def _extract_legacy(
         cls,
         text: str,
         recent_history: Optional[List[Dict[str, Any]]] = None,
         quote_info: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
         """Detect if user asks for a single or multi-asset comparison chart and extract {symbol|symbols, period}."""
-        if not cls.is_chart_generation_request(text):
-            return None
         t = cls._clean_query_mentions(text)
 
         # Extract period string if present
@@ -2323,241 +2255,309 @@ class FinancialChartPlugin(BasePlugin):
             return {"symbol": sym_clean, "period": period}
         return None
 
+    @staticmethod
+    def _record(**fields):
+        if monitor.store:
+            try:
+                monitor.store.save_chart(**fields)
+            except sqlite3.Error:
+                monitor.failures += 1
+
+    @classmethod
+    def blocked(cls, exc, **fields):
+        cls._record(status="blocked", reason=exc.code, **fields)
+        return dict(status="blocked", error=str(exc), reason=exc.code)
+
+    @staticmethod
+    def _allowed():
+        if expired():
+            raise MarketError("timeout", "本次制图已超时。")
+        cfg = settings()
+        if cfg.get("finance_charts", True) is not True or cfg.get("auto_reply", True) is not True:
+            raise MarketError("disabled", "行情图发送已由管理员暂停。")
+
+    @staticmethod
+    def _render(items, path):
+        data = items[0]
+        label = data.get("period_label", "")
+        if len(items) > 1:
+            meta = BuffettChartRenderer.render_comparison(items, label, path)
+            rows = meta["series_stats"]
+            if len(rows) != len(items):
+                raise MarketError("render", "对比图缺少标的。")
+            for row, item in zip(rows, items):
+                bars = item["bars"]
+                if (
+                    row["symbol"] != item["symbol"]
+                    or row["anchor_date"] < bars[0]["date"]
+                    or row["end_date"] > bars[-1]["date"]
+                    or row["anchor_date"] >= row["end_date"]
+                ):
+                    raise MarketError("render", "对比图日期与行情不符。")
+            result = dict(
+                type="financial_comparison_chart",
+                series=rows,
+                period=label,
+                symbol=" vs ".join(d["symbol"] for d in items),
+                common_date_range=meta["date_range"],
+                alignment_mode=meta["alignment_mode"],
+                leader=meta["leader"],
+                laggard=meta["laggard"],
+                spread_pct=meta["spread_pct"],
+            )
+        else:
+            bars = data["bars"]
+            expected = BuffettChartRenderer._compute_stats(bars, is_macro=bool(data.get("is_macro")))
+            stats = BuffettChartRenderer.render(data, path)
+            if stats != expected:
+                raise MarketError("render", "图表统计与日线不符。")
+            result = dict(
+                type="financial_chart",
+                symbol=data["symbol"],
+                name=data.get("name"),
+                period=label,
+                date_range=f"{bars[0]['date']} ~ {bars[-1]['date']}",
+                bar_count=len(bars),
+                currency=data.get("currency", ""),
+                source=data.get("source", ""),
+                captured=data.get("captured", ""),
+                start_value=round(stats["first_close"], 4),
+                latest_value=round(stats["last_close"], 4),
+                period_change_pct=round(stats["pct_change"], 2),
+                period_high=dict(value=round(stats["high_val"], 4), date=stats["high_date"]),
+                period_low=dict(value=round(stats["low_val"], 4), date=stats["low_date"]),
+                max_drawdown_pct=round(stats["max_drawdown_pct"], 2),
+                adjustment=data.get("adjustment", ""),
+                splits=data.get("splits", []),
+            )
+            if not data.get("is_macro"):
+                result["risk"] = observations(data["symbol"], bars, result["source"])
+        height = 860 if len(items) > 1 or data.get("buffett") else 760
+        with Image.open(path) as img:
+            if img.format != "PNG" or img.size != (1280, height):
+                raise MarketError("render", "行情图片格式或尺寸异常。")
+            img.verify()
+        with Image.open(path) as img:
+            img.load()
+            if all(low == high for low, high in img.getextrema()):
+                raise MarketError("render", "行情图片为空。")
+        result["image_path"] = path
+        return result
+
     def execute(
         self,
-        symbol: str = "",
-        period: str = "1y",
-        symbols: Optional[List[str]] = None,
-        mode: str = "compare",
+        symbol="",
+        period="1y",
+        symbols=None,
+        mode="compare",
+        start_date=None,
+        end_date=None,
+        after_split=False,
         **kwargs,
-    ) -> dict:
-        per = (period or kwargs.get("range") or "1y").strip()
-        chart_mode = (mode or "compare").strip().lower()
-        raw_list: List[str] = []
-        if isinstance(symbols, list):
-            for item in symbols:
-                if item and str(item).strip():
-                    raw_list.append(str(item).strip())
-        elif isinstance(symbols, str) and symbols.strip():
-            raw_list.extend([x.strip() for x in re.split(r'[,，、;；]+', symbols) if x.strip()])
-
-        sym_single = (symbol or kwargs.get("query") or kwargs.get("ticker") or "").strip()
-        if sym_single:
-            if re.search(r'[,，、]|\s+vs\.?\s+', sym_single, flags=re.IGNORECASE):
-                for part in re.split(r'[,，、]|\s+vs\.?\s+', sym_single, flags=re.IGNORECASE):
-                    if part.strip():
-                        raw_list.append(part.strip())
-            elif not raw_list:
-                raw_list.append(sym_single)
-
-        # Deduplicate input list preserving order
-        sym_list: List[str] = []
-        seen_in = set()
-        for s_item in raw_list:
-            ck = self._canonical_symbol_key(s_item)
-            if ck not in seen_in:
-                seen_in.add(ck)
-                sym_list.append(s_item)
-        sym_list = sym_list[:5]
-
-        if not sym_list:
-            return {"error": "请提供至少一个股票代码、资产名称或宏观经济指标"}
-
-        cleanup_temp_charts()
-        tmp_dir = private_dir()
-
-        # Multi-Asset Separate Individual Charts Path (e.g. "分别给出智谱、MiniMax的股价图")
-        if len(sym_list) >= 2 and chart_mode == "separate":
-            sep_syms = sym_list[:4]
-            with ThreadPoolExecutor(max_workers=min(4, len(sep_syms))) as pool:
-                fetched_list = list(pool.map(lambda q_sym: MarketChartDataEngine.resolve_and_fetch(q_sym, per), sep_syms))
-
-            sender_fn = get_image_sender()
-            charts_out: List[Dict[str, Any]] = []
-            failed_items: List[str] = []
-            seen_resolved = set()
-            for idx_s, (req_s, chart_data) in enumerate(zip(sep_syms, fetched_list)):
-                if not isinstance(chart_data, dict) or chart_data.get("error") or not chart_data.get("bars"):
-                    err_msg = chart_data.get("error") if isinstance(chart_data, dict) else "未知错误"
-                    failed_items.append(f"{req_s}: {err_msg}")
-                    continue
-                rk = f"{chart_data.get('symbol')}::{chart_data.get('name')}"
-                if rk in seen_resolved:
-                    continue
-                seen_resolved.add(rk)
-
-                safe_sym = re.sub(r'[^A-Za-z0-9_\u4e00-\u9fa5]', '_', str(chart_data.get("symbol", "chart")))[:24]
-                out_png = os.path.join(tmp_dir, f"wechat_search_chart_{safe_sym}_{int(time.time() * 1000)}_{idx_s}.png")
-                try:
-                    stats = BuffettChartRenderer.render(chart_data, out_png)
-                except Exception as re_err:
-                    failed_items.append(f"{req_s}: 本机绘制走势图异常: {re_err}")
-                    continue
-
-                sent_ok = False
-                if sender_fn:
-                    if charts_out:
-                        time.sleep(0.8)
-                    res_send = sender_fn(out_png)
-                    sent_ok = res_send[0] if isinstance(res_send, tuple) else bool(res_send)
-
-                bars = chart_data["bars"]
-                item_summary: Dict[str, Any] = {
-                    "symbol": chart_data["symbol"],
-                    "name": chart_data["name"],
-                    "period": chart_data.get("period_label", per),
-                    "date_range": f"{bars[0]['date']} ~ {bars[-1]['date']}",
-                    "bar_count": len(bars),
-                    "currency": chart_data.get("currency") or "",
-                    "start_value": round(stats["first_close"], 4),
-                    "latest_value": round(stats["last_close"], 4),
-                    "period_change_pct": round(stats["pct_change"], 2),
-                    "period_high": {"value": round(stats["high_val"], 4), "date": stats["high_date"]},
-                    "period_low": {"value": round(stats["low_val"], 4), "date": stats["low_date"]},
-                    "max_drawdown_pct": round(stats["max_drawdown_pct"], 2),
-                    "source": chart_data.get("source", ""),
-                    "image_sent_to_wechat": sent_ok,
-                    "image_path": out_png,
-                }
-                if chart_data.get("resolved_via"):
-                    item_summary["resolved_via"] = chart_data["resolved_via"]
-                if not chart_data.get("is_macro"):
-                    item_summary["risk"] = observations(chart_data["symbol"], bars, chart_data.get("source"))
-                charts_out.append(item_summary)
-
-            if not charts_out:
-                return {"error": f"多标的分别绘制全部失败: {'; '.join(failed_items)}"}
-
-            res_sep: Dict[str, Any] = {
-                "status": "success" if not failed_items and all(c["image_sent_to_wechat"] for c in charts_out) else "unconfirmed",
-                "type": "financial_separate_charts",
-                "image_sent_to_wechat": not failed_items and all(c["image_sent_to_wechat"] for c in charts_out),
-                "symbol": ", ".join(c["symbol"] for c in charts_out),
-                "name": "、".join(c["name"] for c in charts_out),
-                "period": charts_out[0]["period"],
-                "charts": charts_out,
-            }
-            if failed_items:
-                res_sep["partial_warnings"] = failed_items
-            return res_sep
-
-        # Multi-Asset Same-Chart Comparison Path (2~5 symbols)
-        if len(sym_list) >= 2:
-            with ThreadPoolExecutor(max_workers=min(5, len(sym_list))) as pool:
-                fetched_list = list(pool.map(lambda q_sym: MarketChartDataEngine.resolve_and_fetch(q_sym, per), sym_list))
-
-            valid_series: List[Dict[str, Any]] = []
-            seen_resolved = set()
-            failed_items: List[str] = []
-            for req_s, f_res in zip(sym_list, fetched_list):
-                if isinstance(f_res, dict) and not f_res.get("error") and f_res.get("bars"):
-                    rk = f"{f_res.get('symbol')}::{f_res.get('name')}"
-                    if rk not in seen_resolved:
-                        seen_resolved.add(rk)
-                        valid_series.append(f_res)
-                else:
-                    err_msg = f_res.get("error") if isinstance(f_res, dict) else "未知错误"
-                    failed_items.append(f"{req_s}: {err_msg}")
-
-            if len(valid_series) < 2:
-                if len(valid_series) == 1 and not failed_items:
-                    # Two synonyms resolved to the exact same asset -> fall through to single chart
-                    sym_list = [valid_series[0]["symbol"]]
-                else:
-                    return {
-                        "error": f"多标的同图对比需要至少2个有效数据序列（当前成功 {len(valid_series)} 个）；失败详情: {'; '.join(failed_items)}"
-                    }
-            else:
-                tag_slug = "_vs_".join(
-                    re.sub(r'[^A-Za-z0-9]', '', str(v.get("symbol", "S")))[:6] or "S"
-                    for v in valid_series[:4]
-                )
-                out_png = os.path.join(tmp_dir, f"wechat_search_chart_cmp_{tag_slug}_{int(time.time() * 1000)}.png")
-                period_lbl = valid_series[0].get("period_label") or parse_period_spec(per)[3]
-                try:
-                    comp_meta = BuffettChartRenderer.render_comparison(valid_series, period_lbl, out_png)
-                except Exception as ce:
-                    return {"error": f"本机绘制多标的对比走势图异常: {ce}"}
-
-                sender_fn = get_image_sender()
-                sent_ok = False
-                if sender_fn:
-                    res_send = sender_fn(out_png)
-                    sent_ok = res_send[0] if isinstance(res_send, tuple) else bool(res_send)
-
-                names_joined = " vs ".join(str(v.get("name") or v.get("symbol")) for v in valid_series)
-                syms_joined = " vs ".join(str(v.get("symbol")) for v in valid_series)
-                out_summary: Dict[str, Any] = {
-                    "status": "success" if sent_ok else "unconfirmed",
-                    "type": "financial_comparison_chart",
-                    "alignment_mode": comp_meta["alignment_mode"],
-                    "image_sent_to_wechat": sent_ok,
-                    "image_path": out_png,
-                    "symbol": syms_joined,
-                    "name": names_joined,
-                    "period": comp_meta["period_label"],
-                    "common_date_range": comp_meta["date_range"],
-                    "leader": comp_meta["leader"],
-                    "laggard": comp_meta["laggard"],
-                    "spread_pct": comp_meta["spread_pct"],
-                    "series": comp_meta["series_stats"],
-                }
-                if failed_items:
-                    out_summary["partial_warnings"] = failed_items
-                return out_summary
-
-        # Single-Asset Chart Path
-        sym = sym_list[0]
-        chart_data = MarketChartDataEngine.resolve_and_fetch(sym, per)
-        if "error" in chart_data:
-            return chart_data
-
-        safe_sym = re.sub(r'[^A-Za-z0-9_\u4e00-\u9fa5]', '_', str(chart_data.get("symbol", "chart")))[:24]
-        out_png = os.path.join(tmp_dir, f"wechat_search_chart_{safe_sym}_{int(time.time() * 1000)}.png")
-
+    ):
+        started = time.monotonic()
+        job = {}
+        phase = "source"
+        target = (current_task() or {}).get("target") or {}
         try:
-            stats = BuffettChartRenderer.render(chart_data, out_png)
-        except Exception as re_err:
-            return {"error": f"本机绘制走势图异常: {re_err}"}
-
-        sender_fn = get_image_sender()
-        sent_ok = False
-        if sender_fn:
-            res_send = sender_fn(out_png)
-            sent_ok = res_send[0] if isinstance(res_send, tuple) else bool(res_send)
-
-        bt = chart_data.get("buffett") or {}
-        bars = chart_data["bars"]
-        ccy = chart_data.get("currency") or ""
-        summary_dict = {
-            "status": "success" if sent_ok else "unconfirmed",
-            "type": "financial_chart",
-            "image_sent_to_wechat": sent_ok,
-            "image_path": out_png,
-            "symbol": chart_data["symbol"],
-            "name": chart_data["name"],
-            "period": chart_data.get("period_label", per),
-            "date_range": f"{bars[0]['date']} ~ {bars[-1]['date']}",
-            "bar_count": len(bars),
-            "currency": ccy,
-            "start_value": round(stats["first_close"], 4),
-            "latest_value": round(stats["last_close"], 4),
-            "period_change_pct": round(stats["pct_change"], 2),
-            "period_high": {"value": round(stats["high_val"], 4), "date": stats["high_date"]},
-            "period_low": {"value": round(stats["low_val"], 4), "date": stats["low_date"]},
-            "max_drawdown_pct": round(stats["max_drawdown_pct"], 2),
-            "cagr_pct": round(stats["cagr_pct"], 2) if stats["cagr_pct"] is not None else None,
-            "source": chart_data.get("source", ""),
-        }
-        if bt:
-            summary_dict["buffett_terminal"] = {
-                "url": f"{BUFFETT_BASE_URL}/",
-                "investment_decision": bt.get("investment_decision"),
-                "quality_score": bt.get("quality_score"),
-                "buy_zone": [bt.get("buy_zone_lower"), bt.get("buy_zone_upper")],
-                "margin_to_upper_pct": bt.get("margin_to_upper_pct"),
-                "conclusion_summary": bt.get("conclusion_summary"),
+            self._allowed()
+            if set(kwargs) - {"query", "ticker", "range"}:
+                raise MarketError("dates", "制图参数无法识别，请明确起止日期。")
+            per = kwargs.get("range") or period
+            _, _, days, label = parse_period_spec(per)
+            start, end = finance.bounds(start_date, end_date)
+            if type(after_split) is not bool or mode not in ("compare", "separate"):
+                raise MarketError("dates", "制图选项无效。")
+            opts = {
+                k: v for k, v in dict(start_date=start, end_date=end, after_split=after_split).items() if v
             }
-        if not chart_data.get("is_macro"):
-            summary_dict["risk"] = observations(chart_data["symbol"], bars, chart_data.get("source"))
-        return summary_dict
+            requested = (
+                f"{start or '起始'} ~ {end or '最新'}" if start or end else ("" if after_split else label)
+            )
+            job["requested"] = ("拆股后 " if after_split else "") + requested
+            names = list(symbols) if isinstance(symbols, list) else [symbols]
+            names.append(symbol or kwargs.get("query") or kwargs.get("ticker"))
+            unique = {}
+            for name in names:
+                for item in re.split(r"[,，、;；]+|\s+vs\.?\s+", str(name or ""), flags=re.I):
+                    if item.strip():
+                        unique.setdefault(self._canonical_symbol_key(finance.canonical(item)), item.strip())
+            names = list(unique.values())
+            if not 1 <= len(names) <= 5:
+                raise MarketError("symbol", "请指定一至五个标的。")
+            codes = [finance.canonical(n) for n in names]
+            job["symbol"] = ", ".join(c for c in codes if re.fullmatch(r"[A-Z0-9.^=\-]{1,18}", c))
+            text = self._clean_query_mentions(target.get("content", ""))
+            if self._NO_CHART.search(text):
+                raise MarketError("declined", "当前问题没有要求重新发图。")
+            cleaned, required = finance.parse_window(text)
+            if any(
+                (per != "max" and days is not None) if k == "period" else opts.get(k) != v
+                for k, v in required.items()
+            ):
+                raise MarketError("dates", "制图参数与原消息的日期或拆股要求不符。")
+
+            def fetch(name):
+                return MarketChartDataEngine.resolve_and_fetch(name, per, **opts)
+
+            if len(names) == 1:
+                items = [fetch(names[0])]
+            else:
+                with ThreadPoolExecutor(max_workers=len(names)) as pool:
+                    items = list(pool.map(fetch, names))
+            for name, item in zip(names, items):
+                if item.get("error"):
+                    raise MarketError(item.get("reason", "source"), item["error"])
+                if not item.get("is_macro"):
+                    code = finance.canonical(item["symbol"])
+                    if (
+                        re.fullmatch(r"[a-zA-Z0-9.^=\-]+", name)
+                        and code != MarketChartDataEngine.resolve_symbol(name)[0]
+                    ):
+                        raise MarketError("symbol", "返回标的与请求不符。")
+                    if item.get("source") != "Yahoo Finance":
+                        raise MarketError("source", "股票行情来源不符。")
+                dates = [b["date"] for b in item["bars"]]
+                verified = finance.select_range(
+                    dict(item), start, end, after_split, ipo=days is None and not item.get("is_macro")
+                )
+                if dates != [b["date"] for b in verified["bars"]]:
+                    raise MarketError("dates", "制图范围与要求不符。")
+            actual_codes = [i["symbol"] for i in items]
+            for m in self._TICKERS.finditer(cleaned):
+                if MarketChartDataEngine.resolve_symbol(m.group())[0] not in actual_codes:
+                    raise MarketError("symbol", "图表没有包含指定的股票代码。")
+            if len(set(actual_codes)) != len(actual_codes):
+                raise MarketError("symbol", "对比图中的多个标的解析为同一代码。")
+            if len(actual_codes) == 1:
+                for name in self._find_all_aliases_in_text(cleaned):
+                    if name in NAME_TO_CODE and self._TICKERS.search(cleaned):
+                        if MarketChartDataEngine.resolve_symbol(name)[0] != actual_codes[0]:
+                            raise MarketError("symbol", "股票名称与代码冲突，请确认后重试。")
+            job.update(
+                symbol=", ".join(actual_codes),
+                source=" / ".join(dict.fromkeys(i["source"] for i in items)),
+                actual=" / ".join(f"{i['bars'][0]['date']} ~ {i['bars'][-1]['date']}" for i in items),
+                points=sum(len(i["bars"]) for i in items),
+                adjustment=next(
+                    (
+                        s
+                        for s in ("repaired", "adjusted", "verified")
+                        if any(i.get("adjustment") == s for i in items)
+                    ),
+                    "none",
+                ),
+                event=" / ".join(
+                    f"{e['date']} ×{e['ratio']:g}" for i in items for e in i.get("splits", [])[-3:]
+                ),
+                boundary=" / ".join(i["boundary"] for i in items if i.get("boundary")),
+            )
+            # Optional valuation annotations must never supply OHLCV, dates or returns.
+            if not end:
+                for item in items:
+                    if item.get("currency") == "USD" and re.fullmatch("[A-Z]{1,5}", item["symbol"]):
+                        extra = MarketChartDataEngine.fetch_buffett_terminal_data(item["symbol"])
+                        if (
+                            extra
+                            and extra.get("has_analysis")
+                            and extra.get("ticker", "").upper() == item["symbol"]
+                        ):
+                            item["buffett"] = {
+                                k: v for k, v in extra.items() if k not in ("bars", "margin_to_upper_pct")
+                            }
+            phase = "render"
+            cleanup_temp_charts()
+            batches = [[i] for i in items] if mode == "separate" else [items]
+            charts = []
+            for batch in batches:
+                self._allowed()
+                path = os.path.join(private_dir(), f"wechat_search_chart_{time.time_ns()}.png")
+                charts.append(self._render(batch, path))
+            if charts[0].get("common_date_range"):
+                job["actual"] = charts[0]["common_date_range"]
+            sender = get_image_sender()
+            if not sender:
+                raise MarketError("sender", "微信发图服务未就绪。")
+            attempted = False
+            for chart in charts:
+                chart["image_sent_to_wechat"] = False
+            for chart in charts:
+                try:
+                    self._allowed()
+                except MarketError:
+                    if not attempted:
+                        raise
+                    break
+                attempted = True
+                try:
+                    outcome = sender(chart["image_path"])
+                    chart["image_sent_to_wechat"] = bool(
+                        outcome[0] if isinstance(outcome, tuple) else outcome
+                    )
+                except Exception:
+                    break  # Enter may already have been pressed.
+                if not chart["image_sent_to_wechat"]:
+                    break
+        except MarketError as exc:
+            return self.blocked(exc, elapsed=int((time.monotonic() - started) * 1000), **job)
+        except Exception:
+            message = "图片渲染校验未通过。" if phase == "render" else "行情数据不完整，无法核实。"
+            return self.blocked(
+                MarketError(phase, message), elapsed=int((time.monotonic() - started) * 1000), **job
+            )
+
+        ok = all(c["image_sent_to_wechat"] for c in charts)
+        result = (
+            charts[0]
+            if len(charts) == 1
+            else dict(
+                type="financial_separate_charts",
+                charts=charts,
+                symbol=job["symbol"],
+                image_sent_to_wechat=ok,
+            )
+        )
+        result["status"] = "success" if ok else "unconfirmed"
+        if ok and target.get("sender"):
+            contexts = session().charts
+            for owner, (saved, _) in list(contexts.items()):
+                if time.monotonic() - saved > 3600:
+                    contexts.pop(owner, None)
+            previous = dict(symbols=actual_codes, mode=mode, period=per, **opts)
+            if any(i.get("is_macro") for i in items):
+                previous["symbols"] = names
+            contexts[target["sender"]] = time.monotonic(), previous
+        self._record(
+            status="sent" if ok else "unconfirmed",
+            reason="" if ok else "delivery",
+            elapsed=int((time.monotonic() - started) * 1000),
+            **job,
+        )
+        return result
+
+    @classmethod
+    def format_result(cls, result):
+        if result.get("error"):
+            return "未发图。" + result["error"]
+        if not result.get("image_sent_to_wechat"):
+            return "行情图未全部确认送达，请检查当前会话。"
+        if "charts" in result:
+            return "\n".join(cls.format_result(c) for c in result["charts"])
+        if "series" in result:
+            return f"{result['symbol']} 同图对比，{result['common_date_range']}。"
+        latest = result["latest_value"]
+        events = [
+            e
+            for e in result["splits"]
+            if result["date_range"][:10] <= e["date"] <= result["date_range"][-10:]
+        ]
+        note = "，按当前股本做拆股复权" if result["splits"] else ""
+        if events:
+            note = f"，{events[-1]['date']} 股数变为原来的 {events[-1]['ratio']:g} 倍，已按拆股后口径统计"
+        if result["date_range"][-10:] == datetime.now(TZ_BJ).date().isoformat():
+            note += "，当日数据可能尚未收盘"
+        return (
+            f"{result['symbol']}  {result['date_range']}（{result['bar_count']} 个观测日）\n"
+            f"区间末值 {latest:g} {result['currency']}，区间涨跌 {result['period_change_pct']:+.2f}%，"
+            f"最大回撤 {abs(result['max_drawdown_pct']):.2f}%。\n{result['source']}{note}。"
+        )

@@ -36,10 +36,16 @@ class Store:
                     id INTEGER PRIMARY KEY AUTOINCREMENT, chat TEXT, kind TEXT, due REAL, text TEXT, symbol TEXT,
                     threshold REAL, direction TEXT, state TEXT, changed REAL, checked REAL DEFAULT 0,
                     price REAL, asof TEXT, source TEXT, created REAL);
+                CREATE TABLE IF NOT EXISTS chart_jobs (
+                    ts REAL, symbol TEXT, requested TEXT, actual TEXT, source TEXT, adjustment TEXT,
+                    event TEXT, boundary TEXT, points INTEGER, status TEXT, reason TEXT, elapsed INTEGER);
+                CREATE INDEX IF NOT EXISTS chart_ts ON chart_jobs(ts);
+                CREATE TABLE IF NOT EXISTS finance_rollout (id INTEGER PRIMARY KEY, started REAL);
                 CREATE TABLE IF NOT EXISTS finance_history (
                     ts REAL, asset TEXT, start TEXT, end TEXT, source TEXT, change REAL, drawdown REAL, volatility REAL);
             """)
             db.execute("INSERT OR IGNORE INTO ai_rollout VALUES(1,?)", (time.time(),))
+            db.execute("INSERT OR IGNORE INTO finance_rollout VALUES(1,?)", (time.time(),))
             columns = {row["name"] for row in db.execute("PRAGMA table_info(api_usage)")}
             for col in ("provider", "key_id", "task_id", "retry"):
                 if col not in columns:
@@ -302,6 +308,7 @@ class Store:
             db.execute("DELETE FROM picture_stats WHERE ts<?", (now-30*86400,))
             db.execute("DELETE FROM picture_files WHERE ts<?", (now-min(7, days or 7)*86400,))
             db.execute("DELETE FROM reading_cache WHERE ts<?", (now-min(7, days or 7)*86400,))
+            db.execute("DELETE FROM chart_jobs WHERE ts<?", (now-30*86400,))
             db.execute("DELETE FROM finance_history WHERE ts<?", (now-30*86400,))
             db.execute("DELETE FROM alerts WHERE state IN ('confirmed','cancelled','expired','uncertain') AND changed<?",
                        (now-30*86400,))
@@ -316,4 +323,27 @@ class Store:
 
     def markets(self):
         with self.db() as db:
-            return [dict(r) for r in db.execute("SELECT * FROM finance_history ORDER BY ts DESC LIMIT 16")]
+            return [dict(r) for r in db.execute("""
+                SELECT *,ts < (SELECT started FROM finance_rollout WHERE id=1) AS legacy
+                FROM finance_history ORDER BY ts DESC LIMIT 16""")]
+
+    def save_chart(self, **job):
+        fields = ("symbol", "requested", "actual", "source", "adjustment", "event", "boundary",
+                  "points", "status", "reason", "elapsed")
+        with self.db() as db:
+            db.execute("INSERT INTO chart_jobs VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                       (time.time(), *(job.get(k, 0 if k in ("points", "elapsed") else "") for k in fields)))
+
+    def chart_stats(self, hours, now=None):
+        now = time.time() if now is None else now
+        interval = (now-hours*3600, now)
+        with self.db() as db:
+            stats = dict(db.execute("""
+                SELECT count(*) AS total, count(CASE WHEN status='sent' THEN 1 END) AS sent,
+                    count(CASE WHEN status='blocked' THEN 1 END) AS blocked,
+                    count(CASE WHEN status='unconfirmed' THEN 1 END) AS uncertain,
+                    count(CASE WHEN adjustment IN ('verified','adjusted','repaired') THEN 1 END) AS adjusted
+                FROM chart_jobs WHERE ts>=? AND ts<?""", interval).fetchone())
+            stats["recent"] = [dict(r) for r in db.execute("""
+                SELECT * FROM chart_jobs WHERE ts>=? AND ts<? ORDER BY ts DESC,rowid DESC LIMIT 30""", interval)]
+        return stats

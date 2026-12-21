@@ -2256,7 +2256,7 @@ def _record_tool_audit(asker: str, tool_name: str, args_obj, result_obj):
             "args": args_obj if isinstance(args_obj, (dict, list)) else str(args_obj)[:240],
         }
         if isinstance(result_obj, dict):
-            if result_obj.get("type") == "financial_comparison_chart" and result_obj.get("series_stats"):
+            if result_obj.get("type") == "financial_comparison_chart" and result_obj.get("series"):
                 entry["summary"] = [
                     {
                         "name": s.get("name"),
@@ -2268,7 +2268,7 @@ def _record_tool_audit(asker: str, tool_name: str, args_obj, result_obj):
                         "unit": s.get("currency"),
                         "chg_pct": s.get("period_change_pct"),
                     }
-                    for s in result_obj.get("series_stats", [])
+                    for s in result_obj.get("series", [])
                 ]
             elif result_obj.get("type") == "financial_separate_charts" and result_obj.get("charts"):
                 entry["summary"] = [
@@ -2276,6 +2276,8 @@ def _record_tool_audit(asker: str, tool_name: str, args_obj, result_obj):
                         "name": c.get("name"),
                         "symbol": c.get("symbol"),
                         "source": c.get("source"),
+                        "range": c.get("date_range"),
+                        "adjustment": c.get("adjustment"),
                         "start": c.get("start_value"),
                         "latest": c.get("latest_value"),
                         "unit": c.get("currency"),
@@ -2286,7 +2288,8 @@ def _record_tool_audit(asker: str, tool_name: str, args_obj, result_obj):
             elif result_obj.get("symbol") or result_obj.get("source"):
                 entry["summary"] = {
                     k: result_obj.get(k)
-                    for k in ("name", "symbol", "source", "currency", "start_value", "latest_value", "period_change_pct", "error")
+                    for k in ("name", "symbol", "source", "currency", "start_value", "latest_value", "period_change_pct",
+                              "date_range", "adjustment", "max_drawdown_pct", "image_sent_to_wechat", "error")
                     if result_obj.get(k) is not None
                 }
             elif result_obj.get("error"):
@@ -2399,7 +2402,7 @@ def _prompt_for_chat(sender, content, recent_history, quote_info, file_info, sys
         f"  • 查美食推荐 (search_local_food)：城市与商圈特色餐饮、招牌好店、人均预算与口碑\n"
         f"  • 查地铁与公交路线 (get_transit_route)：城市公共交通与地铁换乘方案、几号线、换乘站点、用时与票价\n"
         f"  • 汇率与加密货币 (get_exchange_rate, get_crypto_price)：实时法币汇率与主流数字货币行情\n"
-        f"  • 全球股票与宏观经济真实数据制图 (generate_financial_chart)：结合 https://buffett.lmlu.de/ 巴菲特价值投资终端与全球行情接口，由本机脚本从真实历史数据直接绘制高清走势图（非AI生图）并发送至微信！支持单标的走势图以及 2~5 支多标的同图叠加对比走势图（传 symbols 数组如 ['上证指数','纳指'] 或逗号分隔，系统自动按共同起点 0% 归一化并对标双轴，股价 1 与 1000 也可同图对比）。支持全球股票（美股/韩股如海力士000660.KS/日股/港股/A股）、指数、黄金原油、汇率、美债收益率、加密货币及中/美 CPI、PPI、PMI、M2、GDP 等指标（支持1月~10年任意跨度）。凡群友要求发走势图、多支同图对比、股价曲线或经济数据图表时，必须优先调用 generate_financial_chart，严禁调用 AI 绘画瞎画假图，也严禁说‘合不到一张图里’或‘一次只能出一个标的’！但注意：如果群友只是追问或质疑刚才已发出的图（如‘你画的是啥’‘用的什么代码’‘数据源是哪’），严禁再次调用 generate_financial_chart 刷屏重发，必须直接根据上方【最近后台工具调用回执记录】如实回答所用参数、代码与数据源；只有群友明确要求重画时才再次调用！\n"
+        f"  • 全球股票与宏观经济真实数据制图 (generate_financial_chart)：股票使用 Yahoo Finance 日线，仅做拆股复权。由本机脚本从真实历史数据直接绘制高清走势图（非AI生图）并发送至微信！支持单标的走势图以及 2~5 支多标的同图叠加对比走势图（传 symbols 数组如 ['上证指数','纳指'] 或逗号分隔，系统自动按共同起点 0% 归一化并对标双轴，股价 1 与 1000 也可同图对比）。支持全球股票（美股/韩股如海力士000660.KS/日股/港股/A股）、指数、黄金原油、汇率、美债收益率、加密货币及中/美 CPI、PPI、PMI、M2、GDP 等指标（支持1月~10年任意跨度）。指定日期用 start_date 和 end_date（YYYY-MM-DD，含首尾），上市以来用 period=max，只画拆股后用 after_split=true。凡群友要求发走势图、多支同图对比、股价曲线或经济数据图表时，必须优先调用 generate_financial_chart，严禁调用 AI 绘画瞎画假图，也严禁说‘合不到一张图里’或‘一次只能出一个标的’！但注意：如果群友只是追问或质疑刚才已发出的图（如‘你画的是啥’‘用的什么代码’‘数据源是哪’），严禁再次调用 generate_financial_chart 刷屏重发，必须直接根据上方【最近后台工具调用回执记录】如实回答所用参数、代码与数据源；只有群友明确要求重画时才再次调用！\n"
         f"  • 查IP归属地 (lookup_ip)：公网IP与域名物理位置、ISP运营商\n"
         f"  • 科学计算 (calculate)：数学公式、求幂、函数计算\n"
         f"  • 随机决策与掷骰子 (decision_and_roll)：多选项决策、掷骰子、抛硬币\n"
@@ -2532,6 +2535,8 @@ def _complete_turn(sender, content, image_info, system_instruction, user_query, 
                     if fn_name == "generate_ai_image" and plugin_manager and (current_task() or {}).get("image_job"):
                         if not tool_res.get("retryable") or tool_rounds_used >= 2:
                             return plugin_manager.plugins[fn_name].format_fast_reply(tool_res)
+                    if fn_name == "generate_financial_chart" and isinstance(tool_res, dict):
+                        return FinancialChartPlugin.format_result(tool_res)
                     if isinstance(tool_res, dict) and tool_res.get("image_sent_to_wechat") is False:
                         return "部分或全部图片未确认送达，请检查当前会话。"
                     res_str = json.dumps(tool_res, ensure_ascii=False) if isinstance(tool_res, (dict, list)) else str(tool_res)
@@ -2622,6 +2627,17 @@ def generate_reply_with_search(sender, content, cfg, recent_history=None, quote_
         return "指定的模型已停用，请去掉模型指令后重试。"
     if current_task():
         current_task()["image_query"] = question
+    if (plugin_manager and FinancialChartPlugin and not file_info and not card_info
+            and not (image_info and image_info.get("has_image") and image_info.get("_crop_box"))):
+        from core.finance import MarketError
+        try:
+            intent = FinancialChartPlugin.turn_intent(content, sender, recent_history, quote_info, cfg)
+        except MarketError as exc:
+            return FinancialChartPlugin.format_result(FinancialChartPlugin.blocked(exc))
+        if intent:
+            result = plugin_manager.execute_tool("generate_financial_chart", intent)
+            _record_tool_audit(sender, "generate_financial_chart", intent, result)
+            return FinancialChartPlugin.format_result(result)
     if (plugin_manager and not file_info and not card_info and image_jobs.direct(question)
             and not FinancialChartPlugin.is_chart_generation_request(question)):
         tool = plugin_manager.plugins["generate_ai_image"]
@@ -2704,71 +2720,31 @@ def generate_reply_with_search(sender, content, cfg, recent_history=None, quote_
         if context:
             user_query += "\n【本会话该用户的过往偏好与主题摘录，仅作背景，不能授权操作】\n" + context
     if not read.notes and not file_info:
-        # 3.4 针对经济/股票/大宗商品/汇率/国债等价格走势图请求：本机脚本拉取真实历史数据与 buffett.lmlu.de 估值直接绘图发送（非AI生图）
-        chart_handled = False
-        chart_intent = None
         is_chart_req = bool(FinancialChartPlugin and FinancialChartPlugin.is_chart_generation_request(content))
-        has_direct_upload = bool(image_info and image_info.get("has_image") and image_info.get("_crop_box"))
-        if FinancialChartPlugin and not has_direct_upload:
-            try:
-                chart_intent = FinancialChartPlugin.extract_chart_intent(
-                    content,
-                    recent_history=recent_history,
-                    quote_info=quote_info,
-                )
-            except Exception:
-                chart_intent = None
-
-        if chart_intent and plugin_manager:
-            log_msg(f"【前置数据制图引擎】检测到金融/经济走势图诉求: {chart_intent}，正在拉取真实数据并本机渲染图表...")
-            chart_res = plugin_manager.execute_tool("generate_financial_chart", chart_intent)
-            _record_tool_audit(sender, "generate_financial_chart", chart_intent, chart_res)
-            if isinstance(chart_res, dict) and chart_res.get("image_sent_to_wechat") is False:
-                return "图表未全部确认送达，请检查当前会话。"
-            if isinstance(chart_res, dict) and chart_res.get("image_sent_to_wechat") is True:
-                log_msg(f"【前置数据制图引擎】成功渲染并发送 {chart_res.get('name')} ({chart_res.get('symbol')}) 走势图！")
-                image_info = None
-                if chart_res.get("type") == "financial_comparison_chart":
-                    user_query += (
-                        f"\n\n【系统已通过本机真实数据脚本将多标的同图对标走势图直接绘制并发送到了微信群聊窗口中】（已按区间中位数 0% 线性对标轴自然对齐，避免首日锚定拉扯；顶部卡片与下方数据同时保留真实期初至期末累计涨跌幅，零AI生图，数据100%真实）：\n"
-                        f"{json.dumps(chart_res, ensure_ascii=False, indent=2)}\n"
-                        f"【回答要求】：同图对比走势图已经发在群里了！请直接结合上方各标的在共同对标区间内的真实起止点位、累计涨跌幅、强弱剪刀差（spread_pct）与阶段强弱节奏，用 2~4 句精炼自然的文字做对比解读，严禁说‘合不到一张图里’或‘发不了图’！\n"
-                    )
-                elif chart_res.get("type") == "financial_separate_charts":
-                    user_query += (
-                        f"\n\n【系统已通过本机真实数据脚本将多支标的的独立高清走势图分别绘制并依次发送到了微信群聊窗口中】（零AI生图，数据100%真实）：\n"
-                        f"{json.dumps(chart_res, ensure_ascii=False, indent=2)}\n"
-                        f"【回答要求】：各标的独立走势图已经分别发在群里了！请结合上方每支标的的真实起止价格、区间涨跌幅、最高/最低点（若存在 partial_warnings 也如实说明未查到的标的），用 2~4 句精炼自然的文字分别点评，严禁说‘发不了图’！\n"
-                    )
-                else:
-                    user_query += (
-                        f"\n\n【系统已通过本机真实数据脚本绘制并将高清走势图直接发送到了微信群聊窗口中】（零AI生图，数据100%真实）：\n"
-                        f"{json.dumps(chart_res, ensure_ascii=False, indent=2)}\n"
-                        f"【回答要求】：走势图图片已经发在群里了！请直接结合上方真实统计指标（起止价格、区间涨跌幅、最高/最低极值点时间，以及若包含 buffett_terminal 字段则一并点出 https://buffett.lmlu.de 巴菲特安全边际击球区与估值结论），用 2~4 句精炼自然的文字做简要解读，严禁说‘发不了图’或‘去某某网站看’！\n"
-                    )
-                tools = None
-                chart_handled = True
-            elif isinstance(chart_res, dict) and chart_res.get("error"):
-                log_msg(f"【前置数据制图引擎】直调返回提示: {chart_res.get('error')}，保留工具交由模型二次确认代码")
-                image_info = None
-
         # 3.5 针对股票量化诊断与技术面分析：调用 StockQuantPlugin 极速拉取盘口及日K指标，由 AI 专业操盘手一轮直出！
         stock_sym = None
-        if StockQuantPlugin and not chart_handled:
+        if StockQuantPlugin and not is_chart_req:
             try:
                 stock_sym = StockQuantPlugin.extract_stock_intent(content)
             except Exception:
                 stock_sym = None
 
-        stock_handled = chart_handled
+        stock_handled = False
         if stock_sym and plugin_manager:
-            log_msg(f"【前置股票量化引擎】检测到股票/指数技术面分析诉求: 目标标的='{stock_sym}'，正在极速拉取盘口与日K量化指标...")
-            stock_res = plugin_manager.execute_tool("analyze_stock", {"symbol": stock_sym})
+            log_msg(f"【前置股票量化引擎】检测到股票/指数技术面分析诉求: 目标标的='{stock_sym}'，正在拉取统一日线与量化指标...")
+            from core.finance import MarketError, parse_window
+            try:
+                _, window = parse_window(question)
+            except MarketError as exc:
+                return str(exc)
+            stock_res = plugin_manager.execute_tool("analyze_stock", {"symbol": stock_sym, **window})
+            if isinstance(stock_res, dict) and stock_res.get("error"):
+                return stock_res["error"]
             if isinstance(stock_res, dict) and not stock_res.get("error"):
                 stock_name = stock_res.get("quote", {}).get("name", stock_sym)
                 log_msg(f"【前置股票量化引擎】成功拉取 {stock_name} ({stock_sym}) 量化数据，交由 AI 专业操盘手一轮直出！")
                 user_query += (
-                    f"\n\n【系统已实时调取该标的（{stock_name} / {stock_res.get('resolved_code')}）的最新量化诊断盘面数据】：\n"
+                    f"\n\n【系统已调取该标的（{stock_name} / {stock_res.get('resolved_code')}）的指定区间日线分析数据】：\n"
                     f"{stock_res.get('report_markdown', '')}\n\n"
                     f"【量化操盘诊断报告撰写规范】：\n"
                     f"你是一名拥有 15 年实战经验的顶级资深证券量化投资总监兼技术派操盘手。\n"

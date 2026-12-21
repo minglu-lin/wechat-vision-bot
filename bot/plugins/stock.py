@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Stock Quant Plugin: Multi-Market Real-Time Quotes & Quantitative Diagnostic Engine
+Stock Quant Plugin: Multi-Market Daily Quotes & Quantitative Diagnostic Engine
 Supports China A-Shares (SH/SZ/BJ), Hong Kong Stocks, US Stocks, Indices, and ETFs.
-Provides zero-key real-time quotes, K-lines, MA, BOLL, MACD, KDJ, RSI, CYQ chip distribution,
+Provides daily quotes, K-lines, MA, BOLL, MACD, KDJ, RSI, CYQ chip distribution,
 and Pivot Points support/resistance boundaries.
 """
 
@@ -22,6 +22,7 @@ from core.markets import observations
 
 # Comprehensive Chinese Aliases mapping to standard symbols
 NAME_TO_CODE = {
+    "深演智能": "02723",
     # Domestic Indices
     "上证指数": "sh000001", "上证": "sh000001", "大盘": "sh000001", "沪指": "sh000001",
     "深证成指": "sz399001", "深成指": "sz399001",
@@ -505,169 +506,6 @@ class StockDataEngine:
             return "", "unknown", "", "", ""
         return ticker, "us_share", f"s_us{ticker}", f"us{ticker}", f"105.{ticker}"
 
-    @staticmethod
-    def _safe_float(val: Any, default: Optional[float] = None) -> Optional[float]:
-        try:
-            if val is None or val == "" or val == "None" or val == "-":
-                return default
-            return float(val)
-        except (ValueError, TypeError):
-            return default
-
-    @classmethod
-    def fetch_realtime_quote(cls, tencent_code: str, market_type: str, fallback_symbol: str) -> Dict[str, Any]:
-        """Fetch ultra-low latency pan-kou quote from Tencent API."""
-        url = f"https://qt.gtimg.cn/q={tencent_code}"
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=4) as resp:
-                raw_bytes = resp.read()
-                raw_text = raw_bytes.decode("gbk", errors="ignore")
-        except Exception as e:
-            return {"error": f"行情接口请求超时: {e}"}
-
-        if not raw_text or "=" not in raw_text or "none_match" in raw_text:
-            return {"error": f"未找到标的‘{fallback_symbol}’的实时行情"}
-
-        line = raw_text.split(";")[0].strip()
-        _, val = line.split("=", 1)
-        parts = val.strip('"').split("~")
-
-        quote = {
-            "symbol": fallback_symbol,
-            "raw_code": tencent_code,
-            "market_type": market_type,
-            "currency": "USD" if market_type == "us_share" else ("点" if "index" in market_type else ("HKD" if market_type == "hk_share" else "CNY")),
-        }
-
-        try:
-            if market_type == "us_share":
-                # Tencent US simple quote: [1]=name, [2]=ticker.suffix, [3]=price, [4]=chg, [5]=pct, [6]=volume, [7]=turnover, [8]=market_cap
-                quote["name"] = parts[1] if len(parts) > 1 else fallback_symbol
-                quote["ticker_with_suffix"] = parts[2] if len(parts) > 2 else fallback_symbol
-                quote["price"] = cls._safe_float(parts[3] if len(parts) > 3 else None, 0.0)
-                quote["change"] = cls._safe_float(parts[4] if len(parts) > 4 else None, 0.0)
-                quote["pct_change"] = cls._safe_float(parts[5] if len(parts) > 5 else None, 0.0)
-                quote["volume"] = cls._safe_float(parts[6] if len(parts) > 6 else None, 0.0)
-                quote["turnover"] = cls._safe_float(parts[7] if len(parts) > 7 else None, 0.0)
-                quote["market_cap_usd"] = cls._safe_float(parts[8] if len(parts) > 8 else None, 0.0)
-            elif "index" in market_type:
-                quote["name"] = parts[1] if len(parts) > 1 else fallback_symbol
-                quote["price"] = cls._safe_float(parts[3] if len(parts) > 3 else None, 0.0)
-                quote["prev_close"] = cls._safe_float(parts[4] if len(parts) > 4 else None, 0.0)
-                quote["open"] = cls._safe_float(parts[5] if len(parts) > 5 else None, 0.0)
-                quote["change"] = cls._safe_float(parts[31] if len(parts) > 31 else None, (quote["price"] - quote.get("prev_close", quote["price"])))
-                quote["pct_change"] = cls._safe_float(parts[32] if len(parts) > 32 else None, 0.0)
-                quote["high"] = cls._safe_float(parts[33] if len(parts) > 33 else None, quote["price"])
-                quote["low"] = cls._safe_float(parts[34] if len(parts) > 34 else None, quote["price"])
-            else:
-                # A-share and HK share
-                quote["name"] = parts[1] if len(parts) > 1 else fallback_symbol
-                quote["code"] = parts[2] if len(parts) > 2 else fallback_symbol
-                quote["price"] = cls._safe_float(parts[3] if len(parts) > 3 else None, 0.0)
-                quote["prev_close"] = cls._safe_float(parts[4] if len(parts) > 4 else None, 0.0)
-                quote["open"] = cls._safe_float(parts[5] if len(parts) > 5 else None, 0.0)
-                quote["volume"] = cls._safe_float(parts[6] if len(parts) > 6 else None, 0.0)
-                quote["change"] = cls._safe_float(parts[31] if len(parts) > 31 else None, 0.0)
-                quote["pct_change"] = cls._safe_float(parts[32] if len(parts) > 32 else None, 0.0)
-                quote["high"] = cls._safe_float(parts[33] if len(parts) > 33 else None, quote["price"])
-                quote["low"] = cls._safe_float(parts[34] if len(parts) > 34 else None, quote["price"])
-
-                raw_to = cls._safe_float(parts[37] if len(parts) > 37 else None, 0.0)
-                if market_type == "hk_share":
-                    # HK turnover is in raw HKD
-                    quote["turnover_yi"] = round(raw_to / 1e8, 2) if raw_to else 0.0
-                else:
-                    # A-share turnover is in 10k CNY (万元)
-                    quote["turnover_yi"] = round(raw_to / 10000.0, 2) if raw_to else 0.0
-
-                quote["turnover_rate"] = cls._safe_float(parts[38] if len(parts) > 38 else None, 0.0)
-                quote["pe_ttm"] = cls._safe_float(parts[39] if len(parts) > 39 else None, None)
-                quote["market_cap_yi"] = cls._safe_float(parts[44] if len(parts) > 44 else None, None)
-                quote["pb"] = cls._safe_float(parts[46] if len(parts) > 46 else None, None)
-
-                # Pan-kou Bid 1 / Ask 1
-                if len(parts) > 20 and parts[9] and parts[19]:
-                    quote["bid1"] = {"price": cls._safe_float(parts[9], 0.0), "volume": int(cls._safe_float(parts[10], 0))}
-                    quote["ask1"] = {"price": cls._safe_float(parts[19], 0.0), "volume": int(cls._safe_float(parts[20], 0))}
-        except Exception as ex:
-            quote["parse_warning"] = str(ex)
-
-        return quote
-
-    @classmethod
-    def fetch_klines(cls, kline_code: str, secid: str, market_type: str, limit: int = 60, us_suffix: str = "") -> List[Dict[str, Any]]:
-        """
-        Fetch historical daily K-lines with dual-source fallback (Tencent -> Eastmoney).
-        """
-        klines = []
-
-        # 1. Primary: Tencent K-line API
-        candidate_codes = []
-        if market_type == "us_share":
-            if us_suffix:
-                candidate_codes.append(f"us{us_suffix}")
-            candidate_codes.extend([f"{kline_code}.OQ", f"{kline_code}.N", f"{kline_code}.AM", kline_code])
-        else:
-            candidate_codes.append(kline_code)
-
-        for q_code in candidate_codes:
-            url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={q_code},day,,,{limit},qfq"
-            try:
-                req = urllib.request.Request(url, headers=cls.HEADERS)
-                with urllib.request.urlopen(req, timeout=4) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                    stock_info = data.get("data", {}).get(q_code, {})
-                    raw_bars = stock_info.get("qfqday") or stock_info.get("day", [])
-                    if len(raw_bars) >= 5:
-                        for b in raw_bars:
-                            if len(b) >= 6:
-                                klines.append({
-                                    "date": b[0], "source": "腾讯行情",
-                                    "open": float(b[1]),
-                                    "close": float(b[2]),
-                                    "high": float(b[3]),
-                                    "low": float(b[4]),
-                                    "volume": float(b[5]),
-                                    "turnover": 0.0,
-                                })
-                        if klines:
-                            return klines
-            except Exception:
-                continue
-
-        # 2. Fallback: Eastmoney K-line API
-        url_em = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
-        params = (
-            f"?secid={secid}&klt=101&fqt=1&lmt={limit}&end=20500101&iscca=1"
-            "&fields1=f1,f2,f3,f4,f5,f6"
-            "&fields2=f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61"
-        )
-        try:
-            req = urllib.request.Request(url_em + params, headers=cls.HEADERS)
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                raw_em = data.get("data", {}).get("klines", [])
-                for line in raw_em:
-                    parts = line.split(",")
-                    if len(parts) >= 6:
-                        klines.append({
-                            "date": parts[0], "source": "东方财富",
-                            "open": float(parts[1]),
-                            "close": float(parts[2]),
-                            "high": float(parts[3]),
-                            "low": float(parts[4]),
-                            "volume": float(parts[5]),
-                            "turnover": float(parts[10]) if len(parts) > 10 else 0.0,
-                        })
-                if klines:
-                    return klines
-        except Exception:
-            pass
-
-        return klines
-
-
 class TechnicalQuantEngine:
     """Pure-Python Technical Indicator & Quant Diagnostic Engine."""
 
@@ -967,7 +805,7 @@ _SAFE_TICKER_OR_CN = rf'(?:[A-Za-z0-9\.\^]{{1,8}}|(?:sh|sz|bj|hk)\d{{5,6}}|{_KNO
 class StockQuantPlugin(BasePlugin):
     name = "analyze_stock"
     description = (
-        "查询并量化诊断全球股票（A股、港股、美股、指数ETF等）的实时盘口行情、"
+        "查询并量化诊断全球股票（A股、港股、美股、指数ETF等）的 Yahoo Finance 日线（含拆股复权，盘中可能变化）、"
         "日K线多空均线结构、MACD/KDJ/RSI指标、布林带形态、CYQ筹码集中度与主力获利盘分布、"
         "以及Pivot核心攻防支撑阻力位。"
     )
@@ -978,6 +816,9 @@ class StockQuantPlugin(BasePlugin):
                 "type": "string",
                 "description": "股票代码或中文名称，如：600519、NVDA、AAPL、00700、茅台、腾讯、英伟达、特斯拉、纳指、上证指数、标普500",
             },
+            "start_date": {"type":"string","description":"起始日 YYYY-MM-DD"},
+            "end_date": {"type":"string","description":"截止日 YYYY-MM-DD"},
+            "after_split": {"type":"boolean","description":"限定最近一次拆股生效日起"},
             "period": {
                 "type": "string",
                 "description": "K线周期，默认为 daily（日K）",
@@ -1019,6 +860,9 @@ class StockQuantPlugin(BasePlugin):
 
         has_intent = any(kw in t for kw in stock_kws)
 
+        explicit = re.search(r"(?<![A-Za-z0-9])(?:\d{1,5}\.HK|HK\d{4,5}|\d{6}\.(?:SS|SZ|SH|BJ))(?![A-Za-z0-9])", t, re.I)
+        if explicit:
+            return explicit.group()
         # 1. Known names/aliases
         for name in sorted(NAME_TO_CODE.keys(), key=len, reverse=True):
             if name in t:
@@ -1046,87 +890,59 @@ class StockQuantPlugin(BasePlugin):
 
         return None
 
-    def execute(self, symbol: str = "", **kwargs) -> dict:
-        sym = (symbol or kwargs.get("stock", "") or kwargs.get("code", "")).strip()
-        # Clean potential noise words
-        sym = re.sub(r'^(?:实时|最新|股票|查|看)', '', sym).strip()
-        sym = re.sub(r'(?:实时|最新|股票|股价|行情|多少钱|现价)$', '', sym).strip()
-        if not sym:
-            return {"error": "未提供有效的股票代码或名称"}
+    def execute(
+        self, symbol="", period="daily", start_date=None, end_date=None, after_split=False, **kwargs
+    ):
+        from .market_chart import MarketChartDataEngine
 
-        # 1. Normalize code and market routing (with automatic online search fallback if unknown or quote misses)
-        clean_code, market_type, tc_code, kline_code, secid = StockDataEngine.normalize_symbol(sym)
-        quote = None
-        if market_type != "unknown" and clean_code:
-            quote = StockDataEngine.fetch_realtime_quote(tc_code, market_type, clean_code)
-
-        if market_type == "unknown" or not clean_code or (isinstance(quote, dict) and "error" in quote):
-            tried = {f"{market_type}:{clean_code}"} if clean_code else set()
-            # Try Smartbox -> Yahoo Search -> Google Serper Web Search API
-            candidates = StockDataEngine.search_stock_candidates(sym, allow_web_search=True)
-            if not candidates:
-                candidates = [(ws, "web_search") for ws in StockDataEngine.resolve_via_web_search(sym)]
-            else:
-                # Append web search candidates lazily only if Smartbox/Yahoo fail below
-                pass
-            recovered = False
-            for cand_sym, _src in candidates:
-                c2, m2, t2, k2, s2 = StockDataEngine.normalize_symbol(cand_sym)
-                if m2 == "unknown" or not c2 or f"{m2}:{c2}" in tried:
-                    continue
-                tried.add(f"{m2}:{c2}")
-                q2 = StockDataEngine.fetch_realtime_quote(t2, m2, c2)
-                if isinstance(q2, dict) and "error" not in q2:
-                    clean_code, market_type, tc_code, kline_code, secid, quote = c2, m2, t2, k2, s2, q2
-                    recovered = True
-                    break
-            if not recovered:
-                for ws_sym in StockDataEngine.resolve_via_web_search(sym):
-                    c2, m2, t2, k2, s2 = StockDataEngine.normalize_symbol(ws_sym)
-                    if m2 == "unknown" or not c2 or f"{m2}:{c2}" in tried:
-                        continue
-                    tried.add(f"{m2}:{c2}")
-                    q2 = StockDataEngine.fetch_realtime_quote(t2, m2, c2)
-                    if isinstance(q2, dict) and "error" not in q2:
-                        clean_code, market_type, tc_code, kline_code, secid, quote = c2, m2, t2, k2, s2, q2
-                        recovered = True
-                        break
-
-        if market_type == "unknown" or not clean_code:
-            return {"error": f"未找到股票标的‘{sym}’"}
-        if not isinstance(quote, dict) or "error" in quote:
-            return quote if isinstance(quote, dict) else {"error": f"未找到标的‘{sym}’的实时行情"}
-
-        # 3. Extract US suffix if present
-        us_suffix = quote.get("ticker_with_suffix", "") if market_type == "us_share" else ""
-
-        # 4. Fetch 60 daily K-line bars
-        curr_price = quote.get("price", 0.0)
-        klines = StockDataEngine.fetch_klines(kline_code, secid, market_type, limit=60, us_suffix=us_suffix)
-
-        # 5. Compute Quantitative Indicators
-        quant = TechnicalQuantEngine.compute_all(klines, current_price=curr_price)
-
-        # 6. Build structured result
-        res = {
-            "query_symbol": sym,
-            "resolved_code": clean_code,
-            "market_type": market_type,
-            "quote": quote,
-            "quant": quant,
-            "kline_count": len(klines),
-        }
-
-        # Build readable report markdown
+        sym = (symbol or kwargs.get("stock") or kwargs.get("code") or "").strip()
+        sym = re.sub(r"^(?:实时|最新|股票|查|看)|(?:实时|最新|股票|股价|行情|多少钱|现价)$", "", sym)
+        series = MarketChartDataEngine.resolve_and_fetch(
+            sym,
+            "3m" if period in ("daily", "1d", "day") else period,
+            start_date=start_date,
+            end_date=end_date,
+            after_split=after_split,
+        )
+        if series.get("error"):
+            return series
+        bars = series["bars"]
+        last = bars[-1]
+        price, previous = last["close"], bars[-2]["close"]
+        quote = dict(
+            name=series["name"],
+            price=price,
+            change=price - previous,
+            pct_change=100 * (price / previous - 1) if previous else 0,
+            currency=series.get("currency", ""),
+            volume=last.get("volume", 0),
+            high=last.get("high", price),
+            low=last.get("low", price),
+            source=series["source"],
+            asof=last["date"],
+        )
+        res = dict(
+            query_symbol=sym,
+            resolved_code=series["symbol"],
+            quote=quote,
+            quant=TechnicalQuantEngine.compute_all(bars, current_price=price),
+            kline_count=len(bars),
+            adjustment=series.get("adjustment"),
+            splits=series.get("splits", []),
+        )
         res["report_markdown"] = self._build_quant_report(res)
-        risk = observations(clean_code, klines)
+        risk = observations(series["symbol"], bars, series["source"])
         if risk:
             res["risk"] = risk
             vol = "样本不足" if risk["volatility"] is None else str(risk["volatility"]) + "%"
             res["report_markdown"] += (
                 f"\n{risk['source']} · {risk['start']} 至 {risk['end']}，区间收益 {risk['change']}%，"
-                f"最大回撤 {risk['drawdown']}%，日收益波动率 {vol}。")
+                f"最大回撤 {risk['drawdown']}%，日收益波动率 {vol}。"
+            )
+            if series.get("splits"):
+                res["report_markdown"] += " 已按拆股后股本口径统一价格。"
         return res
+
 
     def _build_quant_report(self, res: dict) -> str:
         q = res.get("quote", {})
@@ -1139,12 +955,12 @@ class StockQuantPlugin(BasePlugin):
         sign = "+" if chg > 0 else ""
 
         lines = [
-            f"📊 【{name} ({res.get('resolved_code')}) 量化操盘诊断】",
-            f"• 最新现价：{price:,.2f} {cur} ({sign}{pct:.2f}%)",
+            f"📊 【{name} ({res.get('resolved_code')}) 截至 {q.get('asof','')} 的日线】",
+            f"• 日线末值：{price:,.2f} {cur} ({sign}{pct:.2f}%)",
         ]
 
         if "high" in q and "low" in q:
-            lines.append(f"• 今日振幅：{q['low']:,.2f} ~ {q['high']:,.2f}")
+            lines.append(f"• 当日区间：{q['low']:,.2f} ~ {q['high']:,.2f}")
 
         # Valuation & Pan-kou
         val_parts = []
@@ -1210,12 +1026,12 @@ class StockQuantPlugin(BasePlugin):
 
         # Price card
         lines = [
-            f"📈 【{name} ({code}) 实时行情】",
-            f"• 最新现价：{price:,.2f} {cur} ({sign}{pct:.2f}%)",
+            f"📈 【{name} ({code}) {q.get('asof','')} 日线】",
+            f"• 日线末值：{price:,.2f} {cur} ({sign}{pct:.2f}%)",
         ]
 
         if "high" in q and "low" in q:
-            lines.append(f"• 今日区间：{q['low']:,.2f} ~ {q['high']:,.2f}")
+            lines.append(f"• 当日区间：{q['low']:,.2f} ~ {q['high']:,.2f}")
 
         # Turnover
         if q.get("turnover_yi"):

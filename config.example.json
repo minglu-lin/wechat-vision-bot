@@ -1,4 +1,6 @@
 {
+  "finance_charts": true,
+  "finance_context_minutes": 15,
   "image_model": "gpt-6.3-astra",
   "openai_api_key": "",
   "openai_api_keys": [],

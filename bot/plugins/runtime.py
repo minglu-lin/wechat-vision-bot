@@ -30,6 +30,7 @@ class Conversation:
     seen_msg_timestamps: dict = field(default_factory=dict)
     seen_content_timestamps: dict = field(default_factory=dict)
     audit: list = field(default_factory=list)
+    charts: dict = field(default_factory=dict)
     webpage: dict = field(default_factory=dict)
     cards: deque = field(default_factory=lambda: deque(maxlen=12))
     files: deque = field(default_factory=lambda: deque(maxlen=24))

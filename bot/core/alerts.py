@@ -14,9 +14,10 @@ def targets(cfg):
 
 def last_quote(symbol):
     from plugins.market_chart import MarketChartDataEngine
-    result = MarketChartDataEngine.resolve_and_fetch(symbol, "1mo")
+    expected, _ = MarketChartDataEngine.resolve_symbol(symbol)
+    result = MarketChartDataEngine.resolve_and_fetch(expected, "1mo")
     if (not result or result.get("is_macro") or not result.get("bars")
-            or str(result.get("symbol") or "").upper() != symbol.upper()):
+            or result.get("symbol") != expected):
         raise ValueError("no quote")
     bar = result["bars"][-1]
     return float(bar["close"]), bar["date"][:10], str(result.get("source", ""))[:90]
@@ -44,7 +45,8 @@ class Alerts:
             if not (now < due <= now+366*86400 and 1 <= len(text) <= 300):
                 raise ValueError("请输入未来一年内的时间和 1 至 300 字的提醒")
         elif kind == "price":
-            symbol = str(body.get("symbol") or "").strip().upper()
+            from .finance import canonical
+            symbol = canonical(body.get("symbol"))
             threshold = float(body.get("threshold") or 0)
             direction = body.get("direction")
             if not (re.fullmatch(r"[A-Z0-9^][A-Z0-9.^=-]{0,15}", symbol)

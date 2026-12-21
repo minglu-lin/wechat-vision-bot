@@ -110,7 +110,18 @@ section{display:none;gap:18px;min-width:0}section.active{display:grid}article,.s
 <div class="note wide">仅在自动回复开启且目标会话已在微信中通过校验时发送。超出一小时未匹配将过期。行情每条约 15 分钟检查一次，使用最近可得收盘价，规则 30 天有效。</div>
 <div class="actions"><button class="primary">创建提醒</button></div></form></article>
 <article><div class="head"><h2>提醒记录</h2><small>提交结果不明确时不会重复发送</small></div><div id="alerttable"></div></article></section>
-<section id="finance"><article><div class="head"><h2>近期行情分析</h2><small>最近 16 条</small></div><p class="note">同图比较使用共同起止日。区间收益和最大回撤从完整收盘价序列计算。波动率为相邻观测收益的样本标准差，未年化。</p><div id="markettable"></div></article></section>
+<section id="finance">
+<div class="stats" id="chartStats"></div>
+<article><div class="head"><h2>行情图请求</h2><small id="chartRate"></small></div>
+<div id="chartJobs"></div>
+<p class="note">每次请求计一次。多图全部确认才计为成功。股票价格使用 Yahoo Finance 日线，含拆股折算，不含分红再投资。异常折算分界需与独立原始收盘价核对，通过后才可发图。</p></article>
+<article><div class="head"><h2>行情图设置</h2><small id="chartState"></small></div>
+<form class="fields" id="finance_policy">
+<label class="check"><input type="checkbox" name="finance_charts"> 允许发送行情图</label>
+<label>同一用户在本会话中可追问改图的时长（分钟）<input name="finance_context_minutes" type="number" min="1" max="60" required></label>
+<div class="wide"><button class="primary" type="submit">保存行情设置</button></div>
+</form></article>
+<article><div class="head"><h2>近期行情分析</h2><small>最近 16 条</small></div><p class="note">同图比较使用共同起止日。区间收益和最大回撤从完整收盘价序列计算。波动率为相邻观测收益的样本标准差，未年化。</p><div id="markettable"></div></article></section>
 </main><div id="toast" role="status" hidden></div>
 <script>
 'use strict';
@@ -130,6 +141,8 @@ function navigate(){
  window.scrollTo(0,0);
 }
 addEventListener('hashchange',navigate);navigate();
+let financeDirty=false;
+$('finance_policy').oninput=()=>{financeDirty=true};
 let current=null,policyDirty=false,loading=false,busy=false,refreshPending=false,toastTimer;
 $('policy').oninput=()=>{policyDirty=true};
 function toast(message,bad=false){clearTimeout(toastTimer);txt('toast',message);$('toast').className=bad?'bad':'ok';$('toast').hidden=false;toastTimer=setTimeout(()=>$('toast').hidden=true,4200)}
@@ -139,6 +152,27 @@ const status=s=>tag(label[s]||s,['ok','confirmed','active'].includes(s)?'ok':['f
 const empty=s=>'<div class="empty">'+esc(s)+'</div>';
 function table(id,head,rows,msg='所选时段暂无记录'){
  html(id,rows.length?'<div class="scroll"><table><thead><tr>'+head.map(h=>'<th scope="col">'+esc(h)+'</th>').join('')+'</tr></thead><tbody>'+rows.map(row=>'<tr>'+row.map(x=>'<td>'+x+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>':empty(msg));
+}
+function renderFinance(d){
+ const c=d.charting, p=d.finance_policy, f=$('finance_policy').elements;
+ if(!financeDirty){
+  f.finance_charts.checked=p.finance_charts;
+  f.finance_context_minutes.value=p.finance_context_minutes;
+ }
+ html('chartState',p.finance_charts?tag('允许发送','ok'):tag('暂停发送','warn'));
+ html('chartStats',[['制图请求',c.total],['已确认',c.sent],['已拦截',c.blocked],['未确认',c.uncertain]]
+  .map(([k,v])=>'<div class="stat"><small>'+k+'</small><strong>'+num(v)+'</strong></div>').join(''));
+ txt('chartRate','确认率 '+(c.total?pct(Math.round(1000*c.sent/c.total)/10):'—')+' · 涉及拆股 '+num(c.adjusted)+' 次');
+ const reasons={symbol:'标的不符或不明确',dates:'日期或参数无效',split:'拆股折算未通过',split_missing:'无可靠拆股事件',
+  invalid:'无效行情',period:'无法识别时间范围',coverage:'区间数据不足',jump:'价格异常跳变',render:'图片校验失败',disabled:'管理员暂停',
+  sender:'发送器不可用',source:'数据源异常',timeout:'任务超时',delivery:'投递未确认',context:'缺少同一用户的上文',declined:'未要求重发'};
+ const adj={verified:'已复核',adjusted:'已复权',repaired:'分界已校正',none:'—'};
+ table('chartJobs',['时间 / 标的','请求 / 实际区间','日线点数 / 数据源','拆股事件 / 复权','结果 / 原因','用时'],c.recent.map(r=>[
+  at(r.ts)+'<br>'+esc(r.symbol||'—'),esc(r.requested||'—')+'<br>'+esc(r.actual||'—'),
+  num(r.points)+'<br>'+esc(r.source||'—'),esc(r.event||'—')+'<br>'+esc(adj[r.adjustment]||'—')+' '+esc(r.boundary||''),
+  (r.status==='sent'?tag('已确认','ok'):r.status==='blocked'?tag('已拦截','bad'):tag('未确认','warn'))+
+   (r.reason?'<br>'+esc(reasons[r.reason]||r.reason):''),ms(r.elapsed)
+ ]),'所选时段没有行情图请求');
 }
 function chart(d){
  const buckets=Array.from({length:24},()=>({calls:0,success:0}));
@@ -310,7 +344,8 @@ function render(d){
  const old=$('targets').value,options=d.targets.map(v=>'<option value="'+esc(v)+'">'+chat(v)+'</option>').join('');
  if($('targets').dataset.signature!==options){html('targets',options);$('targets').dataset.signature=options;if(d.targets.includes(old))$('targets').value=old}
  table('alerttable',['目标','条件与内容','行情 / 时间','状态','操作'],d.alerts.map(r=>[chat(r.chat),'<div class="break">'+(r.kind==='time'?esc(r.text):esc(r.symbol)+(r.direction==='above'?' ≥ ':' ≤ ')+num(r.threshold))+'</div>',r.kind==='time'?at(r.due):esc((r.asof||'')+' '+(r.price??'')+' '+(r.source||'等待报价')),status(r.state),['armed','pending'].includes(r.state)?btn('cancel',r.id,'取消提醒'):'—']),'还没有提醒规则');
- table('markettable',['标的','区间','来源','区间收益','最大回撤','单期波动率'],d.markets.map(r=>[esc(r.asset),esc(r.start)+' — '+esc(r.end),esc(r.source),pct(r.change),pct(r.drawdown),pct(r.volatility)]),'尚未生成行情分析');
+ renderFinance(d);
+ table('markettable',['标的','区间','来源','区间收益','最大回撤','单期波动率'],d.markets.map(r=>[esc(r.asset),esc(r.start)+' — '+esc(r.end),esc(r.source)+(r.legacy?' '+tag('旧版未核验','warn'):''),pct(r.change),pct(r.drawdown),pct(r.volatility)]),'尚未生成行情分析');
 }
 async function request(payload){
  const res=await fetch('/api/operations'+(payload?'':'?hours='+$('period').value),{cache:'no-store',signal:AbortSignal.timeout(12000),...(payload?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}:{})});
@@ -326,7 +361,7 @@ async function refresh(){
 async function command(body,element){
  if(busy)return;busy=true;if(element)element.disabled=true;
  try{const result=await request(body);if(body.action==='preview')txt('previewcount','预计清理 '+result.count+' 条归属记录，未执行删除');
- else{if(body.action==='policy')policyDirty=false;if(body.action==='reading_policy')readingDirty=false;toast('已保存');if(['add','remind'].includes(body.action)){ $(body.action).reset();kindChanged() }}
+ else{if(body.action==='finance_policy')financeDirty=false;if(body.action==='policy')policyDirty=false;if(body.action==='reading_policy')readingDirty=false;toast('已保存');if(['add','remind'].includes(body.action)){ $(body.action).reset();kindChanged() }}
  }catch(e){toast(e.message,true)}finally{busy=false;if(element)element.disabled=false;await refresh()}
 }
 $('toggle').onclick=()=>{if(current&&confirm(current.policy.auto_reply?'暂停自动回复及提醒发送？':'开启自动回复及已授权提醒？'))command({action:'reply',enabled:!current.policy.auto_reply},$('toggle'))};
@@ -342,6 +377,7 @@ $('price').elements.model.oninput=ev=>{
 };
 document.querySelectorAll('form').forEach(form=>form.onsubmit=ev=>{ev.preventDefault();if(!current)return;
  const body={action:form.id,...Object.fromEntries(new FormData(form))};
+ if(form.id==='finance_policy')body.finance_charts=form.elements.finance_charts.checked;
  if(form.id==='reading_policy')for(const key of Object.keys(current.reading_policy))body[key]=form.elements[key].checked;
  if(form.id==='policy'){for(const k of ['memory_enabled','knowledge_enabled','adaptive_routing'])body[k]=form.elements[k].checked;
  body.route_slow_ms=Number(body.seconds)*1000;const days=Number(body.history_retention_days);

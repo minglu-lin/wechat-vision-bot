@@ -239,13 +239,10 @@ class BotTests(unittest.TestCase):
         from plugins import market_chart as chart
         from plugins.runtime import reply_task
         bars = [dict(date="2026-01-01", close=1), dict(date="2026-01-02", close=2)]
-        stats = dict(first_close=1, last_close=2, pct_change=100, high_val=2, low_val=1,
-                     high_date="2026-01-02", low_date="2026-01-01", max_drawdown_pct=0)
         def fetch(symbol, period):
-            return dict(symbol=symbol, name=symbol, bars=bars)
+            return dict(symbol=symbol, name=symbol, bars=bars, source="Yahoo Finance")
         with reply_task("group:Team", {}), patch("time.sleep"), \
              patch.object(chart.MarketChartDataEngine, "resolve_and_fetch", side_effect=fetch), \
-             patch.object(chart.BuffettChartRenderer, "render", return_value=stats), \
              patch.object(images, "_IMAGE_SENDER", side_effect=[(True, "ok"), (False, "unconfirmed")]) as send:
             args = dict(symbols=["AAA", "BBB"], mode="separate")
             result = bot.plugin_manager.execute_tool("generate_financial_chart", args)
