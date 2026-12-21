@@ -315,3 +315,116 @@ class Finance(unittest.TestCase):
             clock.return_value = 62
             Engine.fetch_yahoo_chart(TICKER, since=0)
             self.assertEqual(network.call_count, 3)
+
+    @staticmethod
+    def equity_sample():
+        from datetime import datetime
+
+        data = sample()
+        data.update(instrument="EQUITY", exchange="HKG", market_offset=28800, latest_day="2026-10-20")
+        last = datetime.fromisoformat("2026-10-20T16:00:00+08:00").timestamp()
+        quote = dict(
+            price=dict(
+                symbol=TICKER,
+                quoteType="EQUITY",
+                exchange="HKG",
+                currency="HKD",
+                regularMarketTime=last,
+                regularMarketPrice={"raw": 60},
+                marketCap={"raw": 6_000_000_000},
+            ),
+            summaryDetail=dict(trailingPE={"raw": 20.25}, forwardPE={"raw": 10}),
+            defaultKeyStatistics=dict(
+                floatShares={"raw": 45_000_000},
+                impliedSharesOutstanding={"raw": 100_000_000},
+                trailingEps={"raw": 2.96},
+                priceToBook={"raw": 4.6},
+            ),
+        )
+        return data, quote
+
+    def test_public_statistics_only_for_requested_equity(self):
+        from core import equity
+
+        data, quote = self.equity_sample()
+
+        def script(symbol):
+            row = dict(quote, price=dict(quote["price"], symbol=symbol))
+            payload = json.dumps({"body": json.dumps({"quoteSummary": {"result": [row]}}), "status": 200})
+            return '<script type="application/json" data-sveltekit-fetched>' + payload + "</script>"
+
+        result = equity.parse_summary(script("OTHER") + script(TICKER), TICKER)
+        self.assertEqual(result["price"]["symbol"], TICKER)
+        metrics = equity.normalize(data, result)
+        self.assertEqual(metrics["market_cap"], 6e9)
+        self.assertEqual(metrics["float_cap"], 2.7e9)
+        self.assertEqual(metrics["pe_ttm"], 20.25)
+        self.assertEqual(metrics["pb"], 4.6)
+        self.assertEqual(metrics["shares"], 1e8)
+        quote["defaultKeyStatistics"]["trailingEps"] = {"raw": -0.06}
+        quote["summaryDetail"].pop("trailingPE")
+        metrics = equity.normalize(data, quote)
+        self.assertTrue(metrics["loss"])
+        self.assertIsNone(metrics["pe_ttm"])
+        self.assertIsNone(equity.parse_summary(script("OTHER"), TICKER))
+
+    def test_stock_fields_not_mixed_across_dates_or_currencies(self):
+        from core import equity
+
+        data, quote = self.equity_sample()
+        for key, value in (
+            ("currency", "USD"),
+            ("symbol", "NIO"),
+            ("quoteType", "ETF"),
+            ("exchange", "NYQ"),
+            ("regularMarketTime", 0),
+            ("regularMarketPrice", 6),
+        ):
+            with self.subTest(key=key):
+                self.assertIsNone(
+                    equity.normalize(data, dict(quote, price=dict(quote["price"], **{key: value})))
+                )
+        quote["defaultKeyStatistics"].update(
+            floatShares={"raw": 120_000_000}, priceToBook={"raw": float("nan")}
+        )
+        quote["summaryDetail"].pop("trailingPE")
+        quote["defaultKeyStatistics"].pop("trailingEps")
+        metrics = equity.normalize(data, quote)
+        self.assertIsNone(metrics["float_cap"])
+        self.assertIsNone(metrics["pb"])
+        self.assertIsNone(metrics["pe_ttm"])
+        self.assertFalse(metrics["loss"])
+
+    def test_chart_fundamentals_and_optional_data_failure(self):
+        from PIL import Image
+        from core import equity
+
+        data, quote = self.equity_sample()
+        with patch.object(
+            Engine, "fetch_yahoo_chart", side_effect=lambda *a, **kw: dict(data)
+        ), patch.object(equity, "public_summary", return_value=quote) as fetch:
+            result = Chart().execute(symbol=TICKER, period="max")
+            self.assertEqual(result["fundamentals"]["float_cap"], 2.7e9)
+            self.assertTrue(result["image_sent_to_wechat"])
+            with Image.open(result["image_path"]) as img:
+                full_height = img.height
+                self.assertGreater(full_height, 760)
+            fetch.reset_mock()
+            historical = Chart().execute(symbol=TICKER, start_date="2026-10-05", end_date="2026-10-15")
+            fetch.assert_not_called()
+            self.assertTrue(historical["image_sent_to_wechat"])
+            self.assertFalse(historical.get("fundamentals"))
+            fetch.side_effect = TimeoutError
+            limited = Chart().execute(symbol=TICKER, period="max")
+            self.assertTrue(limited["image_sent_to_wechat"])
+            self.assertFalse(limited.get("fundamentals"))
+            self.assertEqual(limited["risk"], result["risk"])
+            with Image.open(limited["image_path"]) as img:
+                self.assertLess(img.height, full_height)
+            data["instrument"] = "INDEX"
+            fetch.reset_mock()
+            index = Chart().execute(symbol=TICKER, period="1y")
+            fetch.assert_not_called()
+            self.assertTrue(index["image_sent_to_wechat"])
+            with Image.open(index["image_path"]) as img:
+                self.assertEqual(img.size, (1280, 760))

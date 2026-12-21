@@ -14,6 +14,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live-quotes", required=True, action="store_true")
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--equities", action="store_true", help="Also verify NIO and AAPL stock statistics")
     args = parser.parse_args()
     if not __debug__:
         raise RuntimeError("Tests require assertions")
@@ -46,7 +47,7 @@ def main():
             assert Path(path).is_file()
             return True, "isolated"
 
-        def turn(text, name=None):
+        def turn(text, name=None, symbol="2723.HK"):
             with reply_task("group:Demo", dict(sender="tester", content=text)):
                 reply = bot.generate_reply_with_search("tester", text, cfg, [])
                 result = current_task()["actions"]["generate_financial_chart"]
@@ -54,12 +55,13 @@ def main():
                     assert result["status"] == "blocked", reply
                     return
                 assert result.get("image_sent_to_wechat"), reply
-                assert result["symbol"] == "2723.HK" and result["source"] == "Yahoo Finance"
+                assert result["symbol"] == symbol and result["source"] == "Yahoo Finance"
                 assert (
                     result["date_range"] in reply
                     and result["max_drawdown_pct"] == result["risk"]["drawdown"]
                 )
-                assert result["max_drawdown_pct"] > -90, reply
+                if symbol == "2723.HK":
+                    assert result["max_drawdown_pct"] > -90, reply
                 print(
                     name,
                     result["date_range"],
@@ -73,7 +75,8 @@ def main():
                 )
                 if args.output and name != "repeat":
                     args.output.mkdir(parents=True, exist_ok=True)
-                    with (args.output / ("deepzero-" + name + ".png")).open("xb") as dest:
+                    prefix = "deepzero-" if symbol == "2723.HK" else "quote-"
+                    with (args.output / (prefix + name + ".png")).open("xb") as dest:
                         with open(result["image_path"], "rb") as image:
                             shutil.copyfileobj(image, dest)
                 return result
@@ -99,6 +102,7 @@ def main():
                 symbol="深演智能", start_date="2026-06-01", end_date="2026-09-30"
             )
             assert analysis["risk"] == custom["risk"]
+            assert not custom.get("fundamentals"), "Historical chart included current financials"
             turn("画02723.HK 2026-10-16至2026-09-30的股价图")
             stats = monitor.store.chart_stats(24)
             assert send.call_count == stats["sent"] == 4 and stats["blocked"] == 1
@@ -112,6 +116,29 @@ def main():
                 "boundary",
                 stats["recent"][-1]["boundary"],
             )
+            if args.equities:
+                with patch.object(
+                    market_chart.MarketChartDataEngine, "fetch_buffett_terminal_data", return_value=None
+                ):
+                    for ticker, period in (("NIO", "上市以来"), ("AAPL", "近一年")):
+                        result = turn(f"画 {ticker} {period}的股价图", ticker.lower(), ticker)
+                        f = result["fundamentals"]
+                        assert f["asof"] == result["date_range"][-10:] and f["currency"] == "USD"
+                        assert 0 < f["float_cap"] <= f["market_cap"]
+                        assert abs(f["float_cap"] / f["float_shares"] - result["latest_value"]) < 0.0001
+                        assert f["loss"] or (f["pe_ttm"] and f["pe_ttm"] > 0)
+                        print(
+                            ticker,
+                            "cap",
+                            round(f["market_cap"]),
+                            "free float",
+                            round(f["float_cap"]),
+                            "PE",
+                            "loss" if f["loss"] else round(f["pe_ttm"], 2),
+                            "PB",
+                            round(f["pb"], 2),
+                        )
+                assert send.call_count == 6
 
 
 if __name__ == "__main__":

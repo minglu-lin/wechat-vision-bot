@@ -28,7 +28,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from .base import BasePlugin
 from .runtime import private_dir, current_task, session, expired
-from core import finance
+from core import equity, finance
 from core.finance import MarketError
 from core.metrics import monitor
 from core.paths import settings
@@ -654,7 +654,7 @@ class BuffettChartRenderer:
         if abs_v >= 1_000_000:
             return f"{prefix}{val:,.0f}{suffix}"
         if abs_v >= 1000:
-            return f"{prefix}{val:,.1f}{suffix}" if abs_v < 10000 else f"{prefix}{val:,.0f}{suffix}"
+            return f"{prefix}{val:,.2f}{suffix}" if abs_v < 10000 else f"{prefix}{val:,.0f}{suffix}"
         if abs_v >= 10:
             return f"{prefix}{val:.2f}{suffix}"
         return f"{prefix}{val:.3f}{suffix}"
@@ -722,6 +722,90 @@ class BuffettChartRenderer:
             "mean_val": sum(closes) / len(closes),
         }
 
+    @staticmethod
+    def _equity_height(data):
+        if data.get("instrument") != "EQUITY" or data.get("is_macro"):
+            return 0
+        return 128 if data.get("fundamentals") else 58
+
+    @classmethod
+    def image_height(cls, data):
+        return (860 if data.get("buffett") else 760) + cls._equity_height(data)
+
+    @staticmethod
+    def _large_number(value, unit):
+        if value is None:
+            return "—"
+        for multiple, name in ((1e12, "万亿"), (1e8, "亿"), (1e4, "万")):
+            if value >= multiple:
+                return f"{value/multiple:,.2f} {name}{unit}"
+        return f"{value:,.0f} {unit}"
+
+    @classmethod
+    def _equity_strip(cls, draw, data, scale, left, right, top):
+        """Two compact rows, with market values aligned to the last unrounded daily price."""
+        S = scale
+        details = data.get("fundamentals")
+        width = (right - left) / 6
+        last, previous = data["bars"][-1], data["bars"][-2]["close"]
+        currency = data["currency"]
+        unit = {"USD": "美元", "CNY": "元", "HKD": "港元", "JPY": "日元", "TWD": "台币", "KRW": "韩元"}.get(
+            currency, " " + currency
+        )
+        label_font = cls._load_font(13 * S)
+        value_font = cls._load_font(19 * S, bold=True)
+        day_font = cls._load_font(15 * S, bold=True)
+        muted, text = (160, 179, 203, 255), (237, 244, 255, 255)
+        border = (49, 66, 91, 225)
+        money = (136, 203, 255, 255)
+        height = (cls._equity_height(data) - 12) * S
+        draw.rounded_rectangle(
+            [left, top, right, top + height], radius=10 * S, fill=(15, 25, 43, 255), outline=border, width=S
+        )
+        day_top = top
+        if details:
+            pe = details["pe_ttm"]
+            pe_text = "亏损" if details["loss"] else (f"{pe:,.2f} 倍" if pe else "—")
+            pb = details["pb"]
+            cells = [
+                ("总市值", cls._large_number(details["market_cap"], unit), money),
+                ("自由流通市值（估）", cls._large_number(details["float_cap"], unit), money),
+                ("市盈率  PE (TTM)", pe_text, (252, 177, 137, 255) if details["loss"] else text),
+                ("市净率  PB", f"{pb:,.2f} 倍" if pb else "—", text),
+                ("折算总股本", cls._large_number(details["shares"], "股"), text),
+                ("自由流通股", cls._large_number(details["float_shares"], "股"), text),
+            ]
+            for i, (label, value, color) in enumerate(cells):
+                x = int(left + i * width)
+                if i:
+                    draw.line((x, top + 13 * S, x, top + 58 * S), fill=border, width=S)
+                draw.text((x + 16 * S, top + 10 * S), label, font=label_font, fill=muted)
+                font = value_font
+                for size in (17, 15, 13):
+                    if draw.textlength(value, font=font) <= width - 26 * S:
+                        break
+                    font = cls._load_font(size * S, bold=True)
+                draw.text((x + 16 * S, top + 31 * S), value, font=font, fill=color)
+            day_top = top + 71 * S
+            draw.line((left + 14 * S, day_top, right - 14 * S, day_top), fill=border, width=S)
+
+        daily = [
+            ("开盘", cls._fmt_num(last["open"])),
+            ("最高", cls._fmt_num(last["high"])),
+            ("最低", cls._fmt_num(last["low"])),
+            ("前收", cls._fmt_num(previous)),
+            ("成交量", cls._large_number(last.get("volume"), "股")),
+            ("振幅", f"{100*(last['high']-last['low'])/previous:.2f}%"),
+        ]
+        for i, (label, value) in enumerate(daily):
+            x = int(left + i * width) + 16 * S
+            draw.text((x, day_top + 13 * S), label, font=label_font, fill=muted)
+            vx = x + draw.textlength(label, font=label_font) + 9 * S
+            font = (
+                day_font if vx + draw.textlength(value, font=day_font) <= x + width - 24 * S else label_font
+            )
+            draw.text((vx, day_top + 12 * S), value, font=font, fill=text)
+
     @classmethod
     def render(cls, chart_data: Dict[str, Any], out_path: str) -> Dict[str, Any]:
         bars = chart_data["bars"]
@@ -745,7 +829,8 @@ class BuffettChartRenderer:
         # 2x supersampling canvas
         S = 2
         W = 1280 * S
-        H = (860 if bt else 760) * S
+        extra_height = cls._equity_height(chart_data)
+        H = cls.image_height(chart_data) * S
 
         bg_img = Image.new("RGBA", (W, H), (6, 10, 18, 255))
         draw = ImageDraw.Draw(bg_img)
@@ -778,9 +863,16 @@ class BuffettChartRenderer:
         title_str = str(chart_data.get("name") or chart_data.get("symbol"))
         sym_str = str(chart_data.get("symbol") or "")
         y_hdr = 34 * S
+        if extra_height:
+            exchange = str(chart_data.get("exchange_label") or chart_data.get("exchange") or "")
+            sym_str = "  ·  ".join(filter(None, (sym_str,exchange)))
+            if draw.textlength(title_str,font=f_title) > 490*S:
+                while title_str and draw.textlength(title_str+"…",font=f_title) > 490*S:
+                    title_str = title_str[:-1]
+                title_str += "…"
         draw.text((pad_x, y_hdr), title_str, font=f_title, fill=(248, 250, 252, 255))
         tb = draw.textbbox((pad_x, y_hdr), title_str, font=f_title)
-        if sym_str and sym_str.lower() not in title_str.lower():
+        if sym_str and (extra_height or sym_str.lower() not in title_str.lower()):
             bx1 = tb[2] + 12 * S
             by1 = y_hdr + 6 * S
             sb = draw.textbbox((0, 0), sym_str, font=f_ticker)
@@ -795,14 +887,25 @@ class BuffettChartRenderer:
             sub_line += f"   ·   采集 {chart_data['captured']} (UTC+8)"
         draw.text((pad_x, y_hdr + 40 * S), sub_line, font=f_sub, fill=(148, 163, 184, 255))
 
-        # Right side price & period change badge
-        is_up = stats["diff"] >= 0
+        # A stock's day change and its return over the requested range are distinct.
+        day_diff = stats["last_close"] - bars[-2]["close"]
+        is_up = (day_diff if extra_height else stats["diff"]) >= 0
         main_accent = (16, 185, 129) if is_up else (239, 68, 68)
         pill_bg = (16, 185, 129, 38) if is_up else (239, 68, 68, 38)
         pill_fg = (110, 231, 183, 255) if is_up else (252, 165, 165, 255)
 
         price_str = cls._fmt_num(stats["last_close"], currency)
-        if is_macro:
+        if extra_height:
+            day_pct = 100*day_diff/bars[-2]["close"]
+            decimals = 3 if stats["last_close"] < 10 else 2
+            chg_str = f"{day_diff:+.{decimals}f}   {day_pct:+.2f}%"
+            daily_date = bars[-1]["date"] + "  ·  当日涨跌"
+            if not chart_data.get("fundamentals"):
+                historical = bars[-1]["date"] != chart_data.get("latest_day")
+                daily_date += "  ·  历史区间" if historical else "  ·  估值暂缺"
+            draw.text((W-pad_x-draw.textlength(daily_date,font=f_sub),y_hdr+40*S),daily_date,
+                      font=f_sub,fill=(160,179,203,255))
+        elif is_macro:
             sign = "+" if stats["diff"] >= 0 else ""
             chg_str = f"{sign}{stats['diff']:.2f} ({ '▲' if is_up else '▼' })"
         else:
@@ -826,7 +929,9 @@ class BuffettChartRenderer:
         draw.text((px1 - pr_w - 14 * S, y_hdr - 2 * S), price_str, font=f_price, fill=(248, 250, 252, 255))
 
         # 2. KPI Strip (4 cards)
-        kpi_y1 = 104 * S
+        if extra_height:
+            cls._equity_strip(odraw,chart_data,S,pad_x,W-pad_x,104*S)
+        kpi_y1 = (104 + extra_height) * S
         kpi_h = 66 * S
         kpi_gap = 14 * S
         kpi_w = (W - 2 * pad_x - 3 * kpi_gap) // 4
@@ -844,7 +949,7 @@ class BuffettChartRenderer:
             c4_val = (f"{'+' if stats['cagr_pct'] >= 0 else ''}{stats['cagr_pct']:.2f}%" if stats["cagr_pct"] is not None else f"{stats['max_drawdown_pct']:.2f}%")
             c4_sub = f"最大回撤 {stats['max_drawdown_pct']:.1f}%" if stats["cagr_pct"] is not None else f"样本 {len(bars)} 个交易周期"
             kpis = [
-                ("区间涨跌幅", f"{sign}{stats['pct_change']:.2f}%", f"期初 {cls._fmt_num(stats['first_close'], currency)}", pill_fg[:3]),
+                ("区间涨跌幅", f"{sign}{stats['pct_change']:.2f}%", f"期初 {cls._fmt_num(stats['first_close'], currency)}", (110,231,183) if stats["diff"]>=0 else (252,165,165)),
                 ("区间最高价", cls._fmt_num(stats["high_val"], currency), f"日期 {stats['high_date']}", (110, 231, 183)),
                 ("区间最低价", cls._fmt_num(stats["low_val"], currency), f"日期 {stats['low_date']}", (252, 165, 165)),
                 (c4_title, c4_val, c4_sub, (252, 211, 77)),
@@ -982,7 +1087,9 @@ class BuffettChartRenderer:
 
         # Gradient fill under price curve
         pts = [(idx_to_x(i), val_to_y(b["close"])) for i, b in enumerate(plot_bars)]
-        line_rgb = (59, 130, 246) if is_macro else main_accent
+        line_rgb = (59, 130, 246) if is_macro else (
+            (16, 185, 129) if stats["diff"] >= 0 else (239, 68, 68)
+        )
 
         if len(pts) >= 2:
             grad = Image.new("RGBA", (W, H), (0, 0, 0, 0))
@@ -1120,6 +1227,10 @@ class BuffettChartRenderer:
             wb = odraw.textbbox((0, 0), wm, font=f_kpi_sub)
             odraw.text((W - pad_x - (wb[2] - wb[0]), H - 34 * S), wm, font=f_kpi_sub, fill=(100, 116, 139, 220))
 
+        if chart_data.get("fundamentals"):
+            note = "估值按区间末价折算  ·  流通市值按自由流通股数估算"
+            position = (pad_x + 14*S, H-50*S) if bt else (pad_x, H-34*S)
+            odraw.text(position,note,font=f_kpi_sub,fill=(137,158,186,255))
         final_rgba = Image.alpha_composite(bg_img, overlay)
         resample_mode = getattr(getattr(Image, "Resampling", Image), "LANCZOS")
         final_rgb = final_rgba.convert("RGB").resize((W // S, H // S), resample=resample_mode)
@@ -2332,7 +2443,9 @@ class FinancialChartPlugin(BasePlugin):
             )
             if not data.get("is_macro"):
                 result["risk"] = observations(data["symbol"], bars, result["source"])
-        height = 860 if len(items) > 1 or data.get("buffett") else 760
+            if data.get("fundamentals"):
+                result["fundamentals"] = data["fundamentals"]
+        height = 860 if len(items) > 1 else BuffettChartRenderer.image_height(data)
         with Image.open(path) as img:
             if img.format != "PNG" or img.size != (1280, height):
                 raise MarketError("render", "行情图片格式或尺寸异常。")
@@ -2452,6 +2565,13 @@ class FinancialChartPlugin(BasePlugin):
                 ),
                 boundary=" / ".join(i["boundary"] for i in items if i.get("boundary")),
             )
+            # Only stock charts have space for per-security metrics. No web fetch for comparisons.
+            if len(items) == 1:
+                items[0]["fundamentals"] = equity.snapshot(items[0])
+            elif mode == "separate":
+                with ThreadPoolExecutor(max_workers=3) as pool:
+                    for item, info in zip(items, pool.map(equity.snapshot, items)):
+                        item["fundamentals"] = info
             # Optional valuation annotations must never supply OHLCV, dates or returns.
             if not end:
                 for item in items:

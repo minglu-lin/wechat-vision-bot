@@ -239,6 +239,11 @@ def yahoo_series(symbol, result, reference=None):
         name=meta.get("shortName") or meta.get("longName") or symbol,
         currency=meta.get("currency", ""),
         source="Yahoo Finance",
+        instrument=meta.get("instrumentType", ""),
+        exchange=meta.get("exchangeName", ""),
+        exchange_label=meta.get("fullExchangeName") or meta.get("exchangeName", ""),
+        market_offset=int(meta.get("gmtoffset") or 0),
+        latest_day=bars[-1]["date"] if bars else "",
         listing=day(first) if first is not None else "",
         **adjust(bars, events, reference),
     )
