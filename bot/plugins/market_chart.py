@@ -1857,14 +1857,15 @@ class FinancialChartPlugin(BasePlugin):
     )
 
     _TICKERS = re.compile(
-        r"(?<![A-Za-z0-9.])(?:\d{1,5}\.HK|HK\d{4,5}|\d{4,6}\.(?:KS|KQ|SS|SZ|BJ|TW|T)|"
+        r"(?<![A-Za-z0-9.])(?:\d{1,5}\.HK|HK\d{4,5}|\d{4,6}\.(?:KS|KQ|SS|SH|SZ|BJ|TW|T)|"
         r"(?:sh|sz|bj)?\d{5,6}|[A-Z]{1,5}\.[A-Z]{1,3})(?![A-Za-z0-9.])",re.I)
     _US_TICKER = re.compile(r"(?<![a-zA-Z0-9.^=\-])(?!(?:RSI|EMA|MACD|MA|IPO|ETF|K|GDP|PMI|CPI|PPI|YTD|MAX|VS|AI)(?![A-Z]))"
                             r"[A-Z]{1,5}(?:-[A-Z])?(?![a-zA-Z0-9.^=\-])")
+    _MARKET_SERIES = re.compile(r"股价|股票走势|行情|收盘价|市值|K线|分时线", re.I)
     _NO_CHART = re.compile(r"(?:(?:别|不要|不用|无需|不想|为什么|为啥|怎么又).{0,8}(?:画|发图|制图|绘图|绘制)|画的(?:是|啥)|数据源是哪)")
     _REDRAW = re.compile(r"(?:重[新]?画(?:图|一下)?|再画(?:图|一下)?|让你画图|只画|重绘|重做走势|换成|改成|改为|只看|只要|只显示)")
     _PAREN_TICKER_RE = re.compile(
-        r'[（\(]((?:sh|sz|bj)?\d{6}|\d{4,5}\.HK|\d{4,6}\.(?:KS|KQ|SS|SZ|BJ|TW|T)|[A-Z]{1,5}(?:\-[A-Z]{1,3})?|\^[A-Z0-9]+)[）\)]'
+        r'[（\(]((?:sh|sz|bj)?\d{6}|\d{4,5}\.HK|\d{4,6}\.(?:KS|KQ|SS|SH|SZ|BJ|TW|T)|[A-Z]{1,5}(?:\-[A-Z]{1,3})?|\^[A-Z0-9]+)[）\)]'
     )
 
     @staticmethod
@@ -1910,7 +1911,7 @@ class FinancialChartPlugin(BasePlugin):
         return f"raw:{s_low}"
 
     @classmethod
-    def is_chart_generation_request(cls, text: str) -> bool:
+    def is_chart_generation_request(cls, text: str, *, image_prompt: bool = False) -> bool:
         """Return True if the message asks the bot to generate/send a financial or macro data chart."""
         t = cls._clean_query_mentions(text)
         if not t:
@@ -1922,12 +1923,23 @@ class FinancialChartPlugin(BasePlugin):
             t,
         ) and not re.search(r'(?:给我|发给我|重画|画一|生成|放同一|一起画|同图)', t):
             return False
-        if any(w in t for w in ["重制", "P图", "p图", "把图里", "把照片", "壁纸", "表情包", "头像", "长啥样", "照片"]):
+        if any(w in t for w in (
+            "重制", "P图", "p图", "把图里", "把照片", "壁纸", "表情包", "头像", "长啥样", "照片",
+            "海报", "插画", "漫画", "图标",
+        )):
             return False
 
         if cls._NO_CHART.search(t):
             return False
-        if "图" not in t and not re.search(r"(?:绘制|画|作图|制图|曲线)",t) and re.search(r"分析|如何|怎么看|怎么样|判断|预测",t):
+        # Chinese draw requests often omit 图. A bare 走势 still needs a financial subject.
+        draw = re.search(r"画|绘制|绘出|制图|作图", t)
+        generate = "生成" in t and not re.search(r"分析|报告|文案|点评|摘要|文字", t)
+        if draw or generate or image_prompt:
+            if cls._MARKET_SERIES.search(t):
+                return True
+            if "走势" in t and (cls._US_TICKER.search(t) or cls._TICKERS.search(t) or cls._find_alias_in_text(t)):
+                return True
+        if "图" not in t and not draw and "曲线" not in t and re.search(r"分析|如何|怎么看|怎么样|判断|预测",t):
             return False
         if re.search(r"(?:绘制|画|作图|制图|生成.*图|走势图|曲线)",t) and (
                 cls._TICKERS.search(t) or finance.POST.search(t) or finance.IPO.search(t)
@@ -2034,7 +2046,7 @@ class FinancialChartPlugin(BasePlugin):
             prev_s = s
             s = re.sub(
                 r'^(?:请|麻烦|帮我|劳驾|能不能|可以)?(?:分别|各自|单独|分开|依次|逐个)?(?:把|将|用)?'
-                r'(?:给我|给出|给一下|给个|给|发给我|发出来|发一下|发下|发个|发|来一下|来个|来|画一下|画个|画|绘制一下|绘制|'
+                r'(?:给我|给出|给一下|给个|给|发给我|发出来|发一下|发下|发个|发|来一下|来个|来|画一下|画下|画个|画出|画|绘制一下|绘制|绘出|'
                 r'展示一下|展示|列出|贴出|放一下|对比一下|对比下|对比|比较一下|比较|叠加一下|叠加|生成一下|生成|'
                 r'看下|看看|查下|查一下|拉一下|贴一下|补一下)?'
                 r'(?:分别|各自|单独|分开)?'
@@ -2047,7 +2059,7 @@ class FinancialChartPlugin(BasePlugin):
         s = re.sub(
             r'(?:最近|近|过去)?(?:的)?(?:历史|实时|最新)?(?:巴菲特)?'
             r'(?:估值|安全边际|股价|股票|收盘价|价格|行情|走势|k线|K线|折线|曲线|数据|对比)?(?:的)?'
-            r'(?:走势图|股价图|价格图|行情图|k线图|K线图|折线图|曲线图|估值图|分时图|对比图|图表|图片|图)?'
+            r'(?:走势图?|股价图|价格图|行情图|k线图?|K线图?|折线图|曲线图?|估值图|分时图|对比图|图表|图片|图|趋势|变化)?'
             r'(?:发出来|发群里|发一下|发下|发给我|给我看下|给我看看|画出来|生成出来|拉出来)?[吗呢吧呀啊呗！!？?。～~]*$',
             '',
             s,

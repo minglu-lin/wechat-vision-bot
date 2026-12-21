@@ -7,7 +7,6 @@ and executes Fast-Path zero-latency matches.
 """
 
 import json
-import logging
 import re
 from typing import Dict, List, Optional, Tuple, Any
 
@@ -22,6 +21,8 @@ from .utilities import UtilitiesPlugin
 from .map_service import FoodSearchPlugin, LocalPlaceSearchPlugin, TransitRoutePlugin
 from .image_tools import GenerateImagePlugin, SearchImagePlugin, SendWebpageImagePlugin, register_image_sender
 from .market_chart import FinancialChartPlugin
+
+__all__ = ["PluginManager", "plugin_manager", "register_image_sender"]
 
 
 class PluginManager:
@@ -77,6 +78,15 @@ class PluginManager:
         if expired():
             return {"error": "任务已超时"}
         task = current_task()
+        if name == "generate_ai_image":
+            # Fast paths can strip the draw verb. Check both the original turn and the tool prompt.
+            turn = task or {}
+            question = turn.get("image_query") or (turn.get("target") or {}).get("content", "")
+            prompt = str(args.get("prompt") or "") if isinstance(args, dict) else ""
+            if ("generate_financial_chart" in turn.get("actions", {})
+                    or FinancialChartPlugin.is_chart_generation_request(question)
+                    or FinancialChartPlugin.is_chart_generation_request(prompt, image_prompt=True)):
+                return {"error": "股价图请使用真实行情工具 generate_financial_chart，取数失败时仅回复文字。"}
         actions = task["actions"] if task and name in (
             "generate_ai_image", "search_image", "send_webpage_image", "generate_financial_chart"
         ) else None

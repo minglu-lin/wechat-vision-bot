@@ -15,6 +15,7 @@ from core.storage import Store
 import bot_daemon as bot
 
 FIRST = "@Albot 深演智能（02723.HK）绘制一下他的股价图，从ipo后开始"
+JAC = "@Albot 画一下江淮汽车今年的股价走势"
 FOLLOW = "@Albot 他拆股过了，只画拆股后的"
 TICKER = "2723.HK"
 
@@ -55,6 +56,65 @@ class Finance(unittest.TestCase):
         ):
             self.send = p.start()
             self.addCleanup(p.stop)
+
+    def test_draw_trend_without_chart_suffix(self):
+        from core.finance import MarketError
+
+        for q, name, period in (
+            (JAC, "江淮汽车", "今年"),
+            ("@AIbot\u2005画一下600418.SH今年的股价走势", "600418.SH", "今年"),
+            ("画一下600418.SS今年的股价走势", "600418.SS", "今年"),
+            ("帮我画一下某某科技今年的股价走势", "某某科技", "今年"),
+            ("绘制一下比亚迪最近三个月的走势", "比亚迪", "最近三个月"),
+            ("画出蔚来今年的股价", "蔚来", "今年"),
+            ("生成一张江淮汽车年内K线", "江淮汽车", "年内"),
+            ("画一下AAPL今年的走势", "AAPL", "今年"),
+        ):
+            with self.subTest(q=q):
+                self.assertEqual(Chart.extract_chart_intent(q), dict(symbol=name, period=period))
+        for q in (
+            "江淮汽车今年的股价走势如何", "分析江淮汽车今年的股价走势", "不用画江淮汽车的股价走势",
+            "生成一份江淮汽车今年的股价走势分析报告", "帮我生成江淮汽车的股价点评文案",
+            "画一张江淮汽车的海报", "画一张600418.SH的宣传海报", "画一下今年的气温走势", "画一辆汽车",
+        ):
+            self.assertIsNone(Chart.turn_intent(q, "me", [], None, self.cfg), q)
+        with self.assertRaises(MarketError):
+            Chart.turn_intent("画一下今年的股价走势", "me", [], None, self.cfg)
+
+    def test_jac_real_chart_route_and_source_failure(self):
+        def run():
+            with reply_task("group:Team", dict(sender="tester", content=JAC)):
+                return bot.generate_reply_with_search("tester", JAC, self.cfg, [])
+
+        data = dict(sample(), symbol="600418.SS", name="江淮汽车", currency="CNY", splits=[])
+        with patch.object(bot, "load_config", return_value=self.cfg), patch.object(
+            bot, "_complete_turn", side_effect=AssertionError("no text model")
+        ), patch.object(bot.plugin_manager.plugins["generate_ai_image"], "execute", return_value={}) as art:
+            with patch.object(Engine, "fetch_yahoo_chart", return_value=data) as quotes:
+                reply = run()
+                art.assert_not_called()
+                self.assertIn("600418.SS", reply)
+                self.assertEqual(quotes.call_args.args[0], "600418.SS")
+                self.assertEqual(self.store.chart_stats(24)["sent"], 1)
+            with patch.object(Engine, "resolve_and_fetch", return_value={"error": "行情数据不可用"}):
+                self.assertIn("未发图", run())
+            self.send.assert_called_once()
+            art.assert_not_called()
+
+    def test_financial_plot_cannot_be_sent_to_image_model(self):
+        manager = bot.plugin_manager
+        with patch.object(manager.plugins["generate_ai_image"], "execute", return_value={}) as art:
+            for content, prompt in ((JAC, "生成提示卡"), ("请帮忙", "一下江淮汽车今年的股价走势")):
+                with reply_task("group:Team", dict(sender="tester", content=content)):
+                    result = manager.execute_tool("generate_ai_image", {"prompt": prompt})
+                    self.assertIn("行情", result.get("error", ""))
+            art.assert_not_called()
+            with reply_task("group:Team", dict(sender="tester", content="画一张江淮汽车的海报")):
+                manager.execute_tool("generate_ai_image", {"prompt": "江淮汽车的海报"})
+                art.assert_called_once()
+            with reply_task("group:Team", dict(sender="tester", content="画一堆金币")):
+                manager.execute_tool("generate_ai_image", {"prompt": "一堆金币，标价50000元"})
+                self.assertEqual(art.call_count, 2)
 
     def test_parse(self):
         from core.finance import parse_window
