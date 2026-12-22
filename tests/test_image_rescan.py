@@ -65,6 +65,62 @@ class RescanTests(unittest.TestCase):
         self.assertFalse(replies)
         return count
 
+    def test_resampled_bubble_preserves_changed_numbers(self):
+        from PIL import ImageFilter
+
+        old = self.a.filter(ImageFilter.GaussianBlur(.42))
+        self.assertTrue(pictures.same_render(old, self.a))
+        self.assertEqual(self.scan(old, 205), 1)
+        self.assertEqual(self.scan(self.a, 105, 16), 0)
+        edited = self.a.copy()
+        ImageDraw.Draw(edited).rectangle((41, 114, 48, 121), fill="black")
+        self.assertFalse(pictures.same_render(old, edited))
+        self.assertEqual(self.scan(edited, 56, 26), 1)
+
+    def test_resend_and_same_quoted_question_have_their_own_turn(self):
+        # A past image and the identical question were restored from disk.
+        q = "@Albot 查证一下这个图"
+        old = self.start-3450
+        p = bot.save_incoming_image("Alice", {"_img_bytes": pictures.png(self.a)}, self.a, old)
+        bot.save_msg("Alice", "[附图: 截图] 原图", image_path=p, msg_ts=old)
+        bot.save_msg("Alice", "[引用 Alice: 图片] "+q, msg_ts=old+10, is_mentioned=True)
+        bot.save_msg("bot", "old reply", is_bot=True, msg_ts=old+27)
+        _sessions.clear()
+        bot.init_db()
+        quote = dict(has_quote=True, quoted_sender="Alice", quoted_content="[图片]",
+                     _thumbnail=pictures.png(self.a.resize((50, 42), pictures.FILTER)))
+        def ask(seconds, picture=None):
+            items = []
+            if picture:
+                items.append(dict(sender="Alice", content="[图片]", is_incoming=True,
+                                  referenced_image=dict(has_image=True, _crop_box=(0, 0, *picture.size))))
+            items.append(dict(sender="Alice", content=q, is_incoming=True, is_mentioned=True, quote=quote))
+            with patch.object(time, "time", return_value=self.start+seconds):
+                return bot._process_batch(items, picture or self.a, self.key, False, {}, session(),
+                                          ["bot"], False, "", "mention_only", lambda *_: False)[1]
+        targets = ask(0, self.b)
+        self.assertEqual(len(targets), 1)
+        self.assertEqual(targets[0]["image"]["ts"], self.start)
+        self.assertFalse(ask(15, self.b))
+        self.assertFalse(ask(21))
+        # A different photo may arrive in one scan, and the same question in the next.
+        new = self.a.copy()
+        ImageDraw.Draw(new).rectangle((10, 15, 180, 117), fill="forestgreen")
+        self.scan(new, seconds=29)
+        quote["_thumbnail"] = pictures.png(new.resize((50, 42), pictures.FILTER))
+        targets = ask(40)
+        self.assertEqual(len(targets), 1)
+        self.assertEqual(targets[0]["image"]["ts"], self.start+29)
+        self.assertFalse(ask(51))
+
+    def test_equivalent_reposts_do_not_tie_in_quote_selection(self):
+        for im, age in [(self.a, 2400), (self.b, 13)]:
+            bot.save_incoming_image("Alice", {"_img_bytes": pictures.png(im)}, im, self.start-age)
+        quote = dict(has_quote=True, quoted_sender="Alice", quoted_content="图片",
+                     _thumbnail=pictures.png(self.a.resize((50, 42), pictures.FILTER)))
+        result = bot.image_matches("查证一下这个图", quote, "Bob")
+        self.assertEqual(result[0]["ts"], self.start-13)
+
     def test_quote_after_separator_and_after_restart(self):
         # The same bubble was scanned 15 seconds apart. The first crop includes a
         # line from the previous message above a clean gap, and the frame repaints.

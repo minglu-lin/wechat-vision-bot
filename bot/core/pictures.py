@@ -13,6 +13,7 @@ from .paths import received_dir
 FILTER = getattr(Image, "Resampling", Image).LANCZOS
 MULTI = re.compile(r"多[张幅图]|[两二三四2-4][张幅图]|对比|比较|这几张|差异|区别|一起看")
 INTENT = re.compile(r"长图|图里|图中|图上|看图|读图|这[张幅]|截图|照片|图片|这道题|刚才的图|上面.*图|上[一张幅]+图|提取|翻译")
+PHOTO_QUOTE = re.compile(r"图片|照片|截图|image|chart|缩略图", re.I)
 VISIBLE = re.compile(r"这[张幅个](?:长图|图(?!表)|截图|图片|照片|封面|预览)|长图|截图里|图[里中上]|读图|看图|视频号.{0,6}(?:封面|预览)")
 DETAIL = re.compile(r"提取|全部数据|长图|数字|原图|表格|公式|代码|高清|逐字|逐行|重新|再看|放大|坐标|看不清|仔细|细节|不对")
 
@@ -74,6 +75,29 @@ def _without_seam(im):
     return result
 
 
+def _resampled_bubble(a, b):
+    """Allow a distributed repaint, never a local edit or a match from a hash alone."""
+    if a.size != b.size or min(a.size) < 64 or max(a.size) > 720:
+        return False
+    diff = ImageChops.difference(a, b)
+    if max(hi for _, hi in diff.getextrema()) > 90:
+        return False
+    stat = ImageStat.Stat(diff)
+    if max(stat.mean) > 4.5 or max(stat.rms) > 10:
+        return False
+    # WeChat switches from a soft placeholder to a sharper render. Require
+    # widespread edge changes across the image, with the same local structure.
+    changed = diff.convert("L").point(lambda n: 255 if n >= 10 else 0)
+    if changed.histogram()[255] < a.width*a.height*.05:
+        return False
+    regions = changed.resize((4, 4), getattr(Image, "Resampling", Image).BOX)
+    if sum(regions.histogram()[5:]) < 8:
+        return False
+    smooth = ImageFilter.GaussianBlur(2)
+    residual = ImageChops.difference(a.filter(smooth), b.filter(smooth))
+    return max(hi for _, hi in residual.getextrema()) <= 21 and max(ImageStat.Stat(residual).rms) <= 3
+
+
 def same_render(a, b):
     """Align the bubble edges. Never discard a non-background pixel to fit a full frame."""
     if a.size == b.size and _same_pixels(a, b):
@@ -96,7 +120,11 @@ def same_render(a, b):
     r, bottom = min(a.width, b.width+dx), min(a.height, b.height+dy)
     if first[2] > r or first[3] > bottom or second[2]+dx > r or second[3]+dy > bottom:
         return False
-    return _same_pixels(a.crop((x, y, r, bottom)), b.crop((x-dx, y-dy, r-dx, bottom-dy)))
+    aligned_a = a.crop((x, y, r, bottom))
+    aligned_b = b.crop((x-dx, y-dy, r-dx, bottom-dy))
+    return _same_pixels(aligned_a, aligned_b) or (
+        first[2]-second[2] == dx and first[3]-second[3] == dy and _resampled_bubble(aligned_a, aligned_b)
+    )
 
 
 def scrolled_fragment(full, visible):
@@ -239,12 +267,15 @@ def _match_quote_thumbnail(data, candidates):
         inner = (2, 2, thumb.width-2, thumb.height-2)
         reference = thumb.crop(inner)
         scores = []
+        previews = []
         for record in candidates:
             with Image.open(record["image_path"]) as src:
                 if max(src.size) > 4096:
                     return None
+                native = max(src.size) <= 512
                 src.thumbnail((512, 512))
                 src = src.convert("RGB")
+            previews.append(src if native else None)
             best = float("inf")
             for pad in (0, 4):
                 if min(src.size) <= 2*pad:
@@ -256,10 +287,22 @@ def _match_quote_thumbnail(data, candidates):
             scores.append(best)
     except (OSError, ValueError, TypeError, Image.DecompressionBombError):
         return None
-    best, second = sorted(scores + [float("inf")])[:2]
-    if best <= 15 and second-best >= 5:
-        return candidates[scores.index(best)]
-    return None
+    best = min(scores)
+    if best > 15:
+        return None
+    # A repost can be a different message but the same visible picture. Only
+    # resolve a tie when the full crops agree, including small numeric details.
+    reference_index = winner = scores.index(best)
+    for index, score in enumerate(scores):
+        if index == reference_index:
+            continue
+        if (previews[reference_index] is not None and previews[index] is not None
+                and same_render(previews[reference_index], previews[index])):
+            if candidates[index]["ts"] > candidates[winner]["ts"]:
+                winner = index
+        elif score-best < 5:
+            return None
+    return candidates[winner]
 
 
 def choose(records, sender, text, quote, now, limit=3600):
@@ -267,7 +310,7 @@ def choose(records, sender, text, quote, now, limit=3600):
     owner = str((quote or {}).get("quoted_sender") or "").strip() if quoted else sender
     if quoted:
         detail = str(quote.get("quoted_content", "")).lower()
-        if detail and not re.search(r"图片|照片|截图|image|chart|缩略图", detail):
+        if detail and not PHOTO_QUOTE.search(detail):
             return []
     if not owner:
         return []

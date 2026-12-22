@@ -3241,6 +3241,12 @@ def _process_batch(raw_msgs, chat_img, verified_key, is_in_private_chat, cfg, st
 
     seen_indices = set()
     msg_floor_ts = [0.0] * len(raw_msgs)
+    # A new picture can precede the same @question before either is saved.
+    # Keep the boundary local to that owner's photo questions. Never use an
+    # image below an older question to make a scroll look like a new request.
+    photo_times = {}
+    photo_anchors = [0.0] * len(raw_msgs)
+    visible_owners = {m.get("sender") for m in raw_msgs if (m.get("referenced_image") or {}).get("_img_bytes")}
     floor_ts = 0.0
     consumed_counts = {}
     for idx, m_item in enumerate(raw_msgs):
@@ -3270,13 +3276,30 @@ def _process_batch(raw_msgs, chat_img, verified_key, is_in_private_chat, cfg, st
                             and not is_explicit_bot_invocation(m_c))
                 match, clipped = _seen_image(m_s, r_img, chat_img, min_ts=floor_ts, top_clip=top_clip)
                 matched_t = match["ts"] if match else None
+                if not is_unknown_placeholder_sender(m_s):
+                    photo_times[m_s] = matched_t or batch_ts
                 if match:
                     _refresh_image_location(match, r_img, clipped)
                     Library(monitor.store).record("picture", "duplicate")
             else:
-                matched_t = match_and_consume_seen_ts(m_s, m_c, floor_ts, consumed_counts)
+                if is_explicit_bot_invocation(m_c) or m_item.get("is_mentioned"):
+                    q = m_item.get("quote") or {}
+                    owner = ""
+                    if q.get("has_quote"):
+                        if q.get("_thumbnail") or pictures.PHOTO_QUOTE.search(str(q.get("quoted_content") or "")):
+                            owner = str(q.get("quoted_sender") or "").strip()
+                    elif pictures.VISIBLE.search(m_c):
+                        owner = m_s
+                    if owner and not is_unknown_placeholder_sender(owner):
+                        anchor = photo_times.get(owner, 0.0)
+                        if owner not in visible_owners:
+                            anchor = next((r["ts"] for r in reversed(tuple(state.recent_image_records))
+                                           if r["sender"] == owner and 0 <= batch_ts-r["ts"] <= IMAGE_RESCAN_SECONDS), 0.0)
+                        photo_anchors[idx] = anchor
+                        msg_floor_ts[idx] = max(floor_ts, anchor)
+                matched_t = match_and_consume_seen_ts(m_s, m_c, msg_floor_ts[idx], consumed_counts)
                 if matched_t is None and idx == 0:
-                    matched_t = match_scrolled_top_fragment_ts(m_c, min_ts=floor_ts)
+                    matched_t = match_scrolled_top_fragment_ts(m_c, min_ts=msg_floor_ts[idx])
             # The next message moves the card. Refresh its geometry without renewing its lifetime.
             card = m_item["article_card"]
             if matched_t is not None and card.get("is_card") and card.get("_stamp"):
@@ -3286,7 +3309,7 @@ def _process_batch(raw_msgs, chat_img, verified_key, is_in_private_chat, cfg, st
                         for field in ("_stamp", "_bounds", "_screen_pos", "_captured", "_preview_bytes"):
                             saved[field] = card.get(field)
                         break
-            if matched_t is not None or (not identified_image and is_in_task_queue(m_s, m_c)) or (not state.last_processed_ts and idx < last_bot_idx):
+            if matched_t is not None or (not identified_image and is_in_task_queue(m_s, m_c, photo_anchors[idx])) or (not state.last_processed_ts and idx < last_bot_idx):
                 seen_indices.add(idx)
                 if matched_t is not None:
                     floor_ts = max(floor_ts, matched_t)
@@ -3337,7 +3360,7 @@ def _process_batch(raw_msgs, chat_img, verified_key, is_in_private_chat, cfg, st
             continue
 
         # Deduplicate against messages after per-message floor_ts & pending queue
-        if not msg_item.get("_pre_saved_img_path") and (is_recent_duplicate(s, c, min_ts=cur_min_ts) or is_in_task_queue(s, c)):
+        if not msg_item.get("_pre_saved_img_path") and (is_recent_duplicate(s, c, min_ts=cur_min_ts) or is_in_task_queue(s, c, photo_anchors[idx])):
             continue
 
         # 检查是否为最高优先级强行召唤指令 (@AIbot 或 bot 开头)
@@ -3546,7 +3569,13 @@ def _process_batch(raw_msgs, chat_img, verified_key, is_in_private_chat, cfg, st
                             has_q and re.search(r"\[图片\]|^图片$|截图|照片|缩略图|^image$", q_info.get("quoted_content", ""), re.I)):
                         target_img_info = {"missing": True}
 
+            if has_q and (photo_anchors[idx] or q_info.get("_thumbnail") or target_img_info):
+                info = target_img_info or {}
+                result = "命中" if info.get("has_image") else "歧义" if info.get("ambiguous") else "未匹配"
+                age = int(batch_ts-info["ts"]) if info.get("ts") else -1
+                log_msg(f"任务状态 引用选图 {result} 缩略图={int(bool(q_info.get('_thumbnail')))} 图龄={age}s")
             reply_candidates.append({
+                "_picture_ts": photo_anchors[idx],
                 "sender": s,
                 "content": c,
                 "quote": q_info,
@@ -3607,10 +3636,12 @@ def monitor_loop():
     no_wechat_win_streak = 0
     modal_dismiss_streak = 0
 
-    def is_in_task_queue(sender, content):
+    def is_in_task_queue(sender, content, picture_ts=0.0):
         norm_c = normalize_dedup_text(content)
         norm_s = normalize_dedup_sender(sender)
         for item in list(reply_task_queue) + ([active_target] if active_target else []):
+            if picture_ts and item.get("_picture_ts") and item["_picture_ts"] < picture_ts-1.5:
+                continue
             if (item["session_key"] == current_chat() and normalize_dedup_sender(item.get("sender")) == norm_s
                     and normalize_dedup_text(item.get("content")) == norm_c):
                 return True
@@ -3926,7 +3957,7 @@ def monitor_loop():
                                             if cand not in targets_to_enqueue:
                                                 mark_seen(cand["sender"], cand["content"])
                                         for t in targets_to_enqueue:
-                                            if (t.get("image") or {}).get("_img_bytes") or not is_in_task_queue(t["sender"], t["content"]):
+                                            if (t.get("image") or {}).get("_img_bytes") or not is_in_task_queue(t["sender"], t["content"], t["_picture_ts"]):
                                                 if len(targets_to_enqueue) > 1 or len(reply_task_queue) > 0:
                                                     t["multi_user"] = True
                                                 if len(reply_task_queue) >= 16:
