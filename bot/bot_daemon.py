@@ -4089,7 +4089,15 @@ class BotHTTPHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _is_authenticated(self):
+    def _trusted_gateway(self):
+        key = os.environ.get("LMLU_GATE_KEY", "")
+        return bool(key and self.client_address[0] == "127.0.0.1"
+                    and self.headers.get("Host") in ("bot.lmlu.de", "sg.lmlu.de")
+                    and hmac.compare_digest(self.headers.get("X-Lmlu-Trusted", "").encode(), key.encode()))
+
+    def _is_authenticated(self, *, allow_gateway=True):
+        if allow_gateway and self._trusted_gateway():
+            return True
         admin_pwd = get_configured_admin_password()
         if not admin_pwd:
             return False
@@ -4133,6 +4141,12 @@ class BotHTTPHandler(BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/login":
+            if self._trusted_gateway() and parsed.query != "password=1":
+                self.send_response(302)
+                self.send_header("Location", "/")
+                self.send_header("Cache-Control", "private, no-store")
+                self.end_headers()
+                return
             body = web_page("login")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -4387,6 +4401,9 @@ class BotHTTPHandler(BaseHTTPRequestHandler):
             if body.get("amap_api_key"):
                 cfg["amap_api_key"] = str(body["amap_api_key"]).strip()
             if body.get("admin_password"):
+                if not self._is_authenticated(allow_gateway=False):
+                    self._send_json({"ok": False, "error": "修改密码需验证管理员密码"}, code=403)
+                    return
                 new_pwd = str(body["admin_password"]).strip()
                 if len(new_pwd) < 8:
                     self._send_json({"ok": False, "error": "管理员密码长度至少需要 8 位"}, code=400)
