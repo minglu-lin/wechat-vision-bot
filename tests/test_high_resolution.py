@@ -1,5 +1,6 @@
 """No WeChat login, external provider or real chat files are needed."""
 import os
+import random
 import sys
 import tempfile
 import time
@@ -304,6 +305,27 @@ class HighResolution(unittest.TestCase):
             self.run_image(reading_ocr=True)
         row = self.snapshot()["items"][0]
         self.assertEqual((row["ocr"], row["numeric_count"]), ("empty", 0))
+
+    def test_textured_photo_ocr_sparsely_scans_native_pixels(self):
+        # A busy photo should not turn every edge into a line of 2x text.
+        size = (540, 732)
+        noise = random.Random(441).randbytes(size[0]*size[1])
+        photo = Image.frombytes("L", size, noise).convert("RGB")
+        document = Image.new("RGB", size, "white")
+        ImageDraw.Draw(document).text((15, 48), "GWI 12.8%", fill="black")
+        with patch.object(ocr, "languages", return_value="chi_sim+eng"), patch.object(ocr.subprocess, "run") as run:
+            run.return_value.stdout = b"5\t1\t1\t1\t1\t1\t20\t40\t140\t40\t92.2\t12.8%\n"
+            words, status = ocr.scan(photo, 5)
+            self.assertEqual(status, "ok")
+            self.assertIn("11", run.call_args.args[0])
+            self.assertEqual(pics.load(run.call_args.kwargs["input"]).size, size)
+            self.assertEqual(words[0][2], (20, 40, 160, 80))
+            self.assertLessEqual(run.call_args.kwargs["timeout"], 5)
+            words, status = ocr.scan(document, 5)
+            self.assertIn("6", run.call_args.args[0])
+            self.assertEqual(pics.load(run.call_args.kwargs["input"]).size, (1080, 1464))
+            self.assertEqual(words[0][2], (10, 20, 80, 40))
+            self.assertEqual(run.call_count, 2)
 
     def test_dark_document_ocr_uses_light_background_and_native_resolution(self):
         im = Image.new("RGB", (960, 600), "black")

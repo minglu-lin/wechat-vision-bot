@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import time
 
-from PIL import ImageOps
+from PIL import ImageFilter, ImageOps
 from . import pictures as pics
 
 
@@ -60,7 +60,14 @@ def scan(im, timeout):
     # to segment the background. Keep native glyphs and use sparse text mode.
     hist = gray.histogram()
     dark = sum(hist[:64]) > gray.width*gray.height*.65 and sum(hist[130:]) > gray.width*gray.height*.005
-    if dark and max(im.size) >= 900:
+    # Textured photos in the short OCR budget otherwise make Tesseract
+    # segment thousands of enlarged edges as a full page. Keep flat documents
+    # and small chat crops on the detailed path, even if they contain colour.
+    textured = False
+    if not dark and min(im.size) >= 320 and max(im.size) < 900 and gray.entropy() >= 7:
+        edges = gray.filter(ImageFilter.FIND_EDGES).histogram()
+        textured = sum(edges[45:]) > gray.width*gray.height*.20
+    if textured or (dark and max(im.size) >= 900):
         scale = min(1, scale)
     if abs(scale-1) > .001:
         gray = gray.resize(tuple(max(1, round(n*scale)) for n in im.size), pics.FILTER)
@@ -71,7 +78,7 @@ def scan(im, timeout):
                 lang = "eng+chi_sim"
         raw = pics.png(ImageOps.autocontrast(gray))
         result = subprocess.run([shutil.which("tesseract") or "tesseract", "stdin", "stdout",
-                                 "-l", lang, "--psm", "11" if dark else "6", "tsv"], input=raw, capture_output=True, check=True,
+                                 "-l", lang, "--psm", "11" if dark or textured else "6", "tsv"], input=raw, capture_output=True, check=True,
                                 timeout=max(.1, deadline-time.monotonic()), env=_env())
         words = parse_tsv(result.stdout, im.width, im.height, scale)
         return words, "ok" if words else "empty"
