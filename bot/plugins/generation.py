@@ -147,4 +147,6 @@ def delivery_result(ok, reason):
         return "confirmed", ""
     if reason in BLOCKED:
         return "failed", reason
-    return "uncertain", reason if reason in {"paste unconfirmed", "paste interrupted", "thumbnail missing"} else "unconfirmed"
+    known = {"paste unconfirmed", "paste interrupted", "thumbnail missing", "editor not cleared",
+             "chat changed after enter", "outgoing missing"}
+    return "uncertain", reason if reason in known else "unconfirmed"

@@ -155,7 +155,14 @@ class BotTests(unittest.TestCase):
         pasted = blank.copy()
         pasted.paste("black", (345, 562, 385, 580))
         sent = blank.copy()
-        sent.paste("black", (765, 445, 805, 475))
+        sent.paste((157, 242, 159), (734, 444, 815, 484))
+        sent.paste("black", (750, 453, 794, 467))
+        caret = sent.copy()
+        caret.paste("black", (335, 562, 337, 588))
+        incoming = blank.copy()
+        incoming.paste("black", (575, 450, 690, 475))
+        cursor_only = blank.copy()
+        cursor_only.paste("black", (335, 562, 337, 588))
         display, xtest, click = MagicMock(), MagicMock(), MagicMock()
         display.Display.return_value.get_input_focus.return_value.focus.id = 5
         display.Display.return_value.keysym_to_keycode.side_effect = lambda key: key
@@ -167,7 +174,13 @@ class BotTests(unittest.TestCase):
             (True, [key, "private:Alice"], [blank] * 2, 0, False),
             (True, [key] * 3, [pasted] * 3, 0, False),
             (True, [key] * 3 + [""], [blank] * 3 + [pasted], 0, False),
-            (True, [key] * 12, [blank] * 3 + [pasted] * 9, 1, False),
+            (True, [key] * 30, [blank] * 3 + [pasted] * 27, 1, False),
+            (True, [key] * 30, [blank] * 3 + [cursor_only] * 27, 0, False),
+            (True, [key] * 30, [blank] * 3 + [pasted] + [incoming] * 26, 1, False),
+            (True, [key] * 18, [blank] * 3 + [pasted] * 14 + [caret], 1, True),
+            (True, [key] * 10, [blank] * 8 + [pasted, sent], 1, True),
+            (True, [key] * 5, [blank] * 3 + [pasted, caret], 1, True),
+            (True, [key] * 4 + ["private:Alice"], [blank] * 3 + [pasted, sent], 1, False),
             (True, [key] * 5, [blank] * 3 + [pasted, sent], 1, True),
             (True, [key] * 7, [blank] * 5 + [pasted, sent], 1, True),
         ):
@@ -183,6 +196,14 @@ class BotTests(unittest.TestCase):
                 self.assertEqual(len(actual), enter, status)
                 if not clip:
                     xtest.fake_input.assert_not_called()
+                if frames[-1] is incoming:
+                    self.assertEqual(status, "outgoing missing")
+                if frames[-1] is cursor_only:
+                    self.assertEqual(status, "paste unconfirmed")
+                if enter and frames[-1] is pasted:
+                    self.assertEqual(status, "editor not cleared")
+                if enter and labels[-1] != key:
+                    self.assertEqual(status, "chat changed after enter")
 
     def test_uncertain_delivery_is_never_repeated_or_saved(self):
         with patch.object(bot, "generate_reply_with_search", return_value="answer"), \
@@ -193,6 +214,19 @@ class BotTests(unittest.TestCase):
             self.assertFalse(result[0])
             send.assert_called_once()
             save.assert_not_called()
+
+    def test_text_failure_stage_survives_worker_without_logging_payload(self):
+        for reason in ("outgoing missing", "chat changed after enter", "editor not cleared", "paste interrupted", "draft"):
+            target = dict(sender="Alice", content="question", session_key="group:Team", is_explicit=True)
+            with patch.object(bot, "generate_reply_with_search", return_value="private payload"), \
+                 patch.object(bot, "x11_send_text", return_value=(False, reason)) as send, \
+                 patch.object(bot, "save_msg") as save:
+                self.assertFalse(bot.safe_generate_and_reply(target, self.cfg, [])[0])
+                send.assert_called_once()
+                save.assert_not_called()
+                self.assertEqual(target["_text_status"]["reason"], reason)
+                self.assertEqual(target["_text_status"]["attempts"], 1)
+                self.assertNotIn("private", str(target["_text_status"]))
 
     def test_recheck_permissions_and_deadline(self):
         target = dict(sender="Alice", content="hello", session_key="private:Alice", is_private=True)

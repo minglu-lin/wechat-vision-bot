@@ -7,7 +7,7 @@ import os
 import re
 import time
 
-from .pictures import usable
+from .pictures import png, usable
 from .metrics import failure_reason, retrying, window_attempt
 from .policy import TERRA, SOL, window_model
 
@@ -128,7 +128,7 @@ def recognize(load_config, log_msg, call_routed_llm, is_explicit_bot_invocation,
             f"4. is_mentioned: 【私聊核心原则】：在 1 对 1 私聊中，对方发送的任何消息（is_incoming=True）都是直接对 bot 说的！因此只要对方发送了有效提问、指令或闲聊，is_mentioned 必须强制设为 true（无需 @bot 或 bot 关键字）！如果是敷衍附和或无意义标点，可设为 false。\n"
             f"5. is_followup: 是否是对上一轮回答的连续追问（若是追问设为 true，否则 false）\n"
             f"6. is_top_clipped: 该气泡/卡片是否紧贴截图最顶边且上半截（或发送者昵称）被裁切残缺？（完整消息填 false，顶边残缺消息填 true）\n"
-            f"7. quote: 是否使用了微信‘引用’（has_quote, quoted_sender, quoted_content）\n"
+            f"7. quote: 是否使用了微信‘引用’（has_quote, quoted_sender, quoted_content）。若引用图片，quoted_content 填 [图片]，quote.box_2d 只框引用栏的小缩略图，千分比[ymin,xmin,ymax,xmax]，看不清位置则留空。引用缩略图不算独立图片，referenced_image.has_image 填 false\n"
             f"8. referenced_image: 是否包含图片或关联图片（has_image, image_type, ocr_and_detail: 详细提取图片可见文字或核心画面, box_2d: 归一化坐标 [ymin, xmin, ymax, xmax]，取值0到1000之间）\n"
             f"9. article_card: 该消息是否是微信图文分享卡片（如公众号文章卡片、新闻卡片、第三方链接卡片）？\n"
             f"   - 若是卡片：is_card=true, title(卡片完整标题), source(卡片底部来源/媒体名，如大河报、澎湃新闻、知乎等), url(仅抄写完整可见链接，否则留空)，box_2d(卡片边界，按千分比[ymin,xmin,ymax,xmax])\n"
@@ -146,7 +146,7 @@ def recognize(load_config, log_msg, call_routed_llm, is_explicit_bot_invocation,
             f'      "is_mentioned": true,\n'
             f'      "is_followup": false,\n'
             f'      "is_top_clipped": false,\n'
-            f'      "quote": {{"has_quote": false, "quoted_sender": "", "quoted_content": ""}},\n'
+            f'      "quote": {{"has_quote": false, "quoted_sender": "", "quoted_content": "", "box_2d": []}},\n'
             f'      "referenced_image": {{"has_image": false, "image_type": "", "ocr_and_detail": "", "box_2d": []}},\n'
             f'      "article_card": {{"is_card": false, "title": "", "source": "", "url": "", "box_2d": []}},\n'
             f'      "file_attachment": {{"has_file": false, "file_name": "", "file_size": "", "box_2d": []}}\n'
@@ -169,7 +169,7 @@ def recognize(load_config, log_msg, call_routed_llm, is_explicit_bot_invocation,
             f"   - 【严格禁忌2】：当群友在第三人称随口谈论提到 bot（例如“不用加bot你也会回”、“这个bot好逗”、“加bot干嘛”），是在与群友闲聊而非指令时，is_mentioned 必须为 false！\n"
             f"5. is_followup: 是否是对上一轮回答的连续追问（严格按照下方连续追问准则判断）\n"
             f"6. is_top_clipped: 该气泡/卡片是否紧贴截图最顶边且上半截（或发送者昵称）被裁切残缺？（完整消息填 false，顶边残缺消息填 true）\n"
-            f"7. quote: 是否使用了微信‘引用’（has_quote, quoted_sender, quoted_content）\n"
+            f"7. quote: 是否使用了微信‘引用’（has_quote, quoted_sender, quoted_content）。若引用图片，quoted_content 填 [图片]，quote.box_2d 只框引用栏的小缩略图，千分比[ymin,xmin,ymax,xmax]，看不清位置则留空。引用缩略图不算独立图片，referenced_image.has_image 填 false\n"
             f"8. referenced_image: 是否包含图片或关联图片（has_image, image_type, ocr_and_detail: 详细提取图片可见文字或核心画面, box_2d: 归一化坐标 [ymin, xmin, ymax, xmax]，取值0到1000之间）\n"
             f"9. article_card: 该消息是否是微信图文分享卡片（如公众号文章卡片、新闻卡片、第三方链接卡片）？\n"
             f"   - 若是卡片：is_card=true, title(卡片完整标题), source(卡片底部来源/媒体名，如大河报、澎湃新闻、知乎等), url(仅抄写完整可见链接，否则留空)，box_2d(卡片边界，按千分比[ymin,xmin,ymax,xmax])\n"
@@ -188,7 +188,7 @@ def recognize(load_config, log_msg, call_routed_llm, is_explicit_bot_invocation,
             f'      "is_mentioned": true,\n'
             f'      "is_followup": false,\n'
             f'      "is_top_clipped": false,\n'
-            f'      "quote": {{"has_quote": false, "quoted_sender": "", "quoted_content": ""}},\n'
+            f'      "quote": {{"has_quote": false, "quoted_sender": "", "quoted_content": "", "box_2d": []}},\n'
             f'      "referenced_image": {{"has_image": false, "image_type": "", "ocr_and_detail": "", "box_2d": []}},\n'
             f'      "article_card": {{"is_card": false, "title": "", "source": "", "url": "", "box_2d": []}},\n'
             f'      "file_attachment": {{"has_file": false, "file_name": "", "file_size": "", "box_2d": []}}\n'
@@ -269,6 +269,19 @@ def recognize(load_config, log_msg, call_routed_llm, is_explicit_bot_invocation,
                     obj["_captured"] = captured
                     obj["_bounds"] = tuple(v + chat_box[k%2] for k, v in enumerate(rect))
                     obj["_screen_pos"] = [chat_box[0]+(rect[0]+rect[2])//2, chat_box[1]+(rect[1]+rect[3])//2]
+        quote = m.get("quote") or {}
+        if quote.get("has_quote") and re.search(r"图片|照片|截图|缩略图|image", quote.get("quoted_content") or "", re.I):
+            # Only pixels from the verified chat crop are trusted. Never persist a
+            # quote thumbnail as a new photo, even if OCR put its box on the image.
+            box = quote.get("box_2d") or (ref_img or {}).get("box_2d")
+            if box:
+                y, x, b, r = box
+                cw, ch = chat_img.size
+                rect = (int(cw*x/1000), int(ch*y/1000), int(cw*r/1000), int(ch*b/1000))
+                if all(18 <= rect[k+2]-rect[k] <= 112 for k in (0, 1)):
+                    quote["_thumbnail"] = png(chat_img.crop(rect))
+            if ref_img:
+                ref_img.update(has_image=False, is_thumbnail=True)
         if ref_img and ref_img.get("has_image") and ref_img.get("box_2d"):
             box = ref_img["box_2d"]
             if isinstance(box, list) and len(box) == 4:

@@ -65,6 +65,121 @@ class RescanTests(unittest.TestCase):
         self.assertFalse(replies)
         return count
 
+    def test_quote_after_separator_and_after_restart(self):
+        # The same bubble was scanned 15 seconds apart. The first crop includes a
+        # line from the previous message above a clean gap, and the frame repaints.
+        a = Image.new("RGB", (177, 187), "#fafafa")
+        draw = ImageDraw.Draw(a)
+        draw.rectangle((5, 8, 170, 183), fill="white")
+        draw.text((16, 75), "GWI 12.8%", fill="black")
+        b = a.copy()
+        draw.line((7, 0, 40, 0), fill="#a6a6ad")
+        ImageDraw.Draw(b).line((8, 8, 166, 8), fill="#fafafa")
+        ImageDraw.Draw(b).line((8, 183, 166, 183), fill="#fafafa")
+        self.assertTrue(pictures.same_render(a, b))
+        self.assertEqual(self.scan(a, 215), 1)
+        self.assertEqual(self.scan(b, 145, 15), 0)
+        self.assertEqual(session().recent_image_records[-1]["_stamp"], "145")
+        # Existing rows from an earlier version remain on disk.
+        t = self.start + 15
+        p = bot.save_incoming_image("Alice", {"_img_bytes": pictures.png(b)}, b, t)
+        bot.save_msg("Alice", "[附图: 统计截图] AI付费率", msg_ts=t, image_path=p)
+        bot.save_msg("Alice", "[引用 Alice: [图片]] @Albot 查证一下这个图", msg_ts=t, is_mentioned=True)
+        _sessions.clear()
+        bot.init_db()
+        self.assertEqual(len(session().recent_image_records), 1)
+        self.assertEqual(len(session().duplicate_image_ids), 1)
+        # An exact rescan of the second crop is still the same message after a long idle period.
+        with patch.object(time, "time", return_value=t+1200):
+            self.assertEqual(bot.match_seen_image_ts("Alice", {"_img_bytes": pictures.png(b)}), self.start)
+        self.assertEqual(bot.match_and_consume_seen_ts("Alice", "@Albot 查证一下这个图", 0, {}), t)
+        q = dict(has_quote=True, quoted_sender="Alice", quoted_content="图片")
+        selected = bot.image_matches("查证一下这个图", q, "Alice")
+        self.assertEqual([r["ts"] for r in selected], [self.start])
+        with closing(sqlite3.connect(bot.DB_PATH)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM messages").fetchone()[0], 3)
+        b.putpixel((64, 81), (10, 55, 37))
+        self.assertFalse(pictures.same_render(a, b))
+
+    def test_padding_is_not_permission_to_drop_content(self):
+        a = Image.new("RGB", (175, 180), "white")
+        ImageDraw.Draw(a).rectangle((8, 0, 163, 110), fill="navy")
+        changed = a.copy()
+        changed.putpixel((60, 0), (0, 0, 0))
+        self.assertFalse(pictures.same_render(a, changed))
+        paper = a.crop((8, 1, 165, 115))
+        left, right = Image.new("RGB", (168, 126), "white"), Image.new("RGB", (172, 127), "white")
+        left.paste(paper, (4, 4))
+        right.paste(paper, (8, 5))
+        self.assertTrue(pictures.same_render(left, right))
+        right.putpixel((100, 35), (255, 255, 255))
+        self.assertFalse(pictures.same_render(left, right))
+
+    def test_thumbnail_selects_quoted_photo_not_just_latest(self):
+        first = self.a.copy()
+        second = self.a.copy()
+        ImageDraw.Draw(second).rectangle((20, 20, 170, 140), fill="darkred")
+        self.scan(first, seconds=0)
+        self.scan(second, seconds=14)
+        self.scan(first, seconds=15, sender="Eve")
+        q = dict(has_quote=True, quoted_sender="Alice", quoted_content="[图片]")
+        def choose():
+            return bot.image_matches("查证一下这个图", q, "Bob")[0]
+        self.assertTrue(choose()["ambiguous"])
+        q["_thumbnail"] = pictures.png(first.resize((50, 42), pictures.FILTER))
+        self.assertEqual(choose()["ts"], self.start)
+        q["_thumbnail"] = pictures.png(second.resize((50, 42), pictures.FILTER))
+        self.assertEqual(choose()["ts"], self.start + 14)
+        q["_thumbnail"] = pictures.png(Image.new("RGB", (50, 42), "white"))
+        self.assertTrue(choose()["ambiguous"])
+        q["_thumbnail"] = b"invalid"
+        self.assertTrue(choose()["ambiguous"])
+        q["quoted_sender"] = "Eve"
+        q["_thumbnail"] = pictures.png(second.resize((50, 42), pictures.FILTER))
+        self.assertEqual(bot.image_matches("查证一下这个图", q, "Bob"), [])
+        q["quoted_sender"] = "Unknown"
+        self.assertEqual(bot.image_matches("查证一下这个图", q, "Bob"), [])
+
+    def test_quote_preview_is_local_and_does_not_become_another_message(self):
+        import json
+        from core.vision import recognize
+
+        self.scan(self.a)
+        other = self.a.copy()
+        ImageDraw.Draw(other).rectangle((20, 20, 170, 125), fill="darkgreen")
+        self.scan(other, seconds=8)
+        frame = Image.new("RGB", (500, 500), "white")
+        frame.paste(self.a.resize((75, 65), pictures.FILTER), (80, 65))
+        for field in ("quote", "referenced_image"):
+            row = dict(sender="Bob", is_incoming=True, is_mentioned=True,
+                       content="@Albot 查证一下这个图",
+                       quote=dict(has_quote=True, quoted_sender="Alice", quoted_content="[图片]",
+                                  _thumbnail="untrusted"), referenced_image=dict(has_image=True))
+            row[field]["box_2d"] = [130, 160, 260, 310]
+            answer = {"choices": [{"message": {"content": json.dumps([row])}}]}
+            result = recognize(lambda: {}, lambda *a: None, lambda *a, **k: answer, lambda *a: True,
+                               frame, ["bot"], chat_box=(320, 86, 820, 586))[0]
+            self.assertFalse(result["referenced_image"]["has_image"])
+            self.assertEqual(pictures.load(result["quote"]["_thumbnail"]).size, (75, 65))
+            self.assertEqual(bot.image_matches(result["content"], result["quote"], "Bob")[0]["ts"], self.start)
+
+    def test_quote_of_missing_photo_never_falls_back_to_text(self):
+        q = dict(has_quote=True, quoted_sender="Alice", quoted_content="图片")
+        item = dict(sender="Bob", content="@Albot 查证一下这个图", is_incoming=True, is_mentioned=True, quote=q)
+        _, replies = bot._process_batch([item], self.a, current_chat(), False, {}, session(),
+                                        ["bot"], False, "", "mention_only", lambda *_: False)
+        self.assertEqual(replies[0]["image"], {"missing": True})
+
+    def test_thumbnail_tie_does_not_guess_a_digit(self):
+        changed = self.a.copy()
+        changed.putpixel((94, 110), (255, 0, 0))
+        self.scan(self.a, seconds=0)
+        self.scan(changed, seconds=14)
+        q = dict(has_quote=True, quoted_sender="Alice", quoted_content="图片",
+                 _thumbnail=pictures.png(self.a.resize((54, 45), pictures.FILTER)))
+        self.assertTrue(bot.image_matches("查证一下这个图", q, "Alice")[0]["ambiguous"])
+        self.assertEqual(bot.image_matches("第2张", q, "Alice")[0]["ts"], self.start+14)
+
     def test_full_shift_then_header_clipping_only_stores_one_image(self):
         self.assertEqual(self.scan(self.a, 205), 1)
         self.assertEqual(self.scan(self.b, 145, 9), 0)

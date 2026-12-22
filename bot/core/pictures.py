@@ -52,17 +52,45 @@ def _ink(image):
     return ImageChops.difference(image, Image.new("RGB", image.size, image.getpixel((0, 0)))).getbbox()
 
 
+BUBBLE_PAD = 5
+
+
+def _without_seam(im):
+    """Ignore a stray scan line only outside the bubble, across a clean padding gap."""
+    if min(im.size) < 64:
+        return im
+    result = im
+    for row, start in ((0, 1), (im.height-1, im.height-4)):
+        gap = im.crop((0, start, im.width, start+3))
+        if any(lo != hi for lo, hi in gap.getextrema()):
+            continue
+        bg = gap.getpixel((0, 0))
+        line = im.crop((0, row, im.width, row+1))
+        box = ImageChops.difference(line, Image.new("RGB", line.size, bg)).getbbox()
+        if box and 4 <= box[2]-box[0] <= im.width//2:
+            if result is im:
+                result = im.copy()
+            result.paste(bg, (0, row, im.width, row+1))
+    return result
+
+
 def same_render(a, b):
     """Align the bubble edges. Never discard a non-background pixel to fit a full frame."""
     if a.size == b.size and _same_pixels(a, b):
         return True
-    if max(abs(a.width-b.width), abs(a.height-b.height)) > 2:
+    if max(abs(a.width-b.width), abs(a.height-b.height)) > BUBBLE_PAD:
         return False
+    a, b = _without_seam(a), _without_seam(b)
+    if a.size == b.size and _same_pixels(a, b):
+        return True
     first, second = _ink(a), _ink(b)
     if not first or not second:
         return False
     dx, dy = first[0]-second[0], first[1]-second[1]
-    if max(abs(dx), abs(dy), abs(a.width-b.width-dx), abs(a.height-b.height-dy)) > 3:
+    # A larger change at the trailing edge alone could be a truncated scan.
+    if (not dx and abs(a.width-b.width) > 2) or (not dy and abs(a.height-b.height) > 2):
+        return False
+    if max(abs(dx), abs(dy), abs(a.width-b.width-dx), abs(a.height-b.height-dy)) > BUBBLE_PAD:
         return False
     x, y = max(0, dx), max(0, dy)
     r, bottom = min(a.width, b.width+dx), min(a.height, b.height+dy)
@@ -199,6 +227,41 @@ def original(crop, ts, since=None):
     return winner
 
 
+def _match_quote_thumbnail(data, candidates):
+    """A tiny quoted image can select a bubble, but is never itself the reading source."""
+    if len(candidates) > 12:
+        return None
+    try:
+        thumb = load(data)
+        if min(thumb.size) < 18 or max(thumb.size) > 112 or max(ImageStat.Stat(thumb).stddev) < 9:
+            return None
+        # Compare the original aspect ratio and WeChat's centred square preview.
+        inner = (2, 2, thumb.width-2, thumb.height-2)
+        reference = thumb.crop(inner)
+        scores = []
+        for record in candidates:
+            with Image.open(record["image_path"]) as src:
+                if max(src.size) > 4096:
+                    return None
+                src.thumbnail((512, 512))
+                src = src.convert("RGB")
+            best = float("inf")
+            for pad in (0, 4):
+                if min(src.size) <= 2*pad:
+                    continue
+                crop = src.crop((pad, pad, src.width-pad, src.height-pad))
+                sample = ImageOps.fit(crop, thumb.size, method=FILTER)
+                diff = ImageChops.difference(reference, sample.crop(inner))
+                best = min(best, sum(ImageStat.Stat(diff).mean)/3)
+            scores.append(best)
+    except (OSError, ValueError, TypeError, Image.DecompressionBombError):
+        return None
+    best, second = sorted(scores + [float("inf")])[:2]
+    if best <= 15 and second-best >= 5:
+        return candidates[scores.index(best)]
+    return None
+
+
 def choose(records, sender, text, quote, now, limit=3600):
     quoted = bool(quote and quote.get("has_quote"))
     owner = str((quote or {}).get("quoted_sender") or "").strip() if quoted else sender
@@ -218,7 +281,13 @@ def choose(records, sender, text, quote, now, limit=3600):
                   and ("表情" in text or "表情" not in r.get("image_type", "")) and os.path.isfile(r["image_path"])]
     if not candidates:
         return []
-    if quoted and len(candidates) > 1:
+    ordered = re.search(r"最新|最后|第[一二三四1-4]张|上一张", text)
+    if quoted and not multi and not ordered and quote.get("_thumbnail"):
+        match = _match_quote_thumbnail(quote["_thumbnail"], candidates)
+        if match is not None:
+            return [match]
+        return [{"ambiguous": True}] if len(candidates) > 1 else []
+    if quoted and len(candidates) > 1 and not multi and not ordered:
         hint = re.sub(r"[\[【]?(?:附图[:：]\s*\S+|图片|照片|截图|image|chart|缩略图)[\]】]?", "", detail).strip()
         hint = re.sub(r"^(?:一[张幅个份段条]|这[张幅个]|那[张幅个]|发了?(?:一[张幅])?|关于)\s*", "", hint).strip()
 
@@ -241,8 +310,7 @@ def choose(records, sender, text, quote, now, limit=3600):
                     return [scored[0][2]]
         if now - candidates[-1]["ts"] <= 180 and candidates[-1]["ts"] - candidates[-2]["ts"] > 300:
             return [candidates[-1]]
-        if not multi and not re.search(r"最新|最后|第[一二三四1-4]张|上一张", text):
-            return [{"ambiguous": True}]
+        return [{"ambiguous": True}]
     recent = [r for r in candidates if candidates[-1]["ts"]-r["ts"] <= 180][-4:]
     nth = re.search(r"第([一二三四1-4])张", text)
     if nth:

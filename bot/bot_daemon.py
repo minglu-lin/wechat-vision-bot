@@ -179,7 +179,7 @@ def _seen_image(sender, img_info, chat_img=None, min_ts=0.0, max_age=7200.0, *, 
             continue
         if restore_ts is not None and age <= 0:
             continue
-        if rec["digest"] == digest:
+        if rec["digest"] == digest or digest in rec.get("renders", ()):
             return rec, False
         if sender != "bot" and not 0 <= age <= IMAGE_RESCAN_SECONDS:
             continue
@@ -192,13 +192,16 @@ def _seen_image(sender, img_info, chat_img=None, min_ts=0.0, max_age=7200.0, *, 
             # A small shift in a table can invert many dHash bits. Use dimensions
             # for candidate selection and reserve the hash for similarity metrics.
             w, h = rec["size"]
-            full = abs(w-new.width) <= 2 and abs(h-new.height) <= 2
+            full = max(abs(w-new.width), abs(h-new.height)) <= pictures.BUBBLE_PAD
             clipped = top_clip and abs(w-new.width) <= 4 and new.height < h-2
             similar |= near
             if not full and not clipped:
                 continue
             old = pictures.load(Path(rec["image_path"]).read_bytes())
             if full and pictures.same_render(old, new):
+                # Remember verified crop variants, without extending their age or
+                # allowing ambiguous clipped fragments to become exact matches.
+                rec["renders"] = (*rec.get("renders", ())[-5:], digest)
                 return rec, False
             if clipped and pictures.scrolled_fragment(old, new):
                 fragments.append(rec)
@@ -1012,7 +1015,9 @@ def init_db():
                         if fm and not _is_image_attachment_name(fm.group(1)):
                             state.files.append(dict(owner=sender, file_name=os.path.basename(fm.group(1).strip()),
                                                     file_size="", seen=ts, file_path=""))
-                    for value in {content, re.sub(r"^\[(?:分享文章卡片|引用|附图):.*?\]\s*", "", content or "")}:
+                    # Restore the question as it was seen live, including nested [图片] quotes.
+                    clean = re.sub(r"^\[引用\s+[^:\n]+:\s*(?:\[[^\[\]\n]*\]|[^\[\]\n])*\]\s*", "", content or "")
+                    for value in {content, re.sub(r"^\[(?:分享文章卡片|引用|附图):.*?\]\s*", "", clean)}:
                         if value:
                             mark_seen(sender, value, ts=ts)
                     if image_path and _is_within_dir(image_path, IMAGES_DIR) and os.path.isfile(image_path):
@@ -2928,8 +2933,9 @@ def safe_generate_and_reply(target, cfg, recent_history, prefix_sender=False, pr
                 ok, status = x11_send_text(answer)
             except Exception:
                 ok, status = False, "unconfirmed"
+            state, reason = image_jobs.delivery_result(ok, status)
+            target["_text_status"] = dict(state=state, reason=reason, attempts=attempt+1)
             if job:
-                state, reason = image_jobs.delivery_result(ok, status)
                 image_jobs.update(job, reply=state, reply_reason=reason)
                 target["_image_status"].update(reply=state, reply_reason=reason)
             if ok:
@@ -3537,7 +3543,7 @@ def _process_batch(raw_msgs, chat_img, verified_key, is_in_private_chat, cfg, st
                         attached = [dict(r, local_path=r["image_path"], has_image=True) for r in selected]
                         target_img_info = dict(attached[-1], batch=attached)
                     elif (visual and re.search(r"提取|识别|读图|长图|图里|截图里", c)) or (
-                            has_q and re.search(r"\[图片\]|截图|照片", q_info.get("quoted_content", ""))):
+                            has_q and re.search(r"\[图片\]|^图片$|截图|照片|缩略图|^image$", q_info.get("quoted_content", ""), re.I)):
                         target_img_info = {"missing": True}
 
             reply_candidates.append({
@@ -3640,8 +3646,12 @@ def monitor_loop():
                         log_msg(f"投递结果 生图={job['generation']} 图片={job['delivery']} 文字={job['reply']} "
                                 f"原因={job['reason'] or '-'} 文字原因={job['reply_reason'] or '-'} 耗时{duration}秒")
                     else:
-                        outcome = "界面已确认" if success else "未确认，未重发"
-                        log_msg(f"投递结果 {outcome} 耗时{duration}秒")
+                        delivery = active_target.get("_text_status") or {}
+                        outcome = "界面已确认" if success else {
+                            "failed": "发送前中止", "uncertain": "未确认，未重发"
+                        }.get(delivery.get("state"), "未进入文字发送")
+                        log_msg(f"投递结果 {outcome} 原因={delivery.get('reason') or '-'} "
+                                f"尝试={delivery.get('attempts', 0)} 耗时{duration}秒")
                 except Exception as exc:
                     log_msg(f"投递异常 {type(exc).__name__}")
                 inflight = active_target = None
