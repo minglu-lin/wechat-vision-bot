@@ -40,8 +40,14 @@ def _changes(a, b):
     return sum(delta.histogram()[45:])
 
 
+def _editor_box(x, y, width, height):
+    # The first text baseline is above height-114. Stay below the divider
+    # (height-147) and above the bottom toolbar (height-42).
+    return (x + 318, y + height - 142, x + width - 12, y + height - 48)
+
+
 def _caret(box):
-    return box and box[0] < 32 and box[2]-box[0] <= 2 and box[3]-box[1] <= 32
+    return box and box[0] < 32 and box[2]-box[0] <= 3 and 9 <= box[3]-box[1] <= 32
 
 
 def _editor_empty(editor):
@@ -62,7 +68,8 @@ def _outgoing_text(before, after):
         return False
     # The chat crop ends 12 px from the right window edge. Exclude the avatar.
     w, h = after.size
-    bounds = (max(0, w-200), max(0, h-122), w-55, h)
+    # A short conversation starts just below the header, not at the bottom.
+    bounds = (max(0, w-200), 0, w-55, h)
     old, new = before.crop(bounds), after.crop(bounds)
     if _changes(old, new) < 60:
         return False
@@ -82,7 +89,10 @@ def _outgoing_text(before, after):
     if prior and box[3] < prior[3]-4:
         return False
     area = (0, max(0, box[3]-40), current.width, box[3])
-    return _changes(old.crop(area), new.crop(area)) >= 60
+    band = current.crop(area)
+    edge = band.getbbox()
+    return bool(edge and edge[2] >= band.width-24 and band.histogram()[255] >= 200
+                and _changes(old.crop(area), new.crop(area)) >= 60)
 
 
 def _outgoing_thumbnail(previous, current, source):
@@ -106,7 +116,7 @@ def _outgoing_thumbnail(previous, current, source):
         if not 8 <= h <= height:
             continue
         for right in range(width-4, max(w-1, width-11), -1):
-            for y in range(height-h, max(-1, height-h-14), -1):
+            for y in range(height-h, -1, -1):
                 box = (right-w, y, right, y+h)
                 if sum(delta.crop(box).histogram()[18:]) < w*h*.23:
                     continue
@@ -116,8 +126,15 @@ def _outgoing_thumbnail(previous, current, source):
                 # Check the whole frame too. A matching interior can be part of a different picture.
                 bounds = tuple(round(v*scale) for v, scale in zip(box, (current.width/width, current.height/height)*2))
                 full = current.crop(bounds).resize((16, 16), Image.BILINEAR).tobytes()
-                if sum(abs(a-b) for a, b in zip(full, detail)) < len(detail)*12:
-                    return True
+                if sum(abs(a-b) for a, b in zip(full, detail)) >= len(detail)*12:
+                    continue
+                # Rule out an existing copy moved up by an incoming message.
+                for prior_y in range(y+1, height-h+1):
+                    prior = before.crop((right-w, prior_y, right, prior_y+h))
+                    pixels = prior.resize(sample, Image.BILINEAR).crop((1, 1, 7, 7)).tobytes()
+                    if sum(abs(a-b) for a, b in zip(pixels, target)) < len(target)*13:
+                        return False
+                return True
     return False
 
 
@@ -188,7 +205,7 @@ def deliver(data, mime, capture, load_config, click, display, xtest, X, XK):
         before, windows = capture()
         if not verified(before, windows):
             return False, "target changed"
-        editor = (x + 318, y + height - 114, x + width - 12, y + height - 50)
+        editor = _editor_box(x, y, width, height)
         chat_box = (x + width // 2, y + 96, x + width - 12, y + height - 160)
         previous = before.crop(editor)
         # Do not overwrite a pending manual draft, nor paste on top of a previous failed paste.

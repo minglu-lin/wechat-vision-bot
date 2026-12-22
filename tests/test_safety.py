@@ -163,6 +163,14 @@ class BotTests(unittest.TestCase):
         incoming.paste("black", (575, 450, 690, 475))
         cursor_only = blank.copy()
         cursor_only.paste("black", (335, 562, 337, 588))
+        # The live Linux editor's first line is above height-114. The old
+        # sampling band caught only three green pixels from its blinking caret.
+        first_line = blank.copy()
+        first_line.paste("black", (335, 535, 469, 550))
+        active = blank.copy()
+        active.paste((0, 195, 117), (334, 532, 337, 554))
+        live_sent = sent.copy()
+        live_sent.paste((0, 195, 117), (334, 532, 337, 554))
         display, xtest, click = MagicMock(), MagicMock(), MagicMock()
         display.Display.return_value.get_input_focus.return_value.focus.id = 5
         display.Display.return_value.keysym_to_keycode.side_effect = lambda key: key
@@ -182,6 +190,9 @@ class BotTests(unittest.TestCase):
             (True, [key] * 5, [blank] * 3 + [pasted, caret], 1, True),
             (True, [key] * 4 + ["private:Alice"], [blank] * 3 + [pasted, sent], 1, False),
             (True, [key] * 5, [blank] * 3 + [pasted, sent], 1, True),
+            (True, [key] * 5, [blank, blank, active, first_line, live_sent], 1, True),
+            (True, [key] * 5, [first_line] * 3 + [pasted, sent], 0, False),
+            (True, [key] * 14, [blank] * 3 + [active] * 11, 0, False),
             (True, [key] * 7, [blank] * 5 + [pasted, sent], 1, True),
         ):
             xtest.reset_mock()
@@ -204,6 +215,25 @@ class BotTests(unittest.TestCase):
                     self.assertEqual(status, "editor not cleared")
                 if enter and labels[-1] != key:
                     self.assertEqual(status, "chat changed after enter")
+
+    def test_first_reply_near_header_and_scroll_are_distinct(self):
+        from PIL import Image
+        from plugins.desktop import _outgoing_text
+
+        # 867 x 667 Linux window. The first bubble starts at (603,135).
+        empty = Image.new("RGB", (422, 411), (250, 250, 250))
+        bubble = Image.new("RGB", (193, 39), (157, 242, 159))
+        bubble.paste("black", (15, 11, 156, 27))
+        first = empty.copy()
+        first.paste(bubble, (170, 39))
+        self.assertTrue(_outgoing_text(empty, first))
+        scrolled = empty.copy()
+        scrolled.paste(bubble, (170, 10))
+        self.assertFalse(_outgoing_text(first, scrolled))
+        notice = first.copy()
+        notice.paste("black", (100, 324, 303, 364))
+        self.assertFalse(_outgoing_text(first, notice))
+        self.assertFalse(_outgoing_text(first, first))
 
     def test_uncertain_delivery_is_never_repeated_or_saved(self):
         with patch.object(bot, "generate_reply_with_search", return_value="answer"), \
