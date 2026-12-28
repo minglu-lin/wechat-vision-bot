@@ -185,9 +185,17 @@ class CloudComputerTests(unittest.TestCase):
             },
         }).encode("utf-8")
 
+        media_extract.reset_bilibili_cookie_cache()
+        tags_payload = json.dumps({
+            "code": 0,
+            "data": [{"tag_name": "半导体"}, {"tag_name": "CoWoS"}, {"tag_name": "HBM4"}],
+        }).encode("utf-8")
+
         def fake_bili_http(url, **kwargs):
             if "web-interface/view" in url:
                 return view_payload, "application/json", url
+            if "x/tag/archive/tags" in url:
+                return tags_payload, "application/json", url
             if "x/player/v2" in url:
                 return player_payload, "application/json", url
             if "subtitle/sample.json" in url:
@@ -202,6 +210,7 @@ class CloudComputerTests(unittest.TestCase):
             v_res = reader.execute(url="https://www.bilibili.com/video/BV1xx411c7mD")
             self.assertEqual(v_res.get("doc_type"), "video")
             self.assertIn("硬核半导体", v_res["content"])
+            self.assertIn("半导体 · CoWoS · HBM4", v_res["content"])
             self.assertIn("CoWoS-L 通过局部硅桥提升良率", v_res["content"])
             self.assertIn("省流：第4分钟讲清了硅中介层成本结构", v_res["content"])
 
@@ -210,6 +219,112 @@ class CloudComputerTests(unittest.TestCase):
                 self.assertTrue(art["success"])
                 self.assertEqual(art["status"], "full")
                 self.assertIn("2027 年产能将翻倍增长", art["body"])
+
+    def test_bilibili_412_waf_cookie_recovery_and_danmaku_fallback(self):
+        import urllib.error
+        import zlib
+
+        media_extract.reset_bilibili_cookie_cache()
+        spi_payload = json.dumps({
+            "code": 0,
+            "data": {"b_3": "TEST-BUVID3-UUID", "b_4": "TEST-BUVID4-TOKEN"},
+        }).encode("utf-8")
+        view_payload = json.dumps({
+            "code": 0,
+            "data": {
+                "aid": 998877,
+                "cid": 665544,
+                "bvid": "BV1Ab4y1z9X2",
+                "title": "云端架构实测二创",
+                "pubdate": 1798410000,
+                "duration": 395,
+                "desc": "",
+                "owner": {"name": "开源UP主"},
+                "stat": {"view": 74327, "like": 3165, "coin": 3470, "favorite": 662, "share": 2228, "danmaku": 655, "reply": 694},
+            },
+        }).encode("utf-8")
+        tags_payload = json.dumps({
+            "code": 0,
+            "data": [{"tag_name": "云原生"}, {"tag_name": "Linux"}],
+        }).encode("utf-8")
+        empty_player = json.dumps({"code": 0, "data": {"subtitle": {"subtitles": []}}}).encode("utf-8")
+        reply_payload = json.dumps({
+            "code": 0,
+            "data": {"replies": [{"like": 44, "member": {"uname": "路人甲"}, "content": {"message": "剧情神还原"}}]},
+        }).encode("utf-8")
+        raw_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?><i>'
+            '<d p="12.5,1,25,16777215,1798410100,0,abc,1">开局名场面</d>'
+            '<d p="14.0,1,25,16777215,1798410105,0,def,2">开局名场面</d>'
+            '<d p="185.2,1,25,16777215,1798410200,0,ghi,3">中段转折高能</d>'
+            '<d p="360.8,1,25,16777215,1798410300,0,jkl,4">完结撒花致敬</d>'
+            "</i>"
+        ).encode("utf-8")
+        deflated_dm = zlib.compress(raw_xml)[2:-4]  # raw deflate (-MAX_WBITS) as returned by comment.bilibili.com
+
+        calls = {"view": 0, "spi": 0}
+
+        def fake_waf_bili_http(url, headers=None, **kwargs):
+            hdrs = headers or {}
+            cookie = hdrs.get("Cookie", "")
+            if "frontend/finger/spi" in url:
+                calls["spi"] += 1
+                return spi_payload, "application/json", url
+            if "buvid3=TEST-BUVID3-UUID" not in cookie:
+                raise urllib.error.HTTPError(url, 412, "Precondition Failed", {}, None)
+            if "web-interface/view" in url:
+                calls["view"] += 1
+                return view_payload, "application/json", url
+            if "x/tag/archive/tags" in url:
+                return tags_payload, "application/json", url
+            if "x/player/v2" in url:
+                return empty_player, "application/json", url
+            if "x/v2/reply/main" in url:
+                return reply_payload, "application/json", url
+            if "comment.bilibili.com/665544.xml" in url:
+                return deflated_dm, "text/xml", url
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with patch("core.media_extract.safe_http_get_bytes", side_effect=fake_waf_bili_http), \
+             patch("core.media_extract._find_ytdlp_binary", return_value=None), \
+             reply_task("group:Team", {}, 30):
+            art = articles.fetch("https://www.bilibili.com/video/BV1Ab4y1z9X2")
+            self.assertTrue(art["success"], art)
+            self.assertEqual(art["status"], "partial")
+            self.assertEqual(art["title"], "云端架构实测二创")
+            self.assertEqual(calls["spi"], 1)
+            self.assertEqual(calls["view"], 1)
+            self.assertIn("云原生 · Linux", art["body"])
+            self.assertIn("开局名场面(×2)", art["body"])
+            self.assertIn("中段转折高能", art["body"])
+
+            # Second fetch reuses cached buvid cookie without triggering another 412 or finger/spi roundtrip
+            art2 = articles.fetch("https://www.bilibili.com/video/BV1Ab4y1z9X2")
+            self.assertTrue(art2["success"])
+            self.assertEqual(calls["spi"], 1)
+            self.assertEqual(calls["view"], 2)
+
+        # Also verify graceful fallback to yt-dlp if Bilibili API fails completely
+        media_extract.reset_bilibili_cookie_cache()
+        yt_fallback = {
+            "ok": True,
+            "title": "Fallback Title",
+            "author": "UP",
+            "date": "2026-12-28",
+            "url": "https://www.bilibili.com/video/BV1Ab4y1z9X2",
+            "text": "【视频信息】《Fallback Title》\n备份组件提取成功",
+            "has_transcript": False,
+        }
+        with patch(
+            "core.media_extract.safe_http_get_bytes",
+            side_effect=urllib.error.HTTPError("https://api.bilibili.com", 412, "Precondition Failed", {}, None),
+        ), patch("core.media_extract._find_ytdlp_binary", return_value="/usr/local/bin/yt-dlp"), \
+             patch("core.media_extract._extract_via_ytdlp", return_value=yt_fallback) as yt_mock, \
+             reply_task("group:Team", {}, 30):
+            art3 = articles.fetch("https://www.bilibili.com/video/BV1Ab4y1z9X2")
+            self.assertTrue(art3["success"])
+            self.assertEqual(art3["title"], "Fallback Title")
+            yt_mock.assert_called_once()
 
 
 if __name__ == "__main__":
