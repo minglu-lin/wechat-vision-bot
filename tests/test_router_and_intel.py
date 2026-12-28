@@ -334,19 +334,59 @@ class RouterAndIntelTests(unittest.TestCase):
             r_poly = intel.execute(source="polymarket", query="Fed")
             self.assertEqual(r_poly["count"], 1)
             self.assertIn("Yes: 82.5%", r_poly["items"][0]["probabilities"][0])
-            self.assertNotIn("https://polymarket.com", json.dumps(r_poly))
+            self.assertIn("https://polymarket.com/event/fed-decision-january", r_poly["items"][0]["url"])
 
-        # Verify WeChat anti-gambling / shadowbanned URL sanitizer strips polymarket.com URL & '盘口/押'
+        # Verify dual-track sensitivity flow: WeChat gets desensitized text + Box gets full untouched original + link!
         raw_swallow_sample = (
             "Polymarket 上，美联储下次议息不降息的隐含概率约 99%；目前盘口押得最多的是加息 25 个基点，约 87.5%。\n"
             "这是实时盘口，不是官方预测。\n"
             "https://polymarket.com/event/fed-decision-in-january-20260729233815502"
         )
         cleaned_msg = bot.clean_bot_reply(raw_swallow_sample)
+        is_sens, is_high, reason = bot.detect_reply_sensitivity("看下 Polymarket 概率", raw_swallow_sample, cleaned_msg)
+        self.assertTrue(is_sens)
+        self.assertFalse(is_high)
+        self.assertEqual(reason, "shadowbanned_external_url")
         self.assertNotIn("polymarket.com", cleaned_msg)
         self.assertNotIn("盘口", cleaned_msg)
         self.assertNotIn("押得最多", cleaned_msg)
         self.assertIn("87.5%", cleaned_msg)
+
+        # Verify post_sensitive_reply_to_box works with gate_enabled=false & HTTP 405 fallback to /api/channel/<CODE>/text
+        import urllib.error
+        box_cfg = dict(
+            self.cfg,
+            box_sync_sensitive=True,
+            box_allowed_groups=["Team"],
+            box_base_url="https://box.example.invalid",
+            box_channel_code="666",
+            box_guest_password="",
+        )
+        posted_bodies = []
+
+        def fake_urlopen(req, timeout=8):
+            u = req.full_url
+            if u.endswith("/api/guest/status"):
+                return io.BytesIO(b'{"ok":true,"gate_enabled":false}')
+            if u.endswith("/share/text/"):
+                raise urllib.error.HTTPError(u, 405, "Method Not Allowed", {}, io.BytesIO(b""))
+            if "/api/channel/" in u and u.endswith("/text"):
+                posted_bodies.append((u, json.loads(req.data.decode("utf-8"))))
+                return io.BytesIO(b'{"ok":true,"id":99}')
+            raise AssertionError(f"Unexpected URL {u}")
+
+        with chat("group:Team"), patch.object(bot, "_box_cached_token", ""), \
+             patch.object(bot, "_box_cached_origin", ""), \
+             patch.object(bot, "_box_channel_api_origins", set()), \
+             patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            link = bot.post_sensitive_reply_to_box("Alice", "看下概率", raw_swallow_sample, box_cfg)
+            self.assertIsNotNone(link)
+            self.assertTrue(link.startswith("https://box.example.invalid/?code="))
+            self.assertNotEqual(link.split("code=")[-1], "666")
+            self.assertEqual(len(posted_bodies), 1)
+            # Full untouched original URL & wording preserved inside Box note!
+            self.assertIn("https://polymarket.com/event/fed-decision-in-january", posted_bodies[0][1]["text"])
+            self.assertIn("实时盘口", posted_bodies[0][1]["text"])
 
         # 3. arXiv Atom XML
         arxiv_xml = (

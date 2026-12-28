@@ -134,7 +134,8 @@ def config_lock(path):
 
 
 def update_settings(path, changes):
-    editable = {"auto_reply", "auto_switch_private", "trigger_mode", "system_prompt", "temperature",
+    editable = {"auto_reply", "auto_switch_private", "box_sync_sensitive", "box_allowed_groups",
+                "trigger_mode", "system_prompt", "temperature",
                 "bot_names", "amap_api_key", "admin_password", "reading_desktop", "reading_hd",
                 "reading_figures", "reading_cache", "reading_fallback", "reading_original",
                 "reading_ocr", "reading_tiles", "reading_zoom"}

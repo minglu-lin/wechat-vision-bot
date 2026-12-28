@@ -1980,6 +1980,8 @@ _box_cached_token = ""
 _box_cached_origin = ""
 _box_token_ts = 0.0
 _box_auth_cooldown_until = 0.0
+_box_channel_api_origins = set()
+_BOX_PICKUP_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
 
 
 def detect_political_sensitivity(query_text: str, raw_clean_text: str):
@@ -2057,7 +2059,7 @@ def _ensure_box_guest_token(base_url: str, guest_pwd: str, ua_headers: dict, for
 
 
 def post_sensitive_reply_to_box(sender: str, question: str, reply_text: str, cfg: dict):
-    """Only an explicitly authorized group can create a short-lived, individual note."""
+    """Only an explicitly authorized group can create an individual note for the full original reply."""
     groups = cfg.get("box_allowed_groups")
     focus = cfg.get("focus_chat")
     if (not reply_text or cfg.get("box_sync_sensitive") is not True or not focus or expired()
@@ -2066,7 +2068,7 @@ def post_sensitive_reply_to_box(sender: str, question: str, reply_text: str, cfg
 
     base_url = str(cfg.get("box_base_url") or "").strip().rstrip("/")
     guest_pwd = str(cfg.get("box_guest_password") or "").strip()
-    if not base_url.startswith("https://") or not guest_pwd:
+    if not base_url.startswith("https://"):
         return None
     ua_headers = {
         "User-Agent": "Mozilla/5.0 (X11; Linux aarch64) WeChatVisionBot/1.0",
@@ -2078,31 +2080,71 @@ def post_sensitive_reply_to_box(sender: str, question: str, reply_text: str, cfg
     if question:
         note = note.replace(question, "[提问]")
     note = re.sub(r"[\w.+-]+@[\w.-]+|(?<!\d)1[3-9]\d{9}(?!\d)|sk-[\w-]{10,}", "[已隐藏]", note)
+    fixed_channel = str(cfg.get("box_channel_code") or "666").strip()
+
+    def _post_via_channel_api(tok_val: str):
+        fresh_code = fixed_channel
+        while fresh_code == fixed_channel or not fresh_code:
+            fresh_code = "".join(secrets.choice(_BOX_PICKUP_ALPHABET) for _ in range(6))
+        now_hm = datetime.now(TZ_BJ).strftime("%m-%d %H:%M")
+        ch_url = f"{base_url}/api/channel/{urllib.parse.quote(fresh_code)}/text"
+        ch_body = json.dumps({"title": f"完整原文 ({now_hm})", "text": note}, ensure_ascii=False).encode("utf-8")
+        ch_hdrs = dict(ua_headers)
+        ch_hdrs["Content-Type"] = "application/json"
+        if tok_val:
+            ch_hdrs["X-Guest-Token"] = tok_val
+        c_req = urllib.request.Request(ch_url, data=ch_body, headers=ch_hdrs, method="POST")
+        with urllib.request.urlopen(c_req, timeout=8) as c_resp:
+            c_data = json.loads(c_resp.read().decode("utf-8", errors="ignore"))
+        if c_data.get("ok"):
+            return f"{base_url}/?code={fresh_code}"
+        return None
+
     payload_bytes = urllib.parse.urlencode({"text": note, "expire_style": "minute", "expire_value": 10}).encode()
     post_url = base_url + "/share/text/"
 
     for attempt_idx in range(2):
-        tok, _ = _ensure_box_guest_token(base_url, guest_pwd, ua_headers, force_refresh=(attempt_idx > 0))
+        tok, gate_open = _ensure_box_guest_token(base_url, guest_pwd, ua_headers, force_refresh=(attempt_idx > 0))
         if current_task():
             live = load_config()
             if (live.get("auto_reply") is not True or live.get("box_sync_sensitive") is not True
                     or live.get("box_allowed_groups") != groups or live.get("focus_chat") != focus
                     or live.get("box_base_url") != cfg.get("box_base_url")):
                 return None
-        if not tok or expired():
+        if (not tok and not gate_open) or expired():
             return None
+        if base_url in _box_channel_api_origins:
+            try:
+                return _post_via_channel_api(tok)
+            except urllib.error.HTTPError as he:
+                if he.code == 403 and attempt_idx == 0:
+                    continue
+                log_msg(f"贴入快递柜独立通道失败 (HTTP {he.code})")
+                break
+            except Exception as pe:
+                log_msg(f"贴入快递柜独立通道异常: {pe}")
+                break
+
         req_hdrs = dict(ua_headers)
         req_hdrs["Content-Type"] = "application/x-www-form-urlencoded"
-        req_hdrs["X-Guest-Token"] = tok
+        if tok:
+            req_hdrs["X-Guest-Token"] = tok
         try:
             req = urllib.request.Request(post_url, data=payload_bytes, headers=req_hdrs, method="POST")
             with urllib.request.urlopen(req, timeout=8) as resp:
                 resp_data = json.loads(resp.read().decode("utf-8", errors="ignore"))
                 code = str((resp_data.get("detail") or {}).get("code") or "")
-                if re.fullmatch(r"[A-Za-z0-9_-]{4,80}", code) and code != str(cfg.get("box_channel_code")):
+                if re.fullmatch(r"[A-Za-z0-9_-]{4,80}", code) and code != fixed_channel:
                     return base_url + "/?code=" + code
                 return None
         except urllib.error.HTTPError as he:
+            if he.code in (404, 405):
+                _box_channel_api_origins.add(base_url)
+                try:
+                    return _post_via_channel_api(tok)
+                except Exception as ce:
+                    log_msg(f"回退快递柜独立通道异常: {ce}")
+                    break
             if he.code == 403 and attempt_idx == 0:
                 continue
             log_msg(f"贴入 FileCodeBox 失败 (HTTP {he.code})")
@@ -2576,27 +2618,52 @@ def clean_bot_reply_format(text: str) -> str:
 
 _WECHAT_SHADOWBAN_URL_RE = re.compile(
     r'[（(\[【]?\s*https?://(?:[\w-]+\.)*(?:'
-    r'polymarket\.com|kalshi\.com|predictit\.org|manifold\.markets|'
-    r'binance\.com|okx\.com|bybit\.com|bitget\.com|t\.me|telegram\.me'
+    r'polymarket\.com|kalshi\.com|predictit\.org|manifold\.markets|bet365\.com|'
+    r'binance\.com|okx\.com|bybit\.com|bitget\.com|coinbase\.com|gate\.io|htx\.com|'
+    r't\.me|telegram\.me|telegram\.org|x\.com|twitter\.com|pincong\.rocks'
     r')(?:/[^\s\u4e00-\u9fa5）)\]】]*)?\s*[）)\]】]?',
     re.IGNORECASE,
 )
 
+_WECHAT_GAMBLING_WORDS_RE = re.compile(
+    r'实时盘口|预测盘口|博彩盘口|赌盘|赌场|博彩|庄家|盘口押得最多|押注|下注|赔率'
+)
+
 
 def apply_wechat_anti_swallow_filter(text: str) -> str:
-    """Strip offshore betting/crypto clickable URLs and gambling buzzwords that trigger WeChat silent group drops."""
+    """Desensitize offshore betting/crypto/blocked URLs and gambling words for the WeChat bubble."""
     if not text:
         return ""
     s = _WECHAT_SHADOWBAN_URL_RE.sub("", text)
-    if re.search(r"polymarket|预测市场|议息|降息|加息|概率", s, re.I):
-        s = re.sub(r"实时盘口|预测盘口|博彩盘口|赌盘", "市场实时定价", s)
-        s = re.sub(r"盘口押得最多", "市场定价最高", s)
+    s = re.sub(r"实时盘口|预测盘口|博彩盘口|赌盘", "市场实时定价", s)
+    s = re.sub(r"盘口押得最多", "市场定价最高", s)
+    if re.search(r"polymarket|kalshi|预测市场|议息|降息|加息|概率|赔率", s, re.I):
         s = re.sub(r"盘口", "市场预期", s)
         s = re.sub(r"押得最多", "定价最高", s)
-        s = re.sub(r"押注|下注", "定价", s)
-        s = re.sub(r"博彩", "预测市场", s)
+    s = re.sub(r"赔率", "隐含概率", s)
+    s = re.sub(r"押注|下注", "定价", s)
+    s = re.sub(r"博彩|赌场", "预测市场", s)
+    s = re.sub(r"庄家", "做市方", s)
+    # Clean trailing empty source label left after stripping URL (e.g., "链接：" or "来源：")
+    s = re.sub(r"(?:^|\n)[ \t]*(?:原文链接|参考链接|事件链接|链接|URL)[：:]\s*(?=\n|$)", "", s, flags=re.I)
     s = re.sub(r"\n{3,}", "\n\n", s)
     return s.strip()
+
+
+def detect_reply_sensitivity(query_text: str, raw_clean_text: str, final_clean_text: str):
+    """Unified detector covering political sensitivity AND WeChat anti-gambling / shadowbanned URL filters.
+    Returns (is_sensitive: bool, is_high_risk: bool, reason: str).
+    """
+    is_pol, is_high_risk, pol_reason = detect_political_sensitivity(query_text, raw_clean_text)
+    if is_pol:
+        return True, is_high_risk, pol_reason
+    if not raw_clean_text:
+        return False, False, ""
+    if _WECHAT_SHADOWBAN_URL_RE.search(raw_clean_text):
+        return True, False, "shadowbanned_external_url"
+    if _WECHAT_GAMBLING_WORDS_RE.search(raw_clean_text) or apply_wechat_anti_swallow_filter(raw_clean_text) != raw_clean_text.strip():
+        return True, False, "wechat_gambling_or_filter_term"
+    return False, False, ""
 
 
 def clean_bot_reply(text):
@@ -2785,7 +2852,6 @@ def _prompt_for_chat(sender, content, recent_history, quote_info, file_info, sys
         "- 凡涉及中国现当代重要党政军领导人（历代核心、国家元首、国务院总理、政治局常委及焦点政治人物等），首选采取【避讳】方式，严禁直接写出真实全名，改用自然、克制、群友一眼能懂的隐晦替代词称呼（例如：教员、初代刘公、邓公、第三代江公、第四代胡公、现任一号位/当今最高层；总理类如周公、过渡期华公、80年代赵公、90年代李相、朱相、温相、上届李相、本届李相；其他人物用‘时期/部门+姓氏+公/相/某’代称）。\n"
         "- 严禁使用星号打码（如某*某）、加点拆字（如某·某·某）或任何外网戏谑/贬损外号，这类写法同样会触发微信拦截甚至账号风控。\n"
         "- 若涉及国内敏感政治事件或外媒报道摘要，一律用隐晦时期代称（如‘十年特殊时期’、‘八十年代末那场风波’）平实客观概括，绝不原样复述外网敏感词句。\n"
-        "- 涉及 Polymarket 等预测市场或加密行情时，严禁粘贴 https://polymarket.com 等境外预测/交易网站原始链接，且严禁使用‘盘口、押注、下注、赌盘、博彩’等易触发微信涉赌静默吞消息的词，统一改用‘预测市场、隐含概率、市场定价’。\n"
         "【人设与语气基线】：\n"
         "- 结合最近聊天记录，准确理解群友话语中的代词（如‘这句话’、‘刚才说的’、‘他’、‘那个’等）以及话题脉络，保持连贯记忆。\n"
         "- 保持好相处、自然、松弛的朋友口吻，分寸感要好，严禁客服腔和AI味。严禁‘很高兴为您解答’‘希望对您有所帮助’‘如有其他问题欢迎随时提问’等任何客服模板套话。\n"
@@ -3089,7 +3155,7 @@ def _complete_turn(sender, content, image_info, system_instruction, user_query, 
                 })
                 continue
 
-            raw_clean = clean_bot_reply_format(content_text)
+            raw_clean = clean_bot_reply_format(_strip_cot_and_tool_blocks(content_text))
             final_reply = clean_bot_reply(content_text)
             if final_reply:
                 live_cfg = load_config()
@@ -3112,17 +3178,17 @@ def _complete_turn(sender, content, image_info, system_instruction, user_query, 
                             final_reply = f"{final_reply}\n\n📎 被吞消息已存入快递柜（code={auto_box.get('channel_code', '666')}）：{auto_box['box_url']}"
 
                 if not (swallowed_box_result and swallowed_box_result.get("ok")):
-                    is_sens, is_high_risk, sens_reason = detect_political_sensitivity(content, raw_clean)
+                    is_sens, is_high_risk, sens_reason = detect_reply_sensitivity(content, raw_clean, final_reply)
                     if is_sens:
                         box_link = post_sensitive_reply_to_box(sender, content, raw_clean, live_cfg)
                         if box_link:
                             if is_high_risk:
                                 log_msg(f"🛡️【高敏防吞拦截】触发原因={sens_reason}，微信仅发送便签柜链接")
-                                final_reply = f"这题直接发容易被夹，完整回答已贴到便签柜：{box_link}"
+                                final_reply = f"这题直接发容易被夹，完整原回复已贴到快递柜：{box_link}"
                             else:
-                                log_msg(f"🛡️【政治避讳+入柜】触发原因={sens_reason}，微信发送避讳版并附便签链接")
+                                log_msg(f"🛡️【敏感脱敏+原件入柜】触发原因={sens_reason}，微信发脱敏版并附快递柜链接")
                                 if box_link not in final_reply:
-                                    final_reply = f"{final_reply}\n\n📎 完整便签：{box_link}"
+                                    final_reply = f"{final_reply}\n\n📎 完整原文：{box_link}"
                         elif is_high_risk:
                             final_reply = "此会话未获得临时分享授权或服务暂不可用，未生成分享链接。"
 
