@@ -207,9 +207,15 @@ class LiveIntelPlugin(BasePlugin):
                 "volume": vol_str,
                 "end_date": str(ev.get("endDate") or "")[:10],
                 "probabilities": cls._parse_poly_markets(ev),
-                "url": f"https://polymarket.com/event/{slug}" if slug else "https://polymarket.com",
+                "event_slug": slug,
             })
-        return {"source": "polymarket", "query": query, "count": len(items), "items": items}
+        return {
+            "source": "polymarket",
+            "query": query,
+            "count": len(items),
+            "wechat_safety_hint": "微信防吞提醒：请仅播报事件名称、成交量与各选项隐含概率百分比，切勿在回复中附带 polymarket.com 原始链接，也不要使用‘盘口/押注/下注/赔率/赌盘/博彩’字样（改用‘预测市场/隐含概率/市场定价’）。",
+            "items": items,
+        }
 
     @staticmethod
     def _fetch_github(query: str, limit: int) -> dict:

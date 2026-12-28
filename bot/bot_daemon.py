@@ -2574,6 +2574,31 @@ def clean_bot_reply_format(text: str) -> str:
     return "\n".join(cleaned_lines).strip()
 
 
+_WECHAT_SHADOWBAN_URL_RE = re.compile(
+    r'[（(\[【]?\s*https?://(?:[\w-]+\.)*(?:'
+    r'polymarket\.com|kalshi\.com|predictit\.org|manifold\.markets|'
+    r'binance\.com|okx\.com|bybit\.com|bitget\.com|t\.me|telegram\.me'
+    r')(?:/[^\s\u4e00-\u9fa5）)\]】]*)?\s*[）)\]】]?',
+    re.IGNORECASE,
+)
+
+
+def apply_wechat_anti_swallow_filter(text: str) -> str:
+    """Strip offshore betting/crypto clickable URLs and gambling buzzwords that trigger WeChat silent group drops."""
+    if not text:
+        return ""
+    s = _WECHAT_SHADOWBAN_URL_RE.sub("", text)
+    if re.search(r"polymarket|预测市场|议息|降息|加息|概率", s, re.I):
+        s = re.sub(r"实时盘口|预测盘口|博彩盘口|赌盘", "市场实时定价", s)
+        s = re.sub(r"盘口押得最多", "市场定价最高", s)
+        s = re.sub(r"盘口", "市场预期", s)
+        s = re.sub(r"押得最多", "定价最高", s)
+        s = re.sub(r"押注|下注", "定价", s)
+        s = re.sub(r"博彩", "预测市场", s)
+    s = re.sub(r"\n{3,}", "\n\n", s)
+    return s.strip()
+
+
 def clean_bot_reply(text):
     if not text:
         return ""
@@ -2581,6 +2606,7 @@ def clean_bot_reply(text):
     # 第一遍政治敏感人物避讳（在 Markdown 星号清洗前先转化 某*某 等打码写法，防止被误当斜体截断）
     text = apply_political_euphemisms(text)
     text = clean_bot_reply_format(text)
+    text = apply_wechat_anti_swallow_filter(text)
     # 终态兜底避讳校验（覆盖剥离 **粗体** 或 `代码框` 后浮现的姓名）
     return apply_political_euphemisms(text).strip()
 
@@ -2759,6 +2785,7 @@ def _prompt_for_chat(sender, content, recent_history, quote_info, file_info, sys
         "- 凡涉及中国现当代重要党政军领导人（历代核心、国家元首、国务院总理、政治局常委及焦点政治人物等），首选采取【避讳】方式，严禁直接写出真实全名，改用自然、克制、群友一眼能懂的隐晦替代词称呼（例如：教员、初代刘公、邓公、第三代江公、第四代胡公、现任一号位/当今最高层；总理类如周公、过渡期华公、80年代赵公、90年代李相、朱相、温相、上届李相、本届李相；其他人物用‘时期/部门+姓氏+公/相/某’代称）。\n"
         "- 严禁使用星号打码（如某*某）、加点拆字（如某·某·某）或任何外网戏谑/贬损外号，这类写法同样会触发微信拦截甚至账号风控。\n"
         "- 若涉及国内敏感政治事件或外媒报道摘要，一律用隐晦时期代称（如‘十年特殊时期’、‘八十年代末那场风波’）平实客观概括，绝不原样复述外网敏感词句。\n"
+        "- 涉及 Polymarket 等预测市场或加密行情时，严禁粘贴 https://polymarket.com 等境外预测/交易网站原始链接，且严禁使用‘盘口、押注、下注、赌盘、博彩’等易触发微信涉赌静默吞消息的词，统一改用‘预测市场、隐含概率、市场定价’。\n"
         "【人设与语气基线】：\n"
         "- 结合最近聊天记录，准确理解群友话语中的代词（如‘这句话’、‘刚才说的’、‘他’、‘那个’等）以及话题脉络，保持连贯记忆。\n"
         "- 保持好相处、自然、松弛的朋友口吻，分寸感要好，严禁客服腔和AI味。严禁‘很高兴为您解答’‘希望对您有所帮助’‘如有其他问题欢迎随时提问’等任何客服模板套话。\n"
@@ -2805,7 +2832,7 @@ def _prompt_for_chat(sender, content, recent_history, quote_info, file_info, sys
         "  • 随机决策与掷骰子 (decision_and_roll)：多选项决策、掷骰子、抛硬币\n"
         "  • 零额度垂直实时情报直连 (query_live_intel)：直接读取权威公开实时源，优先于泛搜！支持：\n"
         "    - source='cls_telegraph'：财联社 7×24 全球财经/A股/港美股实时快讯电报流（查今日盘中利好利空、突发宏观财经消息首选）；\n"
-        "    - source='polymarket'：Polymarket 全球预测市场实时事件概率与赔率（查美联储升降息概率、大选、地缘、热点事件预测首选）；\n"
+        "    - source='polymarket'：Polymarket 全球预测市场实时事件隐含概率（查美联储升降息概率、大选、地缘、热点事件预测首选）；\n"
         "    - source='github'：GitHub 开源项目检索或实时仓库星标/简介/近期动态；\n"
         "    - source='arxiv'：arXiv 最新学术论文精准检索与摘要读取；\n"
         "    - source='wikipedia'：中/英文维基百科词条权威全文导言与核心章节提取；\n"

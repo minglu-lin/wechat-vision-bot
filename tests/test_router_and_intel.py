@@ -161,9 +161,9 @@ class RouterAndIntelTests(unittest.TestCase):
         self.assertGreater(len(p_a), 3000)
         self.assertEqual(p_a[:2800], p_b[:2800])
 
-        # Lite mode for L1 banter is compact (< 1400 chars) and excludes bulky tool manuals
+        # Lite mode for L1 banter is compact (< 1600 chars) and excludes bulky tool manuals
         p_lite, _ = bot._prompt_for_chat("Alice", "哈哈太逗了", hist_a, None, None, "固定人设", "2026年12月28日 10:02", lite_mode=True)
-        self.assertLess(len(p_lite), 1400)
+        self.assertLess(len(p_lite), 1600)
         self.assertNotIn("generate_financial_chart", p_lite)
 
         # Conceptual "为什么" question must NOT trigger wasteful blind pre-search before calling LLM
@@ -334,6 +334,19 @@ class RouterAndIntelTests(unittest.TestCase):
             r_poly = intel.execute(source="polymarket", query="Fed")
             self.assertEqual(r_poly["count"], 1)
             self.assertIn("Yes: 82.5%", r_poly["items"][0]["probabilities"][0])
+            self.assertNotIn("https://polymarket.com", json.dumps(r_poly))
+
+        # Verify WeChat anti-gambling / shadowbanned URL sanitizer strips polymarket.com URL & '盘口/押'
+        raw_swallow_sample = (
+            "Polymarket 上，美联储下次议息不降息的隐含概率约 99%；目前盘口押得最多的是加息 25 个基点，约 87.5%。\n"
+            "这是实时盘口，不是官方预测。\n"
+            "https://polymarket.com/event/fed-decision-in-january-20260729233815502"
+        )
+        cleaned_msg = bot.clean_bot_reply(raw_swallow_sample)
+        self.assertNotIn("polymarket.com", cleaned_msg)
+        self.assertNotIn("盘口", cleaned_msg)
+        self.assertNotIn("押得最多", cleaned_msg)
+        self.assertIn("87.5%", cleaned_msg)
 
         # 3. arXiv Atom XML
         arxiv_xml = (
