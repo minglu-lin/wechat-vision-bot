@@ -62,12 +62,20 @@ def _send(url, payload, timeout, validate, log):
     raise RuntimeError("no_key")
 
 
-def request_model(load_config, log_msg, provider: str, model_name: str, messages: list, tools: list = None, timeout: int = 65, temperature: float = None, reasoning_effort: str = None, response_format: dict = None):
+def request_model(load_config, log_msg, provider: str, model_name: str, messages: list, tools: list = None, timeout: int = 65, temperature: float = None, reasoning_effort: str = None, response_format: dict = None, tool_choice: str = None):
     if provider not in ("openai", "gpt") or not allowed(model_name, CHAT) or load_config().get("openai_base_url", CHAT) != CHAT:
         monitor.blocked()
         raise ValueError("Unapproved model route")
     if not tools:
-        payload = dict(model=model_name, messages=messages, reasoning_effort=reasoning_effort or "low")
+        clean_msgs = []
+        for m in messages:
+            if m.get("role") == "tool":
+                clean_msgs.append({"role": "user", "content": f"[工具返回 {m.get('name') or m.get('tool_call_id', '')}]: {m.get('content', '')}"})
+            elif m.get("role") == "assistant" and m.get("tool_calls") and not m.get("content"):
+                continue
+            else:
+                clean_msgs.append({"role": m.get("role", "user"), "content": m.get("content", "")})
+        payload = dict(model=model_name, messages=clean_msgs, reasoning_effort=reasoning_effort or "low")
         if response_format:
             payload["response_format"] = response_format
         return _send(CHAT, payload, timeout, _check_chat, log_msg)
@@ -88,7 +96,15 @@ def request_model(load_config, log_msg, provider: str, model_name: str, messages
     resp_input = []
     for m in messages:
         role = m.get("role", "user")
+        if role == "tool":
+            resp_input.append({
+                "type": "function_call_output",
+                "call_id": str(m.get("tool_call_id") or "call_1"),
+                "output": str(m.get("content") or ""),
+            })
+            continue
         m_content = m.get("content", "")
+        t_calls = m.get("tool_calls") if role == "assistant" else None
         if isinstance(m_content, list):
             new_c = []
             for part in m_content:
@@ -98,9 +114,21 @@ def request_model(load_config, log_msg, provider: str, model_name: str, messages
                     img_url = part.get("image_url", {}).get("url", "")
                     if img_url:
                         new_c.append({"type": "input_image", "image_url": img_url})
-            resp_input.append({"role": role, "content": new_c})
-        else:
-            resp_input.append({"role": role, "content": str(m_content)})
+            if new_c or not t_calls:
+                resp_input.append({"role": role, "content": new_c})
+        elif str(m_content or "").strip() or not t_calls:
+            resp_input.append({"role": role, "content": str(m_content or "")})
+        if t_calls:
+            for idx, tc in enumerate(t_calls, 1):
+                fn_obj = tc.get("function") or {}
+                raw_args = fn_obj.get("arguments", "{}")
+                arg_str = raw_args if isinstance(raw_args, str) else json.dumps(raw_args, ensure_ascii=False)
+                resp_input.append({
+                    "type": "function_call",
+                    "call_id": str(tc.get("id") or f"call_{idx}"),
+                    "name": str(fn_obj.get("name") or ""),
+                    "arguments": arg_str,
+                })
     eff = reasoning_effort if reasoning_effort in ("low", "medium", "high", "xhigh") else "low"
     resp_payload = {
         "model": model_name,
@@ -108,6 +136,8 @@ def request_model(load_config, log_msg, provider: str, model_name: str, messages
         "tools": resp_tools,
         "reasoning": {"effort": eff},
     }
+    if tool_choice:
+        resp_payload["tool_choice"] = tool_choice
     raw_res = _send(RESPONSES, resp_payload, timeout, _check_output, log_msg)
     tool_calls = []
     text_parts = []

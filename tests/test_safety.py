@@ -465,6 +465,156 @@ class BotTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 BuffettChartRenderer.render_comparison([a, item("C", [1, 2], 2)], "test", "mock")
 
+    def test_no_duplicate_reply_after_multi_hour_idle_and_sender_ocr_jitter(self):
+        from PIL import Image
+        from plugins.runtime import chat, session, _sessions
+
+        frame = Image.new("RGB", (510, 535), "white")
+        new_pic = Image.new("RGB", (180, 140), "navy")
+        frame.paste(new_pic, (40, 320))
+
+        with patch.dict(_sessions, {}, clear=True), chat("group:Team"):
+            bot.init_db()
+            t0 = 1798343849.9
+            q_orig = "@Albot 奥巴马之前总统的时候来中国合影一次20万是真的吗 查证一下出处"
+            with patch.object(time, "time", return_value=t0):
+                cnt1, cands1 = bot._process_batch(
+                    [dict(sender="张朝哲", content="bot是挂了还是被ban了", is_incoming=True, is_mentioned=True,
+                          quote=dict(has_quote=True, quoted_sender="李玥露", quoted_content=q_orig[:28]))],
+                    frame, "group:Team", False, self.cfg, session(), ["bot"], False, "", "mention_only", lambda *_: False,
+                )
+                self.assertEqual(cnt1, 1)
+                self.assertEqual(len(cands1), 1)
+                bot.save_msg("bot", "还活着😂 我10:54就回了，可能那条消息被吞了。", is_bot=True, msg_ts=t0 + 6)
+                bot.mark_seen("bot", "还活着😂 我10:54就回了，可能那条消息被吞了。", ts=t0 + 6)
+
+            # 9.4 hours later: someone sends an image; OCR jitters '张朝哲' -> '张明哲' above bot's 11:57 reply.
+            t_evening = t0 + 33869.0
+            with patch.object(time, "time", return_value=t_evening):
+                cnt2, cands2 = bot._process_batch(
+                    [
+                        dict(sender="张明哲", content="bot是挂了还是被ban了", is_incoming=True, is_mentioned=True,
+                             quote=dict(has_quote=True, quoted_sender="李明露", quoted_content=q_orig[:28])),
+                        dict(sender="bot", content="还活着😂 我10:54就回了，可能那条消息被吞了。", is_incoming=False),
+                        dict(sender="李明露", content="[图片：聊天记录截图]", is_incoming=True, is_mentioned=False,
+                             referenced_image=dict(has_image=True, _crop_box=[40, 320, 220, 460])),
+                    ],
+                    frame, "group:Team", False, self.cfg, session(), ["bot"], False, "", "mention_only", lambda *_: False,
+                )
+                self.assertEqual(cnt2, 1)
+                self.assertEqual(cands2, [])
+
+                # Even without bot's bubble visible below it, fuzzy-sender + 72h dedup blocks re-triggering.
+                cnt3, cands3 = bot._process_batch(
+                    [dict(sender="张明哲", content="bot是挂了还是被ban了", is_incoming=True, is_mentioned=True)],
+                    frame, "group:Team", False, self.cfg, session(), ["bot"], False, "", "mention_only", lambda *_: False,
+                )
+                self.assertEqual(cnt3, 0)
+                self.assertEqual(cands3, [])
+
+                # A genuinely new repeated question sent BELOW the newer 21:21 history still triggers normally.
+                bot.save_msg("李明露", "刚发了张图", is_bot=False, msg_ts=t_evening + 5)
+                bot.mark_seen("李明露", "刚发了张图", ts=t_evening + 5)
+                cnt4, cands4 = bot._process_batch(
+                    [
+                        dict(sender="李明露", content="刚发了张图", is_incoming=True, is_mentioned=False),
+                        dict(sender="张朝哲", content="bot是挂了还是被ban了", is_incoming=True, is_mentioned=True),
+                    ],
+                    frame, "group:Team", False, self.cfg, session(), ["bot"], False, "", "mention_only", lambda *_: False,
+                )
+                self.assertEqual(cnt4, 1)
+                self.assertEqual(len(cands4), 1)
+
+    def test_swallowed_reply_recovery_to_box_channel_666(self):
+        import io
+        from PIL import Image
+        from plugins.runtime import chat, session, _sessions
+
+        box_cfg = dict(
+            self.cfg,
+            box_sync_sensitive=False,
+            box_base_url="https://box.example.invalid",
+            box_channel_code="666",
+            box_guest_password="test-guest-pwd",
+        )
+        Path(bot.CONFIG_PATH).write_text(json.dumps(box_cfg), encoding="utf8")
+
+        obama_q = "@Albot 奥巴马之前总统的时候来中国合影一次20万是真的吗 查证一下出处"
+        obama_ans = "确有其事，但传着传着有点变味了。奥巴马当时已经卸任，而且公开报道的报价比20万还高：2017年11月上海峰会合影门票25万至30万元。"
+
+        with patch.dict(_sessions, {}, clear=True), patch.object(bot, "_box_cached_token", ""), \
+             patch.object(bot, "_box_cached_origin", ""), patch("urllib.request.urlopen") as http:
+            bot.init_db()
+
+            # 1. Private chats must NEVER upload to shared channel 666.
+            with chat("private:Alice"):
+                bot.save_msg("Alice", "私聊问题", is_bot=False, msg_ts=time.time() - 30)
+                bot.save_msg("bot", "私聊机密回答", is_bot=True, msg_ts=time.time() - 25)
+                res_priv = bot.recover_swallowed_reply_to_box("Alice", "消息在哪", cfg=box_cfg)
+                self.assertFalse(res_priv["ok"])
+                http.assert_not_called()
+
+            with chat("group:Team"):
+                t_base = time.time() - 3600
+                bot.save_msg("李明露", obama_q, is_bot=False, is_mentioned=True, msg_ts=t_base)
+                bot.save_msg("bot", obama_ans, is_bot=True, msg_ts=t_base + 17)
+                # Even if an earlier meta acknowledgment exists, recovery must pick the real substantive answer!
+                bot.save_msg("bot", "还活着😂 我10:54就回了，可能那条消息被吞了。", is_bot=True, msg_ts=t_base + 120)
+
+                # Quoting an @Albot question and asking "消息呢？" (without @bot in new text) triggers reply!
+                _, cands = bot._process_batch(
+                    [dict(sender="张朝哲", content="消息呢？", is_incoming=True, is_mentioned=False,
+                          quote=dict(has_quote=True, quoted_sender="李明露", quoted_content=obama_q[:28]))],
+                    Image.new("RGB", (400, 400), "white"), "group:Team", False, box_cfg, session(),
+                    ["bot"], False, "", "mention_only", lambda *_: False,
+                )
+                self.assertEqual(len(cands), 1)
+
+                # 2. LLM tool-call pathway: model invokes post_swallowed_reply_to_box -> posts to /api/channel/666/text.
+                http.side_effect = [
+                    io.BytesIO(b'{"ok":true,"gate_enabled":true,"ip_locked":false}'),
+                    io.BytesIO(b'{"ok":true,"token":"guest-tok-666"}'),
+                    io.BytesIO(b'{"ok":true,"id":88}'),
+                ]
+                llm_responses = [
+                    {"choices": [{"finish_reason": "tool_calls", "message": {
+                        "tool_calls": [{"function": {"name": "post_swallowed_reply_to_box", "arguments": '{"hint":"奥巴马"}'}}]
+                    }}]},
+                    {"choices": [{"finish_reason": "stop", "message": {
+                        "content": "还活着😂 10:54 其实就回了，看来被微信吞了。完整内容已存进快递柜：https://box.example.invalid/?code=666"
+                    }}]},
+                ]
+                quote_obj = dict(has_quote=True, quoted_sender="李明露", quoted_content=obama_q[:28])
+                with patch.object(bot, "call_routed_llm", side_effect=llm_responses) as llm_mock, \
+                     patch.object(bot.plugin_manager, "execute_tool") as ext_tool:
+                    reply1 = bot.generate_reply_with_search(
+                        "张朝哲", "bot是挂了还是被ban了", box_cfg,
+                        recent_history=bot.get_recent(10), quote_info=quote_obj,
+                    )
+                    self.assertIn("https://box.example.invalid/?code=666", reply1)
+                    # Should skip blind Google Serper pre-search on swallowed-reply inquiries!
+                    ext_tool.assert_not_called()
+                    self.assertEqual(llm_mock.call_count, 2)
+
+                post_req = http.call_args.args[0]
+                self.assertEqual(post_req.full_url, "https://box.example.invalid/api/channel/666/text")
+                self.assertEqual(post_req.headers.get("X-guest-token"), "guest-tok-666")
+                posted_json = json.loads(post_req.data.decode("utf-8"))
+                self.assertIn("李明露", posted_json["title"])
+                self.assertIn("奥巴马", posted_json["title"])
+                self.assertIn("25万至30万元", posted_json["text"])
+                self.assertNotIn("还活着", posted_json["text"])
+
+                # 3. Safety-net fallback pathway + 30-min dedup cache (no duplicate HTTP POST for same swallowed reply).
+                with patch.object(bot, "call_routed_llm", return_value={
+                    "choices": [{"finish_reason": "stop", "message": {"content": "我刚才回了，估计被微信吞掉了。"}}]
+                }):
+                    reply2 = bot.generate_reply_with_search(
+                        "张朝哲", "@Albot 你的消息在哪", box_cfg, recent_history=bot.get_recent(10),
+                    )
+                    self.assertIn("https://box.example.invalid/?code=666", reply2)
+                    self.assertEqual(http.call_count, 3)
+
 
 if __name__ == "__main__":
     unittest.main()

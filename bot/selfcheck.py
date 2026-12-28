@@ -31,7 +31,7 @@ def main():
     from plugins import plugin_manager
     report = selfcheck()
     checks = report["checks"]
-    checks["models"] = len(plugin_manager.plugins) == 16
+    checks["models"] = len(plugin_manager.plugins) == 19
     if checks["config"]:
         with open(config_path(), encoding="utf8") as f:
             cfg = json.load(f)

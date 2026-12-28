@@ -231,7 +231,7 @@ class Workflows(unittest.TestCase):
             self.assertIn("group context only", data)
             self.assertNotIn("private context only", data)
             info = self.store.stats(24, {})["models"][0]
-            self.assertEqual((info["model"], info["input"], info["output"]), ("gpt-6.3-astra", 31, 2))
+            self.assertEqual((info["model"], info["input"], info["output"]), ("gpt-6.2-sol", 31, 2))
 
     def test_rate_reserve_and_latency_do_not_override_deep_or_explicit_routes(self):
         import bot_daemon as bot

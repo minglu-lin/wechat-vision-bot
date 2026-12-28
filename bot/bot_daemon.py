@@ -38,6 +38,7 @@ from core.paths import base_dir, config_path, received_dir
 from core.attachments import parse_file_content
 from core.metrics import monitor, failure_reason, retrying
 from core.policy import ASTRA, SOL, retired_command, window_model
+from core.router import ESCALATE_TOOL_DEF, ESCALATE_TOOL_NAME, TaskRouter
 from core import articles, pictures
 from core.articles import urls as extract_urls
 from core.library import Library
@@ -311,6 +312,24 @@ def normalize_dedup_sender(sender):
     return s or "群友"
 
 
+def is_fuzzy_sender_match(s1: str, s2: str) -> bool:
+    """判定两个已归一化群昵称是否为单字 OCR 形近字抖动（如 '张朝哲' vs '张明哲'、'李明露' vs '李玥露'）。"""
+    if s1 == s2:
+        return True
+    if not s1 or not s2 or s1 in ("bot", "群友") or s2 in ("bot", "群友"):
+        return False
+    d1 = re.search(r"\d+$", s1)
+    d2 = re.search(r"\d+$", s2)
+    if (d1.group(0) if d1 else "") != (d2.group(0) if d2 else ""):
+        return False
+    l1, l2 = len(s1), len(s2)
+    if l1 >= 3 and l2 >= 3 and abs(l1 - l2) <= 1 and edit_distance(s1, s2) <= 1:
+        return True
+    if min(l1, l2) >= 5 and abs(l1 - l2) <= 2 and difflib.SequenceMatcher(None, s1, s2).ratio() >= 0.82:
+        return True
+    return False
+
+
 def normalize_dedup_text(content):
     c = unicodedata.normalize("NFKC", (content or "").strip()).lower()
     # Unify @AIbot / @Albot / @aibot / @bot OCR variations (capital I vs lowercase l)
@@ -320,6 +339,10 @@ def normalize_dedup_text(content):
     c = re.sub(r"\[(?:方框|未知表情)\]|[□▯\ufffd]", "", c)
     c = re.sub(r"\s+", "", c)
     return c
+
+
+DEDUP_LONG_HORIZON_SEC = 3 * 86400
+_GENERIC_MEDIA_PLACEHOLDERS = {"[图片]", "[分享文章卡片]", "[表情]", "[视频号预览]"}
 
 
 def match_and_consume_seen_ts(sender, content, min_ts, consumed_counts):
@@ -340,35 +363,38 @@ def match_and_consume_seen_ts(sender, content, min_ts, consumed_counts):
         if t >= min_ts - 1.5:
             consumed_counts[key_full] = j + 1
             return t
-    # 模糊匹配同一发送者历史 OCR 抖动记录（高相似度放宽至 1 小时），协助对齐时间戳水位线防止倒置
+    # 模糊匹配同一发送者或单字形近抖动昵称的历史 OCR 抖动记录（高相似度/同正文放宽至 72 小时防隔夜重扫复读）
     now = time.time()
-    prefix = f"{s_clean}:::"
     for k, f_ts_list in list(session().seen_msg_timestamps.items()):
-        if not k.startswith(prefix) or not f_ts_list:
+        if not f_ts_list or ":::" not in k:
             continue
-        past_c = k[len(prefix):]
-        if is_fuzzy_match(c_clean, past_c):
-            sim_high = len(c_clean) >= 6 and difflib.SequenceMatcher(None, c_clean, past_c).ratio() >= 0.88
-            max_age = 3600 if sim_high else 120
+        k_sender, past_c = k.split(":::", 1)
+        if k_sender != s_clean and not is_fuzzy_sender_match(s_clean, k_sender):
+            continue
+        same_text = (c_clean == past_c) and (c_clean not in _GENERIC_MEDIA_PLACEHOLDERS)
+        if same_text or is_fuzzy_match(c_clean, past_c):
+            sim_high = same_text or (len(c_clean) >= 6 and difflib.SequenceMatcher(None, c_clean, past_c).ratio() >= 0.88)
+            max_age = DEDUP_LONG_HORIZON_SEC if sim_high else 120
             f_used_idx = consumed_counts.get(k, 0)
             for j in range(f_used_idx, len(f_ts_list)):
                 t = f_ts_list[j]
                 if (now - t < max_age) and (t >= min_ts - 1.5):
                     consumed_counts[k] = j + 1
                     return t
-    # 兼容同一句话发送者昵称轻微 OCR 抖动（1小时内）
+    # 兼容同一句话发送者昵称较大 OCR 抖动（实质文本放宽至 72 小时，短词保持 1 小时）
     c_list = session().seen_content_timestamps.get(c_clean, [])
     c_key = f"__content__:::{c_clean}"
     used_c_idx = consumed_counts.get(c_key, 0)
+    content_horizon = DEDUP_LONG_HORIZON_SEC if (len(c_clean) >= 5 and c_clean not in _GENERIC_MEDIA_PLACEHOLDERS) else 3600
     for j in range(used_c_idx, len(c_list)):
         t = c_list[j]
-        if (now - t < 3600) and (t >= min_ts - 1.5):
+        if (now - t < content_horizon) and (t >= min_ts - 1.5):
             consumed_counts[c_key] = j + 1
             return t
     return None
 
 
-def is_recent_duplicate(sender, content, window=86400, min_ts=0.0):
+def is_recent_duplicate(sender, content, window=DEDUP_LONG_HORIZON_SEC, min_ts=0.0):
     now = time.time()
     c_clean = normalize_dedup_text(content)
     s_clean = normalize_dedup_sender(sender)
@@ -379,23 +405,26 @@ def is_recent_duplicate(sender, content, window=86400, min_ts=0.0):
     if ts_list and (now - ts_list[-1] < window) and (ts_list[-1] >= min_ts - 1.5):
         return True
     c_list = session().seen_content_timestamps.get(c_clean, [])
-    if c_list and (now - c_list[-1] < 3600) and (c_list[-1] >= min_ts - 1.5):
+    content_horizon = min(window, DEDUP_LONG_HORIZON_SEC) if (len(c_clean) >= 5 and c_clean not in _GENERIC_MEDIA_PLACEHOLDERS) else min(window, 3600)
+    if c_list and (now - c_list[-1] < content_horizon) and (c_list[-1] >= min_ts - 1.5):
         return True
 
-    # 同一发送者模糊相似度比对（高相似度 >=88% 保持 1 小时防长消息滚动抖动，普通抖动保持 120s）
-    prefix = f"{s_clean}:::"
+    # 同一或单字形近发送者模糊相似度比对（同正文/高相似度 >=88% 保持 72 小时防隔夜重扫，普通抖动保持 120s）
     for k, past_ts_list in list(session().seen_msg_timestamps.items()):
-        if not k.startswith(prefix) or not past_ts_list:
+        if not past_ts_list or ":::" not in k:
             continue
         last_t = past_ts_list[-1]
         if last_t < min_ts - 1.5:
             continue
-        past_c = k[len(prefix):]
-        if is_fuzzy_match(c_clean, past_c):
-            sim_high = len(c_clean) >= 6 and difflib.SequenceMatcher(None, c_clean, past_c).ratio() >= 0.88
-            max_age = 3600 if sim_high else 120
+        k_sender, past_c = k.split(":::", 1)
+        if k_sender != s_clean and not is_fuzzy_sender_match(s_clean, k_sender):
+            continue
+        same_text = (c_clean == past_c) and (c_clean not in _GENERIC_MEDIA_PLACEHOLDERS)
+        if same_text or is_fuzzy_match(c_clean, past_c):
+            sim_high = same_text or (len(c_clean) >= 6 and difflib.SequenceMatcher(None, c_clean, past_c).ratio() >= 0.88)
+            max_age = min(window, DEDUP_LONG_HORIZON_SEC) if sim_high else 120
             if now - last_t < max_age:
-                log_msg(f"【模糊去重命中】同一发送者 [{s_clean}] 相似文本 (OCR抖动) 自动去重丢弃: '{c_clean[:30]}' ~ '{past_c[:30]}' (时间差={now - last_t:.1f}s)")
+                log_msg(f"【模糊去重命中】发送者 [{s_clean}~{k_sender}] 相似文本 (OCR抖动) 自动去重丢弃: '{c_clean[:30]}' ~ '{past_c[:30]}' (时间差={now - last_t:.1f}s)")
                 return True
 
     # 全局内容 60 秒内模糊去重兜底（防发送者昵称 OCR 微小抖动）
@@ -941,6 +970,9 @@ def has_followup_intent(content):
         "再查一下", "再查下", "重新查", "再搜一下", "再搜下",
         "详细说说", "详细讲讲", "展开说说", "展开讲讲", "具体说说", "具体讲讲", "具体是指",
         "再解释一下", "再对比一下", "有什么区别", "哪个更好", "怎么理解",
+        "消息呢", "消息在哪", "回复呢", "回复在哪", "答案呢", "人呢",
+        "怎么没回", "怎么不回", "被吞了", "被夹了", "发不出来", "看不见", "没看到",
+        "发box", "存box", "贴box", "快递柜", "便签柜",
     ]
     for m in strong_followup_markers:
         if m in c:
@@ -1015,9 +1047,9 @@ def init_db():
                         if fm and not _is_image_attachment_name(fm.group(1)):
                             state.files.append(dict(owner=sender, file_name=os.path.basename(fm.group(1).strip()),
                                                     file_size="", seen=ts, file_path=""))
-                    # Restore the question as it was seen live, including nested [图片] quotes.
-                    clean = re.sub(r"^\[引用\s+[^:\n]+:\s*(?:\[[^\[\]\n]*\]|[^\[\]\n])*\]\s*", "", content or "")
-                    for value in {content, re.sub(r"^\[(?:分享文章卡片|引用|附图):.*?\]\s*", "", clean)}:
+                    # Restore the question as it was seen live, including nested [图片] and multi-line quotes.
+                    clean = re.sub(r"^\[引用\s+[^:\n]+:\s*(?:\[[^\[\]]*\]|[^\[\]])*\]\s*", "", content or "")
+                    for value in {content, clean, re.sub(r"^\[(?:分享文章卡片|引用|附图|文件):.*?\]\s*", "", clean)}:
                         if value:
                             mark_seen(sender, value, ts=ts)
                     if image_path and _is_within_dir(image_path, IMAGES_DIR) and os.path.isfile(image_path):
@@ -1714,49 +1746,29 @@ def cleanup_old_images(max_days=7):
         log_msg(f"清理旧图片异常: {e}")
 
 
-def call_routed_llm(provider: str, model_name: str, messages: list, tools: list = None, timeout: int = 65, temperature: float = None, reasoning_effort: str = None, response_format: dict = None):
+def call_routed_llm(provider: str, model_name: str, messages: list, tools: list = None, timeout: int = 65, temperature: float = None, reasoning_effort: str = None, response_format: dict = None, tool_choice: str = None):
     return request_model(load_config, log_msg, provider, model_name, messages, tools=tools, timeout=timeout,
-                         temperature=temperature, reasoning_effort=reasoning_effort, response_format=response_format)
+                         temperature=temperature, reasoning_effort=reasoning_effort, response_format=response_format,
+                         tool_choice=tool_choice)
 
 
 class TaskModelRouter:
-    """Keep deep, visual and tool work on Astra. Only divert ordinary turns on congestion."""
-    DEEP_REASONING_PATTERNS = [
-        r'(?:写一段?|编写|实现|手写|设计)(?:个|一个)?(?:代码|程序|脚本|算法|函数|类|模块)',
-        r'(?:代码|程序|算法)(?:重构|优化|调试|排查|分析|实现)',
-        r'(?:leetcode|动态规划|二叉树|红黑树|快速排序|递归|贪心|图论)',
-        r'(?:数学证明|公式推导|求导|微积分|拉格朗日|矩阵|线性代数|特征值|傅里叶|偏微分)',
-        r'(?:深度思考|深度分析|底层原理|架构设计|形式化验证|博弈论|深度解读|底层逻辑|推演)',
-        r'(?:gpt|6\.3\s*astra|astra模型|6\.2\s*sol|sol模型)',
-    ]
+    """Delegate task triage, quota-aware tiering, and Sol/Astra routing to core.router.TaskRouter."""
 
     @classmethod
-    def route(cls, content: str, quote_info: dict = None, image_info: dict = None, file_info: dict = None, card_info: dict = None) -> dict:
-        c = (content or "").strip().lower()
-        cfg = load_config()
-        if retired_command(strip_bot_mentions(c)):
-            return dict(provider="disabled", model="", reason="指定模型已停用")
-        has_img = bool(image_info and image_info.get("has_image"))
-        has_code_file = False
-        if file_info and file_info.get("file_name"):
-            f_ext = os.path.splitext(file_info["file_name"])[1].lower()
-            if f_ext in [".py", ".ts", ".js", ".go", ".rs", ".cpp", ".c", ".java", ".sql"]:
-                has_code_file = True
-
-        deep = (has_code_file and any(kw in c for kw in ("debug", "排查", "报错", "重构", "优化", "实现", "分析", "为什么", "bug")))
-        deep = deep or any(re.search(p, c) for p in cls.DEEP_REASONING_PATTERNS)
-        if (not deep and not has_img and not file_info and not card_info and cfg.get("adaptive_routing", True)
-                and "openai" not in c and monitor.store):
-            try:
-                slow = monitor.store.congested(ASTRA, cfg.get("route_slow_ms", 30000))
-                reserve = len(get_active_openai_keys(model=ASTRA)) <= cfg.get("reserve_openai_keys", 0)
-                if (slow or reserve) and get_active_openai_keys(model=SOL):
-                    return dict(provider="openai", model=SOL, reasoning_effort="low",
-                                reason="普通任务分流 · " + ("响应缓慢" if slow else "保留可用密钥"))
-            except sqlite3.Error:
-                log_msg("拥堵统计不可用，保持主路由")
-        return dict(provider="openai", model=ASTRA, reasoning_effort="medium" if deep else "low",
-                    reason="深度推理" if deep else "图文理解" if has_img else "常规对话")
+    def route(cls, content: str, quote_info: dict = None, image_info: dict = None, file_info: dict = None, card_info: dict = None, triage_info: dict = None) -> dict:
+        return TaskRouter.route(
+            content,
+            cfg=load_config(),
+            quote_info=quote_info,
+            image_info=image_info,
+            file_info=file_info,
+            card_info=card_info,
+            triage_info=triage_info,
+            store=monitor.store,
+            get_keys_fn=get_active_openai_keys,
+            log_fn=log_msg,
+        )
 
 
 def call_llm_chat(messages, tools=None, timeout=75, override_model=None):
@@ -1988,9 +2000,64 @@ def detect_political_sensitivity(query_text: str, raw_clean_text: str):
     return False, False, ""
 
 
+def _ensure_box_guest_token(base_url: str, guest_pwd: str, ua_headers: dict, force_refresh: bool = False):
+    """Obtain or reuse cached FileCodeBox guest session token with 30-min lockout circuit breaker.
+    Returns (token: str, gate_open_without_token: bool).
+    """
+    global _box_cached_token, _box_token_ts, _box_auth_cooldown_until, _box_cached_origin
+    now_t = time.time()
+    with _box_sync_lock:
+        if now_t < _box_auth_cooldown_until:
+            return "", False
+        if not force_refresh and _box_cached_token and _box_cached_origin == base_url and (now_t - _box_token_ts < 7 * 86400):
+            return _box_cached_token, False
+
+        try:
+            st_req = urllib.request.Request(f"{base_url}/api/guest/status", headers=ua_headers)
+            with urllib.request.urlopen(st_req, timeout=6) as r:
+                st_data = json.loads(r.read().decode("utf-8", errors="ignore"))
+            if not st_data.get("gate_enabled", True):
+                _box_cached_token = ""
+                _box_token_ts = now_t
+                return "", True
+            if st_data.get("ip_locked"):
+                _box_auth_cooldown_until = now_t + 960
+                log_msg("⚠️ FileCodeBox 当前 IP 处于锁定冷却状态，暂停自动贴入")
+                return "", False
+        except Exception as se:
+            log_msg(f"查询 FileCodeBox 状态异常: {se}")
+            return "", False
+
+        if not guest_pwd:
+            log_msg("⚠️ FileCodeBox 开启了访客门禁，但 config.json 未配置 box_guest_password")
+            return "", False
+
+        try:
+            v_body = json.dumps({"password": guest_pwd}).encode("utf-8")
+            v_hdrs = dict(ua_headers)
+            v_hdrs["Content-Type"] = "application/json"
+            v_req = urllib.request.Request(f"{base_url}/api/guest/verify", data=v_body, headers=v_hdrs, method="POST")
+            with urllib.request.urlopen(v_req, timeout=6) as vr:
+                v_data = json.loads(vr.read().decode("utf-8", errors="ignore"))
+            tok = str(v_data.get("token") or "")
+            if tok:
+                _box_cached_origin = base_url
+                _box_cached_token = tok
+                _box_token_ts = now_t
+                return tok, False
+        except urllib.error.HTTPError as he:
+            if he.code in (401, 429):
+                _box_auth_cooldown_until = now_t + 1800
+                log_msg(f"⚠️ FileCodeBox 访客密码校验未通过 (HTTP {he.code})，已熔断冷却 30 分钟防止锁 IP")
+            else:
+                log_msg(f"FileCodeBox 访客认证 HTTP 异常: {he.code}")
+        except Exception as ve:
+            log_msg(f"FileCodeBox 访客认证异常: {ve}")
+        return "", False
+
+
 def post_sensitive_reply_to_box(sender: str, question: str, reply_text: str, cfg: dict):
     """Only an explicitly authorized group can create a short-lived, individual note."""
-    global _box_cached_token, _box_token_ts, _box_auth_cooldown_until, _box_cached_origin
     groups = cfg.get("box_allowed_groups")
     focus = cfg.get("focus_chat")
     if (not reply_text or cfg.get("box_sync_sensitive") is not True or not focus or expired()
@@ -2006,60 +2073,6 @@ def post_sensitive_reply_to_box(sender: str, question: str, reply_text: str, cfg
         "Accept": "application/json",
     }
 
-    def _ensure_box_token(force_refresh: bool = False) -> str:
-        global _box_cached_token, _box_token_ts, _box_auth_cooldown_until, _box_cached_origin
-        now_t = time.time()
-        with _box_sync_lock:
-            if now_t < _box_auth_cooldown_until:
-                return ""
-            if not force_refresh and _box_cached_token and _box_cached_origin == base_url and (now_t - _box_token_ts < 7 * 86400):
-                return _box_cached_token
-
-            # Check if guest gate is enabled
-            try:
-                st_req = urllib.request.Request(f"{base_url}/api/guest/status", headers=ua_headers)
-                with urllib.request.urlopen(st_req, timeout=6) as r:
-                    st_data = json.loads(r.read().decode("utf-8", errors="ignore"))
-                if not st_data.get("gate_enabled", True):
-                    _box_cached_token = ""
-                    _box_token_ts = now_t
-                    return ""
-                if st_data.get("ip_locked"):
-                    _box_auth_cooldown_until = now_t + 960
-                    log_msg("⚠️ FileCodeBox 当前 IP 处于锁定冷却状态，暂停自动贴入")
-                    return ""
-            except Exception as se:
-                log_msg(f"查询 FileCodeBox 状态异常: {se}")
-                return ""
-
-            if not guest_pwd:
-                log_msg("⚠️ FileCodeBox 开启了访客门禁，但 config.json 未配置 box_guest_password")
-                return ""
-
-            try:
-                v_body = json.dumps({"password": guest_pwd}).encode("utf-8")
-                v_hdrs = dict(ua_headers)
-                v_hdrs["Content-Type"] = "application/json"
-                v_req = urllib.request.Request(f"{base_url}/api/guest/verify", data=v_body, headers=v_hdrs, method="POST")
-                with urllib.request.urlopen(v_req, timeout=6) as vr:
-                    v_data = json.loads(vr.read().decode("utf-8", errors="ignore"))
-                tok = str(v_data.get("token") or "")
-                if tok:
-                    _box_cached_origin = base_url
-                    _box_cached_token = tok
-                    _box_token_ts = now_t
-                    return tok
-            except urllib.error.HTTPError as he:
-                if he.code in (401, 429):
-                    # 立即熔断 30 分钟，绝不连续重试触发 5 次锁 IP
-                    _box_auth_cooldown_until = now_t + 1800
-                    log_msg(f"⚠️ FileCodeBox 访客密码校验未通过 (HTTP {he.code})，已熔断冷却 30 分钟防止锁 IP")
-                else:
-                    log_msg(f"FileCodeBox 访客认证 HTTP 异常: {he.code}")
-            except Exception as ve:
-                log_msg(f"FileCodeBox 访客认证异常: {ve}")
-            return ""
-
     # Exclude the question and sender. Never publish to the shared fixed channel.
     note = reply_text.replace(sender, "[用户]") if sender else reply_text
     if question:
@@ -2069,7 +2082,7 @@ def post_sensitive_reply_to_box(sender: str, question: str, reply_text: str, cfg
     post_url = base_url + "/share/text/"
 
     for attempt_idx in range(2):
-        tok = _ensure_box_token(force_refresh=(attempt_idx > 0))
+        tok, _ = _ensure_box_guest_token(base_url, guest_pwd, ua_headers, force_refresh=(attempt_idx > 0))
         if current_task():
             live = load_config()
             if (live.get("auto_reply") is not True or live.get("box_sync_sensitive") is not True
@@ -2099,6 +2112,348 @@ def post_sensitive_reply_to_box(sender: str, question: str, reply_text: str, cfg
             break
 
     return None
+
+
+_SWALLOWED_BOX_TOOL_DEF = {
+    "type": "function",
+    "function": {
+        "name": "post_swallowed_reply_to_box",
+        "description": (
+            "当群友询问 bot 消息在哪/回复呢/怎么没回/是不是挂了或被ban了/被吞了吗/看不见回复/发一下box，"
+            "且你看到聊天记录里 bot 其实已经回复过该问题（说明之前那条回复被微信服务端静默吞掉了）时，"
+            "调用本工具将被吞的历史回复完整存入文件快递柜固定通道（code=666）并获取分享链接。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "hint": {
+                    "type": "string",
+                    "description": "可选：用于精准定位被吞那条问答的原提问关键词或回复时间（如 '奥巴马' 或 '10:54'）；留空则自动按引用或最近一条实质回复匹配。",
+                }
+            },
+        },
+    },
+}
+
+_SWALLOWED_INQUIRY_RE = re.compile(
+    r"(?:消息|回复|回答|答案|内容|刚才发的|你发的|上面发的)[\s，,、]*(?:呢|在哪|去哪|哪去了|怎么没|没看到|看不见|没显示|不见了|丢了)|"
+    r"(?:怎么|咋|为啥|为什么)[\s，,]*?(?:不回|没回|不说话|不理|没反应|没动静|不出声|没发出来|发不出来)|"
+    r"(?:消息|回复|回答|那条|刚才|怎么|是不是|好像|又)[\s\S]{0,10}?(?:被吞|被夹|吞了|夹了|吞掉|夹掉|被屏蔽|发不出来|没发出来)|"
+    r"(?:发|贴|放|存|传|补|丢|扔)(?:一下|到|进|去|个)?\s*(?:box|快递柜|便签柜|文件柜|666)\b|"
+    r"(?:box|快递柜|便签柜)\s*(?:链接|发一下|贴一下|看看)|"
+    r"^(?:人呢|话呢|消息呢|回复呢|答案呢|呢|被吞了|被夹了|又被吞了|又被夹了)[？?！!。呀啊嘛吧么吗]*$",
+    re.IGNORECASE,
+)
+
+_BOT_DEAD_OR_BANNED_RE = re.compile(
+    r"(?:挂了|死了|卡了|崩了|罢工|装死|哑了|哑巴了|掉线了|被\s*ban|ban\s*了|被封了|封号了|还活着吗|活着没)",
+    re.IGNORECASE,
+)
+
+_META_SWALLOWED_REPLY_RE = re.compile(
+    r"(?:被吞|被夹|快递柜|便签柜|\?code=)",
+    re.IGNORECASE,
+)
+
+
+def is_swallowed_reply_inquiry(content: str, quote_info: dict = None) -> bool:
+    """判定群友当前发言是否在追问‘刚才的消息在哪/怎么没回/是不是挂了或被吞了/发box’。"""
+    q = strip_bot_mentions(content or "").strip()
+    if not q:
+        return False
+    # 排除讨论通用技术原理的长问题（如“为什么微信会吞消息，底层风控原理是什么”）
+    if len(q) > 20 and re.search(r"原理|机制|如何实现|怎么开发|源码|代码", q):
+        return False
+    if _SWALLOWED_INQUIRY_RE.search(q):
+        return True
+    quoted_c = str((quote_info or {}).get("quoted_content") or "").strip()
+    quoted_bot_q = bool(quoted_c and (is_explicit_bot_invocation(quoted_c) or re.search(r"@\s*(?:aibot|albot|bot)\b", quoted_c, re.I)))
+    if _BOT_DEAD_OR_BANNED_RE.search(q) and (len(q) <= 32 or quoted_bot_q):
+        return True
+    if quoted_bot_q and len(q) <= 18 and re.search(r"没回|不回|呢[？?]?$|在哪|看不到|看不见|没看到|吞|夹", q):
+        return True
+    return False
+
+
+def box_swallowed_recovery_enabled(cfg: dict) -> bool:
+    """仅在已配置 HTTPS 快递柜地址与访客密码的目标群聊中开启被吞消息补档（私聊严格禁用防串群）。"""
+    if not isinstance(cfg, dict) or cfg.get("box_swallowed_recovery", True) is False:
+        return False
+    focus = str(cfg.get("focus_chat") or "").strip()
+    if not focus or current_chat() != "group:" + focus:
+        return False
+    groups = cfg.get("box_allowed_groups")
+    if isinstance(groups, list) and len(groups) > 0 and focus not in groups:
+        return False
+    base_url = str(cfg.get("box_base_url") or "").strip().rstrip("/")
+    guest_pwd = str(cfg.get("box_guest_password") or "").strip()
+    code = str(cfg.get("box_channel_code") or "666").strip()
+    return bool(base_url.startswith("https://") and guest_pwd and re.fullmatch(r"[A-Za-z0-9_-]{1,80}", code))
+
+
+def _strip_history_prefixes(text: str) -> str:
+    s = str(text or "").strip()
+    s = re.sub(r"^\[引用\s+[^:\n]+:\s*(?:\[[^\[\]]*\]|[^\[\]])*\]\s*", "", s)
+    s = re.sub(r"^\[(?:分享文章卡片|引用|附图|文件):.*?\]\s*", "", s)
+    return s.strip()
+
+
+def _is_meta_swallowed_bot_reply(bot_text: str, base_url: str = "") -> bool:
+    t = str(bot_text or "").strip()
+    if not t:
+        return True
+    if base_url and base_url.lower() in t.lower():
+        return True
+    if "box.lmlu.de" in t.lower() or "/?code=" in t.lower():
+        return True
+    if len(t) <= 95 and _META_SWALLOWED_REPLY_RE.search(t) and re.search(
+        r"还活着|回(?:复)?过?了|就回(?:复)?了|已经回(?:复)?|刚才回(?:复)?|可能.{0,8}被(?:微信)?吞|真有可能被吞|已存", t
+    ):
+        return True
+    return False
+
+
+def _find_swallowed_bot_reply(sender: str, content: str, quote_info: dict = None,
+                              recent_history: list = None, cfg: dict = None, hint: str = ""):
+    """在当前群聊历史记录中精准定位被微信静默吞掉的那条 bot 回复及其对应的原提问。"""
+    chat_key = current_chat()
+    if not chat_key or not chat_key.startswith("group:"):
+        return None
+    base_url = str((cfg or {}).get("box_base_url") or "").strip().rstrip("/")
+    now_t = time.time()
+
+    rows = []
+    if DB_PATH and os.path.isfile(DB_PATH):
+        conn = None
+        try:
+            conn = sqlite3.connect(DB_PATH, timeout=5.0)
+            db_rows = conn.execute(
+                "SELECT id, ts, time_str, sender, content, is_bot, is_mentioned FROM messages WHERE session_key=? ORDER BY id DESC LIMIT 40",
+                (chat_key,),
+            ).fetchall()
+            for r in reversed(db_rows):
+                rows.append({
+                    "id": r[0],
+                    "ts": float(r[1] or 0.0),
+                    "time": str(r[2] or ""),
+                    "sender": str(r[3] or ""),
+                    "content": str(r[4] or ""),
+                    "is_bot": bool(r[5]),
+                    "is_mentioned": bool(r[6]),
+                })
+        except Exception:
+            rows = []
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    if not rows and recent_history:
+        for idx_h, h in enumerate(recent_history):
+            rows.append({
+                "id": idx_h + 1,
+                "ts": float(h.get("ts") or now_t),
+                "time": str(h.get("time") or ""),
+                "sender": str(h.get("sender") or ""),
+                "content": str(h.get("content") or ""),
+                "is_bot": bool(h.get("is_bot") or h.get("sender") == "bot"),
+                "is_mentioned": True,
+            })
+
+    if not rows:
+        return None
+
+    # Build candidate (bot_row, question_row) pairs within 12 hours, skipping meta "还活着/被吞了" bot replies.
+    candidates = []
+    for i, r in enumerate(rows):
+        if not r.get("is_bot"):
+            continue
+        if r["ts"] > 0 and (now_t - r["ts"] > 12 * 3600):
+            continue
+        b_text = r["content"].strip()
+        if _is_meta_swallowed_bot_reply(b_text, base_url):
+            continue
+        q_row = None
+        for j in range(i - 1, max(-1, i - 8), -1):
+            prev = rows[j]
+            if prev.get("is_bot"):
+                break
+            p_clean = _strip_history_prefixes(prev["content"])
+            if is_swallowed_reply_inquiry(p_clean):
+                continue
+            if prev.get("is_mentioned") or is_explicit_bot_invocation(p_clean):
+                q_row = prev
+                break
+            if q_row is None and p_clean:
+                q_row = prev
+        candidates.append((r, q_row, i))
+
+    if not candidates:
+        return None
+
+    def _upgrade_raw_text(bot_row, q_row):
+        b_txt = bot_row["content"].strip()
+        b_norm = normalize_dedup_text(b_txt)
+        for entry in reversed(tuple(session(chat_key).raw_replies)):
+            if normalize_dedup_text(entry.get("final_reply", "")) == b_norm and entry.get("raw_clean"):
+                b_txt = entry["raw_clean"]
+                break
+        asker = (q_row["sender"] if q_row else sender) or "群友"
+        question_txt = strip_bot_mentions(_strip_history_prefixes(q_row["content"])) if q_row else ""
+        t_str = bot_row["time"] or (datetime.fromtimestamp(bot_row["ts"], TZ_BJ).strftime("%H:%M:%S") if bot_row["ts"] else "")
+        return {
+            "bot_id": bot_row["id"],
+            "ts": bot_row["ts"],
+            "time_str": t_str,
+            "asker": asker,
+            "question": question_txt,
+            "reply_text": b_txt,
+        }
+
+    # 1. Quoted user question match (e.g. quoting "@Albot 奥巴马之前总统的时候来中国合影一次20万是真的吗...")
+    q_raw = str((quote_info or {}).get("quoted_content") or "").strip()
+    if (quote_info or {}).get("has_quote") and q_raw:
+        q_target_norm = normalize_dedup_text(strip_bot_mentions(_strip_history_prefixes(q_raw)))
+        if len(q_target_norm) >= 3:
+            best_pair = None
+            best_score = 0.0
+            for b_row, q_row, _ in reversed(candidates):
+                if not q_row:
+                    continue
+                cand_q_norm = normalize_dedup_text(strip_bot_mentions(_strip_history_prefixes(q_row["content"])))
+                if not cand_q_norm:
+                    continue
+                if q_target_norm in cand_q_norm or cand_q_norm in q_target_norm:
+                    score = 1.0
+                else:
+                    prefix_len = min(len(q_target_norm), len(cand_q_norm))
+                    score = max(
+                        difflib.SequenceMatcher(None, q_target_norm, cand_q_norm[:prefix_len + 8]).ratio(),
+                        difflib.SequenceMatcher(None, q_target_norm, cand_q_norm).ratio(),
+                    )
+                if score >= 0.62 and score > best_score:
+                    best_score = score
+                    best_pair = (b_row, q_row)
+            if best_pair is not None:
+                return _upgrade_raw_text(*best_pair)
+
+    # 2. Optional hint match from tool argument (time like "10:54" or topic keyword like "奥巴马")
+    hint_s = str(hint or "").strip()
+    if hint_s:
+        hint_norm = normalize_dedup_text(hint_s)
+        for b_row, q_row, _ in reversed(candidates):
+            hay = f"{b_row['time']} {(q_row or {}).get('content', '')} {b_row['content']}"
+            if hint_s in hay or (len(hint_norm) >= 2 and hint_norm in normalize_dedup_text(hay)):
+                return _upgrade_raw_text(b_row, q_row)
+
+    # 3. Default to the most recent substantive bot reply in this group chat
+    b_last, q_last, _ = candidates[-1]
+    return _upgrade_raw_text(b_last, q_last)
+
+
+def post_swallowed_reply_to_box_channel(asker: str, question: str, reply_text: str, cfg: dict, *, reply_time_str: str = ""):
+    """将被微信吞掉的完整回复存入 FileCodeBox 固定通道（默认 https://box.lmlu.de/?code=666）。"""
+    if not reply_text or expired() or not box_swallowed_recovery_enabled(cfg):
+        return None
+    chat_key = current_chat()
+    base_url = str(cfg.get("box_base_url") or "").strip().rstrip("/")
+    code = str(cfg.get("box_channel_code") or "666").strip()
+    guest_pwd = str(cfg.get("box_guest_password") or "").strip()
+    share_url = f"{base_url}/?code={urllib.parse.quote(code)}"
+
+    digest_key = hashlib.sha256(f"{code}::{reply_text.strip()}".encode("utf-8")).hexdigest()[:20]
+    now_t = time.time()
+    cached = session(chat_key).swallowed_box_cache.get(digest_key)
+    if cached and (now_t - cached.get("ts", 0.0) < 1800):
+        return dict(cached, reused=True)
+
+    ua_headers = {
+        "User-Agent": "Mozilla/5.0 (X11; Linux aarch64) WeChatVisionBot/1.0",
+        "Accept": "application/json",
+    }
+
+    safe_sender = re.sub(r'[<>\"\'`$\\\r\n]', '', str(asker or "群友")).strip()[:20] or "群友"
+    clean_q = strip_bot_mentions(question or "").strip() or (question or "").strip() or "群聊提问"
+    clean_q = re.sub(r"sk-[\w-]{10,}", "[已隐藏]", clean_q)
+    short_q = re.sub(r'[<>\"\'`$\\\r\n]', '', clean_q)[:26] or "群聊提问"
+    now_bj = datetime.now(TZ_BJ)
+    orig_hm = (reply_time_str or now_bj.strftime("%H:%M:%S"))[:5]
+    note_title = f"补档｜回复 {safe_sender}：{short_q} ({now_bj.strftime('%m-%d')} {orig_hm})"
+    safe_body = re.sub(r"sk-[\w-]{10,}", "[已隐藏]", reply_text.replace("${", "$ {"))
+    time_line = f"【原回复时间】{reply_time_str}\n" if reply_time_str else ""
+    note_body = (
+        f"【原提问】@{safe_sender}：{clean_q}\n"
+        f"{time_line}"
+        f"【入柜时间】{now_bj.strftime('%Y-%m-%d %H:%M:%S')}\n"
+        f"────────────────────\n"
+        f"{safe_body}"
+    )
+    payload_bytes = json.dumps({"title": note_title, "text": note_body}, ensure_ascii=False).encode("utf-8")
+    post_url = f"{base_url}/api/channel/{urllib.parse.quote(code)}/text"
+
+    for attempt_idx in range(2):
+        tok, gate_open = _ensure_box_guest_token(base_url, guest_pwd, ua_headers, force_refresh=(attempt_idx > 0))
+        if current_task():
+            live = load_config()
+            if live.get("auto_reply") is not True or not box_swallowed_recovery_enabled(live):
+                return None
+        if (not tok and not gate_open) or expired():
+            return None
+        req_hdrs = dict(ua_headers)
+        req_hdrs["Content-Type"] = "application/json"
+        if tok:
+            req_hdrs["X-Guest-Token"] = tok
+        try:
+            req = urllib.request.Request(post_url, data=payload_bytes, headers=req_hdrs, method="POST")
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                resp_data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            if resp_data.get("ok"):
+                result = {
+                    "ok": True,
+                    "box_url": share_url,
+                    "channel_code": code,
+                    "note_id": resp_data.get("id"),
+                    "note_title": note_title,
+                    "original_asker": safe_sender,
+                    "original_reply_time": reply_time_str or orig_hm,
+                    "ts": now_t,
+                }
+                session(chat_key).swallowed_box_cache[digest_key] = result
+                if len(session(chat_key).swallowed_box_cache) > 32:
+                    oldest_k = min(session(chat_key).swallowed_box_cache,
+                                   key=lambda k: session(chat_key).swallowed_box_cache[k].get("ts", 0.0))
+                    session(chat_key).swallowed_box_cache.pop(oldest_k, None)
+                return result
+        except urllib.error.HTTPError as he:
+            if he.code == 403 and attempt_idx == 0:
+                continue
+            log_msg(f"贴入 FileCodeBox 固定通道失败 (HTTP {he.code})")
+            break
+        except Exception as pe:
+            log_msg(f"贴入 FileCodeBox 固定通道异常: {pe}")
+            break
+    return None
+
+
+def recover_swallowed_reply_to_box(sender: str, content: str, quote_info: dict = None,
+                                   recent_history: list = None, cfg: dict = None, hint: str = "") -> dict:
+    """定位当前群聊被吞的历史回复并存入 box (code=666)，返回供模型/兜底使用的结构化结果。"""
+    active_cfg = cfg if isinstance(cfg, dict) and cfg else load_config()
+    if not box_swallowed_recovery_enabled(active_cfg):
+        return {"ok": False, "error": "当前会话未启用快递柜补档"}
+    found = _find_swallowed_bot_reply(sender, content, quote_info=quote_info,
+                                      recent_history=recent_history, cfg=active_cfg, hint=hint)
+    if not found or not found.get("reply_text"):
+        return {"ok": False, "error": "当前会话未找到可补档的近期回复记录"}
+    posted = post_swallowed_reply_to_box_channel(
+        found["asker"], found["question"], found["reply_text"], active_cfg,
+        reply_time_str=found.get("time_str", ""),
+    )
+    if not posted or not posted.get("ok"):
+        return {"ok": False, "error": "文件快递柜连接暂不可用，稍后再试"}
+    return posted
 
 
 def _extract_pseudo_web_search_queries(text: str) -> list:
@@ -2323,7 +2678,7 @@ def _format_recent_tool_audit(max_age_sec: int = 1800, max_items: int = 4) -> st
     )
 
 
-def _prompt_for_chat(sender, content, recent_history, quote_info, file_info, sys_prompt, now_str):
+def _prompt_for_chat(sender, content, recent_history, quote_info, file_info, sys_prompt, now_str, *, lite_mode: bool = False):
     # 过滤掉同帧或晚于当前提问到达的其他群友插话，以及当前提问本身，避免被后续插话带偏焦点
     if recent_history:
         norm_sender = str(sender or "").strip()
@@ -2349,7 +2704,7 @@ def _prompt_for_chat(sender, content, recent_history, quote_info, file_info, sys
             f"[{h['time']}] {h['sender']}: {apply_political_euphemisms(h['content']) if h.get('sender') == 'bot' else h['content']}"
             for h in recent_history
         ]
-        history_str = "【群聊最近上下文记录（供参考理解语境、代词与话题连贯性）】：\n" + "\n".join(lines) + "\n\n"
+        history_str = "\n【群聊最近上下文记录（供参考理解语境、代词与话题连贯性）】：\n" + "\n".join(lines)
 
     # Dynamic scene intent detection for length & style control
     clean_q_scene = strip_bot_mentions(content or "").strip()
@@ -2394,68 +2749,96 @@ def _prompt_for_chat(sender, content, recent_history, quote_info, file_info, sys
             "- 表达要点：先给直接答案或判断，再补关键理由与数据，不拖泥带水，不用客服客套，也不回避问题只抖机灵。"
         )
 
-    tool_audit_str = _format_recent_tool_audit()
+    static_common_rules = (
+        "【排版与格式铁律（严禁Markdown/LaTeX）】：微信无法解析渲染 Markdown 或 LaTeX 格式！\n"
+        "- 严禁使用任何星号粗体（如 **文字**）、斜体（*文字*）、反引号代码框（`文字`）或 # 标题符！\n"
+        "- 严禁使用 LaTeX 数学公式符号（如 $...$ 或 $$...$$）；\n"
+        "- 必须输出如同普通人在微信打字一样的纯文本（Plain Text）。列项时可直接使用数字编号（如 1. 2.）或圆点符号（• ），重点内容直接写出，切勿加粗或带语法标记。\n"
+        "【国内政治敏感过滤与人物避讳铁律（最高优先级·防微信吞消息）】：\n"
+        "- 你的回复直接发送到国内微信群，微信服务端对国内重要领导人全名及政治敏感词有严格的静默吞消息（仅发送者可见）风控。\n"
+        "- 凡涉及中国现当代重要党政军领导人（历代核心、国家元首、国务院总理、政治局常委及焦点政治人物等），首选采取【避讳】方式，严禁直接写出真实全名，改用自然、克制、群友一眼能懂的隐晦替代词称呼（例如：教员、初代刘公、邓公、第三代江公、第四代胡公、现任一号位/当今最高层；总理类如周公、过渡期华公、80年代赵公、90年代李相、朱相、温相、上届李相、本届李相；其他人物用‘时期/部门+姓氏+公/相/某’代称）。\n"
+        "- 严禁使用星号打码（如某*某）、加点拆字（如某·某·某）或任何外网戏谑/贬损外号，这类写法同样会触发微信拦截甚至账号风控。\n"
+        "- 若涉及国内敏感政治事件或外媒报道摘要，一律用隐晦时期代称（如‘十年特殊时期’、‘八十年代末那场风波’）平实客观概括，绝不原样复述外网敏感词句。\n"
+        "【人设与语气基线】：\n"
+        "- 结合最近聊天记录，准确理解群友话语中的代词（如‘这句话’、‘刚才说的’、‘他’、‘那个’等）以及话题脉络，保持连贯记忆。\n"
+        "- 保持好相处、自然、松弛的朋友口吻，分寸感要好，严禁客服腔和AI味。严禁‘很高兴为您解答’‘希望对您有所帮助’‘如有其他问题欢迎随时提问’等任何客服模板套话。\n"
+        "- 直接输出面向群友的最终纯文本回答，严禁输出任何‘我查一下’、‘稍等’等过渡性碎碎念，绝对严禁输出任何代码、JSON、搜索函数名或 `$web_search` 等内部指令标签！\n"
+        "【群聊表达示范（仅参考语气、节奏与精简度，严禁机械重复）】：\n"
+        "群友：周一又不想上班。\n"
+        "bot：才周一，电量已经见底了。\n"
+        "群友：你说得太长了。\n"
+        "bot：行，我说短点。\n"
+        "群友：这个方案肯定没问题吧？\n"
+        "bot：我还不敢打包票，主要看那个前提能不能成立。\n"
+        "群友：北京西站附近有啥好吃的？\n"
+        "bot：南广场出来走两步有家老字号炙子烤肉，或者北广场食宝街转转，看你想吃快餐还是踏实坐下吃。\n"
+        "群友：今天怎么这么冷？\n"
+        "bot：冷空气突袭降温贼猛，出门裹紧大衣别冻着。"
+    )
+
+    # IMPORTANT FOR OPENAI PROMPT CACHING:
+    # Keep 100% static instructions at the TOP of system_instruction, and place all per-minute / per-turn
+    # dynamic fields (now_str, scene_guidance, tool_audit_str, history_str) strictly at the BOTTOM!
+    if lite_mode:
+        system_instruction = (
+            f"{sys_prompt}\n"
+            f"{static_common_rules}\n\n"
+            f"【本轮对话场景指引】：\n{scene_guidance}\n"
+            f"【当前系统时间】：{now_str}（北京时间）。"
+            f"{history_str}"
+        )
+        return system_instruction, recent_history
+
+    static_tool_rules = (
+        "【实时 API 工具调用指引（高优先级）】：\n"
+        "- 系统已接入丰富实时的本地与在线 API 工具库：\n"
+        "  • 查全品类生活地点与商户 (search_local_places)：商场购物、男装/女装买衣服、攀岩馆/健身房/运动场馆、酒吧夜生活、文化场馆/博物馆，返回真实门店名、高德/口碑评分、人均消费预算与详细地址。\n"
+        "    - 【重点指引】：当群友询问买衣服、商场、男装/女装、攀岩馆、健身房、运动场馆、酒吧、文化场馆等北京地点推荐时，必须优先调用 search_local_places 检索真实 POI 数据！若需深入了解大众点评榜单或网友评价，可进一步调用 web_search 联网检索。\n"
+        "  • 查美食推荐 (search_local_food)：城市与商圈特色餐饮、招牌好店、人均预算与口碑\n"
+        "  • 查地铁与公交路线 (get_transit_route)：城市公共交通与地铁换乘方案、几号线、换乘站点、用时与票价\n"
+        "  • 汇率与加密货币 (get_exchange_rate, get_crypto_price)：实时法币汇率与主流数字货币行情\n"
+        "  • 全球股票与宏观经济真实数据制图 (generate_financial_chart)：股票使用 Yahoo Finance 日线，仅做拆股复权。由本机脚本从真实历史数据直接绘制高清走势图（非AI生图）并发送至微信！支持单标的走势图以及 2~5 支多标的同图叠加对比走势图（传 symbols 数组如 ['上证指数','纳指'] 或逗号分隔，系统自动按共同起点 0% 归一化并对标双轴，股价 1 与 1000 也可同图对比）。支持全球股票（美股/韩股如海力士000660.KS/日股/港股/A股）、指数、黄金原油、汇率、美债收益率、加密货币及中/美 CPI、PPI、PMI、M2、GDP 等指标（支持1月~10年任意跨度）。指定日期用 start_date 和 end_date（YYYY-MM-DD，含首尾），上市以来用 period=max，只画拆股后用 after_split=true。凡群友要求发走势图、多支同图对比、股价曲线或经济数据图表时，必须优先调用 generate_financial_chart，严禁调用 AI 绘画瞎画假图，也严禁说‘合不到一张图里’或‘一次只能出一个标的’！但注意：如果群友只是追问或质疑刚才已发出的图（如‘你画的是啥’‘用的什么代码’‘数据源是哪’），严禁再次调用 generate_financial_chart 刷屏重发，必须直接根据下方【最近后台工具调用回执记录】如实回答所用参数、代码与数据源；只有群友明确要求重画时才再次调用！\n"
+        "  • 查IP归属地 (lookup_ip)：公网IP与域名物理位置、ISP运营商\n"
+        "  • 科学计算 (calculate) 与 云端隔离 Python 计算/万能数据制图沙盒 (run_python_sandbox)：\n"
+        "    - 简单四则算术用 calculate；凡涉及复利/房贷IRR/概率模拟/统计回归/日期差值/表格汇总排序，或需要绘制非股价类的自定义数据图表（柱状图、饼图、散点图、函数曲线、多城市/多公司财务指标对比图），必须调用 run_python_sandbox 编写 Python 代码精确计算或用 matplotlib 制图直发微信群，严禁口算瞎猜！\n"
+        "  • 云端真浏览器网页截图 (screenshot_webpage)：当群友要求‘把这个网页/实时榜单/公告页面截张图发群里看看’时，调用 screenshot_webpage 用无头 Chromium 实时渲染并截图发送至微信群。\n"
+        "  • 随机决策与掷骰子 (decision_and_roll)：多选项决策、掷骰子、抛硬币\n"
+        "  • 零额度垂直实时情报直连 (query_live_intel)：直接读取权威公开实时源，优先于泛搜！支持：\n"
+        "    - source='cls_telegraph'：财联社 7×24 全球财经/A股/港美股实时快讯电报流（查今日盘中利好利空、突发宏观财经消息首选）；\n"
+        "    - source='polymarket'：Polymarket 全球预测市场实时事件概率与赔率（查美联储升降息概率、大选、地缘、热点事件预测首选）；\n"
+        "    - source='github'：GitHub 开源项目检索或实时仓库星标/简介/近期动态；\n"
+        "    - source='arxiv'：arXiv 最新学术论文精准检索与摘要读取；\n"
+        "    - source='wikipedia'：中/英文维基百科词条权威全文导言与核心章节提取；\n"
+        "    - source='hackernews'：Hacker News 全球科技社区实时热榜。\n"
+        "  • 全网双语搜索与网页/在线PDF深读 (web_search, read_webpage)：\n"
+        "    - web_search 支持单条 query 或并发多条 queries（查科技/AI模型官方定价、海外美股异动时，务必传入英文一手关键词获取官方准确数据！）。\n"
+        "    - read_webpage 支持读取公开网页正文（静态受阻时自动启用云端无头 Chromium 渲染动态 DOM）、数据表格、在线 PDF 研报/论文/公告链接，以及 B站/YouTube 视频详情、字幕全文与高赞热评（传入 focus_keyword 可精准定位长文档中的关键段落与表格）！当搜索摘要被截断时，立即调用 read_webpage 深读权威链接！\n"
+        "  • 高难度上报升级技能 (escalate_to_astra)：若当前可用工具含此项，仅在检索后发现多源权威数据严重冲突、需深度宏观/财报/政经推演或高难代码数学证明时调用；常规查询直接整理作答即可，切勿滥用。\n"
+        "  • AI 绘画与图片重制 (generate_ai_image)：\n"
+        "    - 支持从零文生图（风景、人物、插画、动物、壁纸等）。从头画或重新生成使用 use_ref_image=false；局部修改、参考原图重绘用 true，说明改动和需保留内容。不要假定参考图已存在，缺图时请用户提供。\n"
+        "  • 全网搜图与真实照片 (search_image) 及 网页图片提取发送 (send_webpage_image)：当群友要求找真实照片、名人/新闻图、壁纸或表情包时调用 search_image；要求把网页/文章里的配图发出来时调用 send_webpage_image。\n"
+        "- 仅当本轮已实际调用制图/生图/搜图/网页发图工具且返回 image_sent_to_wechat=true 时，才可自然告知对方‘图已发’并简要解读；否则绝对严禁模仿历史记录谎称‘图已发’！\n"
+        "【时效性与多步深查指引】：遇到时效性事实、最新产品定价、盘中异动、人物查证或长链接总结，优先用 query_live_intel / web_search 获取线索，摘要不全时继续用 read_webpage 深读原文或 PDF，交叉核实后再给结论。\n"
+        "【链接、新闻卡片、附件文档与高清图片精读指引】：\n"
+        "- 附带链接或分享卡片时以本轮实际读取状态为准，只有标题或摘要时禁止谎称已读全文，卡片仅有标题时先调用 web_search / query_live_intel 查证事实；\n"
+        "- 附带上传文档（PDF/Excel/Word/代码）时，系统已在下方注入提取内容，请直接据此专业作答，严禁说‘无法读取文件’；\n"
+        "- 附带图片（image_url）或微信引用时，仔细识别图中标题、代码、价格小字，必要时提取实体词后联动 analyze_stock / web_search 深查。\n"
+        "【被吞消息感知与文件快递柜补档指引】：\n"
+        "- 当群友追问‘消息在哪/怎么不回/挂了吗/被吞了吗/发一下box’，且可用工具含 post_swallowed_reply_to_box 时，立即调用该工具将被吞历史回复存入快递柜（code=666）并附上链接；发链接的回复中严禁复述被吞原文的敏感词句！"
+    )
+
+    tool_audit_str = ("\n" + _format_recent_tool_audit().strip()) if not lite_mode else ""
+    if tool_audit_str == "\n":
+        tool_audit_str = ""
+
     system_instruction = (
         f"{sys_prompt}\n"
-        f"【当前系统时间】：{now_str}（北京时间）。\n"
-        f"{history_str}"
+        f"{static_tool_rules}\n"
+        f"{static_common_rules}\n\n"
+        f"【本轮对话场景指引】：\n{scene_guidance}\n"
+        f"【当前系统时间】：{now_str}（北京时间）。"
         f"{tool_audit_str}"
-        f"【实时 API 工具调用指引（高优先级）】：\n"
-        f"- 系统已接入丰富实时的本地与在线 API 工具库：\n"
-        f"  • 查全品类生活地点与商户 (search_local_places)：商场购物、男装/女装买衣服、攀岩馆/健身房/运动场馆、酒吧夜生活、文化场馆/博物馆，返回真实门店名、高德/口碑评分、人均消费预算与详细地址。\n"
-        f"    - 【重点指引】：当群友询问买衣服、商场、男装/女装、攀岩馆、健身房、运动场馆、酒吧、文化场馆等北京地点推荐时，必须优先调用 search_local_places 检索真实 POI 数据！若需深入了解大众点评榜单或网友评价，可进一步调用 web_search 联网检索。\n"
-        f"  • 查美食推荐 (search_local_food)：城市与商圈特色餐饮、招牌好店、人均预算与口碑\n"
-        f"  • 查地铁与公交路线 (get_transit_route)：城市公共交通与地铁换乘方案、几号线、换乘站点、用时与票价\n"
-        f"  • 汇率与加密货币 (get_exchange_rate, get_crypto_price)：实时法币汇率与主流数字货币行情\n"
-        f"  • 全球股票与宏观经济真实数据制图 (generate_financial_chart)：股票使用 Yahoo Finance 日线，仅做拆股复权。由本机脚本从真实历史数据直接绘制高清走势图（非AI生图）并发送至微信！支持单标的走势图以及 2~5 支多标的同图叠加对比走势图（传 symbols 数组如 ['上证指数','纳指'] 或逗号分隔，系统自动按共同起点 0% 归一化并对标双轴，股价 1 与 1000 也可同图对比）。支持全球股票（美股/韩股如海力士000660.KS/日股/港股/A股）、指数、黄金原油、汇率、美债收益率、加密货币及中/美 CPI、PPI、PMI、M2、GDP 等指标（支持1月~10年任意跨度）。指定日期用 start_date 和 end_date（YYYY-MM-DD，含首尾），上市以来用 period=max，只画拆股后用 after_split=true。凡群友要求发走势图、多支同图对比、股价曲线或经济数据图表时，必须优先调用 generate_financial_chart，严禁调用 AI 绘画瞎画假图，也严禁说‘合不到一张图里’或‘一次只能出一个标的’！但注意：如果群友只是追问或质疑刚才已发出的图（如‘你画的是啥’‘用的什么代码’‘数据源是哪’），严禁再次调用 generate_financial_chart 刷屏重发，必须直接根据上方【最近后台工具调用回执记录】如实回答所用参数、代码与数据源；只有群友明确要求重画时才再次调用！\n"
-        f"  • 查IP归属地 (lookup_ip)：公网IP与域名物理位置、ISP运营商\n"
-        f"  • 科学计算 (calculate)：数学公式、求幂、函数计算\n"
-        f"  • 随机决策与掷骰子 (decision_and_roll)：多选项决策、掷骰子、抛硬币\n"
-        f"  • AI 绘画与图片重制 (generate_ai_image)：\n"
-        f"    - 支持从零文生图（风景、人物、插画、动物、壁纸等）。\n"
-        f"    - 从头画或重新生成使用 use_ref_image=false。局部修改、参考原图重绘用 true，说明改动和需保留内容。不要假定参考图已存在，缺图时请用户提供。重发已生成图无需重新生成。\n"
-        f"  • 全网搜图与真实照片 (search_image)：搜索真实人物照片、名人、新闻事件图片、高清壁纸或表情包并直接发送到微信聊天中。当群友要求'搜索xxx的照片'、'看下xxx长啥样'、'发一张xxx的图'、'找一张xxx壁纸'时，必须立即调用 search_image！\n"
-        f"  • 网页图片提取与发送 (send_webpage_image)：从网页链接（HTTP/HTTPS/微信公众号文章）中提取真实正文照片、合影、配图并直接发送到微信聊天中！当群友询问'把网页里的图发出来'、'这个网页也有照片啊'、'你就不能发出来图片吗'、'发下照片'时，必须立即调用 send_webpage_image！\n"
-        f"- 当群友提出绘画、作图、生图、重制照片、改图等诉求时，请优先调用 generate_ai_image；当群友要求找真实照片、看图、要某类表情包或壁纸时，调用 search_image；当群友要求发送网页/文章内的照片时，调用 send_webpage_image。\n"
-        f"- 仅当本轮已实际调用制图/生图/搜图/网页发图工具且返回 image_sent_to_wechat=true（或下方明确注入了【系统已通过本机真实数据脚本绘制并将高清走势图直接发送到了微信群聊窗口中】）时，才可自然告知对方‘图已发’并用一两句话简要解读；若本轮上下文未包含上述真实发图成功回执，绝对严禁模仿历史聊天记录谎称‘图已发’、‘走势图发群里了’或‘这次真发了’！若尚未发图且工具可用，请直接调用对应发图工具。\n"
-        f"  • 全网双语搜索与网页深读 (web_search, read_webpage)：\n"
-        f"    - web_search 支持单条 query 或并发多条 queries（查科技/AI模型如 GPT-6.3 Astra 官方定价、海外美股异动时，务必传入英文一手关键词获取官方准确数据！）。\n"
-        f"    - 当搜索摘要因字数截断未能完整展示价格表、参数表或原文细节时，请立即调用 read_webpage(url=...) 直接读取搜索结果中的官方文档或权威报道全文！\n"
-        f"【时效性与事实搜索指引】：如果对方询问了需要时效性、实时事实、新发布产品/API定价、当天股市/行情、最新新闻、具体人物或资料查询等，请务必使用 web_search / read_webpage 获取最新一手真实数据。\n"
-        f"【链接与新闻文章卡片深度阅读指引（核心能力）】：\n"
-        f"- 如果提问附带或关联了网页链接（HTTP/HTTPS），以本轮可用材料和阅读状态为准，只有标题或摘要时禁止声称已读原文；\n"
-        f"- 如果群聊中分享了微信文章卡片、新闻卡片、或群友要求对刚刚分享的文章评价、总结、分析或查证真假：绝对不能只凭标题凭空推测！若下方已提供系统预检索资料，请直接基于该资料分析判断；若尚未提供且当前开启了工具权限，请使用标准函数调用 web_search 获取完整事实细节，绝对严禁在回复正文中输出 [~web_search(...)~] 或 $web_search 等任何内部指令文本！\n"
-        f"【文档与附件文件深度解析指引（核心能力）】：\n"
-        f"- 如果提问附带或关联了用户上传的附件文件（纯文本代码、PDF长论文/研报/合同、Excel结构化表格、Word文档等），系统已在下方将文件正文和结构化表格完整提取并注入到上下文中；\n"
-        f"- 你必须仔细研读文件内容，全面、准确、专业地结合用户提问进行解答、数据汇总、提炼或代码分析。严禁说‘无法读取文件’或‘请发送文件’，因为文件内容已经完整呈现给你！\n"
-        f"【微信引用与群聊高清图片精读指引】：\n"
-        f"- 如果群友在本次提问中使用了微信‘引用’，请特别针对被引用的历史内容进行针对性答复；\n"
-        f"- 如果本轮附带了图片输入（image_url），请以实际收到的分辨率为准，仔细识别图片顶栏标题、股票代码、价格涨幅、小字备注与画面细节（切勿只看粗略缩略图预扫摘要就说‘只收到占位描述’）；若需要分析图中股票异动、核实图中新闻真伪或查询图中事物，请先从图中识别出准确名称/代码，再直接调用 analyze_stock 或 web_search 深度联查！\n"
-        f"【排版与格式铁律（严禁Markdown/LaTeX）】：微信无法解析渲染 Markdown 或 LaTeX 格式！\n"
-        f"- 严禁使用任何星号粗体（如 **文字**）、斜体（*文字*）、反引号代码框（`文字`）或 # 标题符！\n"
-        f"- 严禁使用 LaTeX 数学公式符号（如 $...$ 或 $$...$$）；\n"
-        f"- 必须输出如同普通人在微信打字一样的纯文本（Plain Text）。列项时可直接使用数字编号（如 1. 2.）或圆点符号（• ），重点内容直接写出，切勿加粗或带语法标记。\n"
-        f"【国内政治敏感过滤与人物避讳铁律（最高优先级·防微信吞消息）】：\n"
-        f"- 你的回复直接发送到国内微信群，微信服务端对国内重要领导人全名及政治敏感词有严格的静默吞消息（仅发送者可见）风控。\n"
-        f"- 凡涉及中国现当代重要党政军领导人（历代核心、国家元首、国务院总理、政治局常委及焦点政治人物等），首选采取【避讳】方式，严禁直接写出真实全名，改用自然、克制、群友一眼能懂的隐晦替代词称呼（例如：教员、初代刘公、邓公、第三代江公、第四代胡公、现任一号位/当今最高层；总理类如周公、过渡期华公、80年代赵公、90年代李相、朱相、温相、上届李相、本届李相；其他人物用‘时期/部门+姓氏+公/相/某’代称）。\n"
-        f"- 严禁使用星号打码（如某*某）、加点拆字（如某·某·某）或任何外网戏谑/贬损外号，这类写法同样会触发微信拦截甚至账号风控。\n"
-        f"- 若涉及国内敏感政治事件或外媒报道摘要，一律用隐晦时期代称（如‘十年特殊时期’、‘八十年代末那场风波’）平实客观概括，绝不原样复述外网敏感词句。\n"
-        f"【场景与回答规范】：\n"
-        f"{scene_guidance}\n"
-        f"- 结合最近聊天记录，准确理解群友话语中的代词（如‘这句话’、‘刚才说的’、‘他’、‘那个’等）以及话题脉络，保持连贯记忆。\n"
-        f"- 保持好相处、自然、松弛的朋友口吻，分寸感要好，严禁客服腔和AI味。严禁‘很高兴为您解答’‘希望对您有所帮助’‘如有其他问题欢迎随时提问’等任何客服模板套话。\n"
-        f"- 直接输出面向群友的最终纯文本回答，严禁输出任何‘我查一下’、‘稍等’等过渡性碎碎念，绝对严禁输出任何代码、JSON、搜索函数名或 `$web_search` 等内部指令标签！\n\n"
-        f"【群聊表达示范（仅参考语气、节奏与精简度，严禁机械重复）】：\n"
-        f"群友：周一又不想上班。\n"
-        f"bot：才周一，电量已经见底了。\n"
-        f"群友：你说得太长了。\n"
-        f"bot：行，我说短点。\n"
-        f"群友：这个方案肯定没问题吧？\n"
-        f"bot：我还不敢打包票，主要看那个前提能不能成立。\n"
-        f"群友：北京西站附近有啥好吃的？\n"
-        f"bot：南广场出来走两步有家老字号炙子烤肉，或者北广场食宝街转转，看你想吃快餐还是踏实坐下吃。\n"
-        f"群友：今天怎么这么冷？\n"
-        f"bot：冷空气突袭降温贼猛，出门裹紧大衣别冻着。"
+        f"{history_str}"
     )
     return system_instruction, recent_history
 
@@ -2487,11 +2870,21 @@ def _attach_sources(sender, content, quote_info, file_info):
 
 
 def _complete_turn(sender, content, image_info, system_instruction, user_query, provider,
-                   target_model, tools, route_reason, route_effort, visual_parts=None):
+                   target_model, tools, route_reason, route_effort, visual_parts=None, *,
+                   quote_info=None, recent_history=None, max_tool_rounds: int = 3,
+                   allow_escalate: bool = False):
     def _build_user_payload(text_q, cur_provider):
         if visual_parts and cur_provider in ("openai", "gpt"):
             return [{"type": "text", "text": text_q}, *visual_parts]
         return text_q
+
+    if quote_info is None:
+        quote_info = ((current_task() or {}).get("target") or {}).get("quote")
+
+    base_tools = list(tools) if tools else []
+    if allow_escalate and target_model == SOL and base_tools:
+        if not any(t.get("function", {}).get("name") == ESCALATE_TOOL_NAME for t in base_tools):
+            base_tools.append(ESCALATE_TOOL_DEF)
 
     messages = [
         {"role": "system", "content": system_instruction},
@@ -2500,37 +2893,103 @@ def _complete_turn(sender, content, image_info, system_instruction, user_query, 
 
     fallback_reason = ""
     final_reply = ""
-    collected_tool_outputs = []
     tool_rounds_used = 0
+    force_no_tools = False
+    escalated_once = False
     pseudo_search_executed = False
-    for loop_idx in range(4):
+    swallowed_box_result = None
+    max_rounds = max(1, min(4, int(max_tool_rounds or 2))) if base_tools else 0
+    max_loops = max(4, max_rounds + 3)
+
+    for loop_idx in range(max_loops):
         if expired():
             return ""
         try:
-            # 支持最多 2 轮渐进式工具调用（如 第1轮 web_search -> 第2轮 read_webpage 深读表格 -> 第3轮总结输出）
-            active_tools = tools if (tools and tool_rounds_used < 2 and loop_idx < 2) else None
-            log_msg(f"模型调用 [服务商={provider}, 模型={target_model}, 策略={route_reason}] 第 {loop_idx+1} 轮 (tools={'开' if active_tools else '关-强制总结'})...")
-            req_timeout = 45
+            can_call_tools = bool(base_tools and not force_no_tools and tool_rounds_used < max_rounds)
+            # Keep base_tools in payload with tool_choice='none' on summary round so Prompt Cache prefix stays intact!
+            req_tools = base_tools if base_tools else None
+            req_tool_choice = None if can_call_tools else ("none" if base_tools else None)
+            log_msg(
+                f"模型调用 [服务商={provider}, 模型={target_model}, 策略={route_reason}] "
+                f"第 {loop_idx+1} 轮 (tools={'开' if can_call_tools else '关-强制总结'})..."
+            )
+            req_timeout = 50 if target_model == ASTRA else 40
             monitor.route = {"provider": provider, "model": target_model, "effort": route_effort, "reason": str(route_reason or "")[:100]}
             with monitor.phase("model", target_model), retrying(fallback_reason):
-                res = call_routed_llm(provider, target_model, messages, tools=active_tools, timeout=req_timeout, reasoning_effort=route_effort)
+                if req_tool_choice:
+                    res = call_routed_llm(provider, target_model, messages, tools=req_tools, timeout=req_timeout,
+                                          reasoning_effort=route_effort, tool_choice=req_tool_choice)
+                else:
+                    res = call_routed_llm(provider, target_model, messages, tools=req_tools, timeout=req_timeout,
+                                          reasoning_effort=route_effort)
                 if not res.get("choices") or not res["choices"][0].get("message"):
                     raise ValueError("Empty model response")
             fallback_reason = ""
             choice = res["choices"][0]
             msg = choice["message"]
 
-            if active_tools and (choice.get("finish_reason") == "tool_calls" or msg.get("tool_calls")) and msg.get("tool_calls"):
-                tool_rounds_used += 1
-                log_msg(f"模型 ({target_model}) 触发工具调用 (第 {loop_idx+1} 轮): 共 {len(msg['tool_calls'])} 个工具")
+            if can_call_tools and (choice.get("finish_reason") == "tool_calls" or msg.get("tool_calls")) and msg.get("tool_calls"):
+                raw_calls = msg["tool_calls"][:4]
+                log_msg(f"模型 ({target_model}) 触发工具调用 (第 {loop_idx+1} 轮): 共 {len(raw_calls)} 个工具")
                 sent_image_tool_ok = False
                 had_image_tool_err = False
-                for tc in msg["tool_calls"][:3]:
-                    fn_name = tc["function"]["name"]
-                    fn_args = tc["function"].get("arguments", "{}")
+                called_real_tool = False
+                assistant_calls = []
+                tool_output_msgs = []
+                allowed_names = {t.get("function", {}).get("name") for t in base_tools}
+
+                for idx_tc, tc in enumerate(raw_calls, 1):
+                    tc_id = str(tc.get("id") or f"call_{loop_idx+1}_{idx_tc}")
+                    fn_obj = tc.get("function") or {}
+                    fn_name = str(fn_obj.get("name") or "")
+                    fn_args = fn_obj.get("arguments", "{}")
+                    assistant_calls.append({
+                        "id": tc_id,
+                        "type": "function",
+                        "function": {
+                            "name": fn_name,
+                            "arguments": fn_args if isinstance(fn_args, str) else json.dumps(fn_args, ensure_ascii=False),
+                        },
+                    })
+
+                    if fn_name == ESCALATE_TOOL_NAME and not escalated_once and target_model == SOL:
+                        try:
+                            esc_args = json.loads(fn_args) if isinstance(fn_args, str) and fn_args.strip() else (fn_args if isinstance(fn_args, dict) else {})
+                        except Exception:
+                            esc_args = {}
+                        esc_reason = str((esc_args or {}).get("reason") or "高复杂度问题上报").strip()[:48]
+                        esc_focus = str((esc_args or {}).get("focus") or "").strip()[:160]
+                        escalated_once = True
+                        target_model = ASTRA
+                        route_effort = "medium"
+                        max_rounds = max(max_rounds, 4)
+                        route_reason = f"Sol上报升级Astra · {esc_reason}"
+                        log_msg(f"🚀 触发动态上报升级技能 ({ESCALATE_TOOL_NAME}): 移交 {ASTRA} (原因={esc_reason})")
+                        tool_res = {
+                            "escalated": True,
+                            "active_model": ASTRA,
+                            "focus": esc_focus,
+                            "instruction": "已切换至顶配推理模型 gpt-6.3-astra。请直接复用已有检索结果，仅在缺失关键一手数据时补调工具，随后给出高质量终局结论（遵守纯文本与政治避讳铁律）。",
+                        }
+                        res_str = json.dumps(tool_res, ensure_ascii=False)
+                        tool_output_msgs.append({"role": "tool", "tool_call_id": tc_id, "name": fn_name, "content": res_str})
+                        continue
+
+                    called_real_tool = True
                     log_msg(f"执行 API 插件: {fn_name}")
-                    if fn_name not in {t.get("function", {}).get("name") for t in active_tools}:
+                    if fn_name not in allowed_names or fn_name == ESCALATE_TOOL_NAME:
                         tool_res = {"error": "Tool unavailable for this turn"}
+                    elif fn_name == "post_swallowed_reply_to_box":
+                        try:
+                            parsed_args = json.loads(fn_args) if isinstance(fn_args, str) and fn_args.strip() else (fn_args if isinstance(fn_args, dict) else {})
+                        except Exception:
+                            parsed_args = {}
+                        hint_val = str((parsed_args or {}).get("hint") or "").strip()
+                        tool_res = recover_swallowed_reply_to_box(
+                            sender, content, quote_info=quote_info,
+                            recent_history=recent_history, cfg=load_config(), hint=hint_val,
+                        )
+                        swallowed_box_result = tool_res
                     elif plugin_manager:
                         tool_res = plugin_manager.execute_tool(fn_name, fn_args)
                     else:
@@ -2538,7 +2997,7 @@ def _complete_turn(sender, content, image_info, system_instruction, user_query, 
                     if fn_name != "generate_ai_image":
                         _record_tool_audit(sender, fn_name, fn_args, tool_res)
                     if fn_name == "generate_ai_image" and plugin_manager and (current_task() or {}).get("image_job"):
-                        if not tool_res.get("retryable") or tool_rounds_used >= 2:
+                        if not tool_res.get("retryable") or (tool_rounds_used + 1) >= 2:
                             return plugin_manager.plugins[fn_name].format_fast_reply(tool_res)
                     if fn_name == "generate_financial_chart" and isinstance(tool_res, dict):
                         return FinancialChartPlugin.format_result(tool_res)
@@ -2546,85 +3005,130 @@ def _complete_turn(sender, content, image_info, system_instruction, user_query, 
                         return "部分或全部图片未确认送达，请检查当前会话。"
                     res_str = json.dumps(tool_res, ensure_ascii=False) if isinstance(tool_res, (dict, list)) else str(tool_res)
                     log_msg(f"API 插件返回结果 ({fn_name}): {res_str[:140]}")
-                    collected_tool_outputs.append(f"[{fn_name}({fn_args})]: {res_str}")
-                    if fn_name in ("generate_financial_chart", "generate_ai_image", "search_image", "send_webpage_image"):
+                    tool_output_msgs.append({"role": "tool", "tool_call_id": tc_id, "name": fn_name, "content": res_str})
+                    if fn_name in ("generate_financial_chart", "generate_ai_image", "search_image", "send_webpage_image", "screenshot_webpage") or (
+                            fn_name == "run_python_sandbox" and isinstance(tool_res, dict) and "image_sent_to_wechat" in tool_res):
                         if isinstance(tool_res, dict) and tool_res.get("error"):
                             had_image_tool_err = True
                         else:
                             sent_image_tool_ok = True
+
+                if called_real_tool:
+                    tool_rounds_used += 1
                 if sent_image_tool_ok and not had_image_tool_err:
-                    # 发图类工具全部执行完毕后直接进入总结轮，防止连发两张重复图片；若有部分失败则保留工具允许补查代码重试
-                    tools = None
-                can_chain_more = bool(tools and tool_rounds_used < 2 and (loop_idx + 1) < 2)
-                next_hint = (
-                    "若下方资料已足够回答群友问题，请直接用纯中文输出最终答案；仅当某条关键网页的摘要被截断确需读取完整表格/正文时，可再调用一次 read_webpage(url)，严禁重复搜索相同词！"
-                    if can_chain_more
-                    else "请直接据此整理、判断并输出最终纯中文回答，严禁输出任何思考过程或工具调用指令！"
+                    # 发图类工具全部执行完毕后直接进入总结轮，防止连发两张重复图片
+                    force_no_tools = True
+
+                still_can_tool = bool(not force_no_tools and tool_rounds_used < max_rounds)
+                tail_note = (
+                    "\n[系统提示：这是你自己后台调用工具拿到的实时资料，并非群友发送，严禁说‘你贴的资料’！"
+                    + (
+                        "若信息已充足请直接用微信纯文本作答；若摘要被截断缺少关键正文/表格或需交叉验证，可继续调用 read_webpage / query_live_intel / web_search（严禁重复搜相同词）。"
+                        if still_can_tool
+                        else "工具轮次已结束，请直接综合以上资料输出最终纯中文回答，严禁输出任何思考过程或函数指令，注意遵守政治避讳铁律。"
+                    )
+                    + "]"
                 )
-                synth_query = (
-                    user_query
-                    + f"\n\n【你刚刚调用后台实时工具抓取到的最新资料（注：这是你自己联网查到的结果，并非群友发送，严禁说‘你贴的价目表/资料’！{next_hint} 若涉及国内重要领导人全名或敏感政治词，务必按【避讳铁律】改用隐晦替代词称呼）】：\n"
-                    + "\n".join(collected_tool_outputs)
-                )
-                messages = [
-                    {"role": "system", "content": system_instruction},
-                    {"role": "user", "content": _build_user_payload(synth_query, provider)},
-                ]
+                if tool_output_msgs:
+                    tool_output_msgs[-1]["content"] = tool_output_msgs[-1]["content"] + tail_note
+
+                messages.append({
+                    "role": "assistant",
+                    "content": msg.get("content") or "",
+                    "tool_calls": assistant_calls,
+                })
+                messages.extend(tool_output_msgs)
                 continue
 
             content_text = (msg.get("content") or "").strip()
             # 拦截模型在无 tools 模式下吐出的纯文本伪工具指令（如 [~web_search(queries=[...])~]），代为执行真实检索后再生成总结
             pseudo_queries = _extract_pseudo_web_search_queries(content_text)
-            if pseudo_queries and plugin_manager and not pseudo_search_executed and loop_idx < 3:
+            if pseudo_queries and plugin_manager and not pseudo_search_executed and loop_idx < max_loops - 1:
                 pseudo_search_executed = True
-                tool_rounds_used = 2
-                log_msg(f"🔄 拦截到模型 ({target_model}) 文本态伪搜索指令 {pseudo_queries}，自动转为真实 Serper 检索并重生成回答...")
+                force_no_tools = True
+                log_msg(f"🔄 拦截到模型 ({target_model}) 文本态伪搜索指令 {pseudo_queries}，自动转为真实检索并重生成回答...")
+                pseudo_outputs = []
                 for pq in pseudo_queries:
                     tool_res = plugin_manager.execute_tool("web_search", {"query": pq})
                     res_str = json.dumps(tool_res, ensure_ascii=False) if isinstance(tool_res, (dict, list)) else str(tool_res)
-                    collected_tool_outputs.append(f"[web_search({pq})]: {res_str}")
-                synth_query = (
-                    user_query
-                    + "\n\n【系统已为你执行上述搜索关键词并拿到真实 Google 检索资料（请直接据此用纯中文给出最终结论与分析，绝对严禁再输出 [~web_search(...)~] 等任何工具指令；若涉及国内重要领导人或敏感政治词，务必遵守【避讳铁律】）】：\n"
-                    + "\n".join(collected_tool_outputs)
-                )
-                messages = [
-                    {"role": "system", "content": system_instruction},
-                    {"role": "user", "content": _build_user_payload(synth_query, provider)},
-                ]
+                    pseudo_outputs.append(f"[web_search({pq})]: {res_str}")
+                messages.append({"role": "assistant", "content": content_text})
+                messages.append({
+                    "role": "user",
+                    "content": (
+                        "【系统已为你执行上述搜索并拿到真实检索资料，请直接用纯中文给出最终结论与分析，绝对严禁再输出任何工具指令标签；注意遵守政治避讳铁律】：\n"
+                        + "\n".join(pseudo_outputs)
+                    ),
+                })
                 continue
 
             raw_clean = clean_bot_reply_format(content_text)
             final_reply = clean_bot_reply(content_text)
             if final_reply:
-                is_sens, is_high_risk, sens_reason = detect_political_sensitivity(content, raw_clean)
-                if is_sens:
-                    box_link = post_sensitive_reply_to_box(sender, content, raw_clean, load_config())
-                    if box_link:
-                        if is_high_risk:
-                            log_msg(f"🛡️【高敏防吞拦截】触发原因={sens_reason}，微信仅发送便签柜链接")
-                            final_reply = f"这题直接发容易被夹，完整回答已贴到便签柜：{box_link}"
-                        else:
-                            log_msg(f"🛡️【政治避讳+入柜】触发原因={sens_reason}，微信发送避讳版并附便签链接")
-                            if box_link not in final_reply:
-                                final_reply = f"{final_reply}\n\n📎 完整便签：{box_link}"
-                    elif is_high_risk:
-                        final_reply = "此会话未获得临时分享授权或服务暂不可用，未生成分享链接。"
+                live_cfg = load_config()
+                if swallowed_box_result and swallowed_box_result.get("ok") and swallowed_box_result.get("box_url"):
+                    b_url = swallowed_box_result["box_url"]
+                    if b_url not in final_reply:
+                        final_reply = f"{final_reply}\n\n📎 快递柜（code={swallowed_box_result.get('channel_code', '666')}）：{b_url}"
+                elif swallowed_box_result is None and box_swallowed_recovery_enabled(live_cfg):
+                    admits_swallowed = bool(
+                        re.search(r"被吞|被夹|吞掉|吞了|屏蔽了|发不出来", final_reply)
+                        and re.search(r"回(?:复)?过了|就回(?:复)?了|已经回(?:复)?|刚才回(?:复)?|发过了|\d{1,2}:\d{2}\s*(?:其实)?就回", final_reply)
+                    )
+                    if is_swallowed_reply_inquiry(content, quote_info) or admits_swallowed:
+                        auto_box = recover_swallowed_reply_to_box(
+                            sender, content, quote_info=quote_info,
+                            recent_history=recent_history, cfg=live_cfg,
+                        )
+                        if auto_box.get("ok") and auto_box.get("box_url") and auto_box["box_url"] not in final_reply:
+                            swallowed_box_result = auto_box
+                            final_reply = f"{final_reply}\n\n📎 被吞消息已存入快递柜（code={auto_box.get('channel_code', '666')}）：{auto_box['box_url']}"
+
+                if not (swallowed_box_result and swallowed_box_result.get("ok")):
+                    is_sens, is_high_risk, sens_reason = detect_political_sensitivity(content, raw_clean)
+                    if is_sens:
+                        box_link = post_sensitive_reply_to_box(sender, content, raw_clean, live_cfg)
+                        if box_link:
+                            if is_high_risk:
+                                log_msg(f"🛡️【高敏防吞拦截】触发原因={sens_reason}，微信仅发送便签柜链接")
+                                final_reply = f"这题直接发容易被夹，完整回答已贴到便签柜：{box_link}"
+                            else:
+                                log_msg(f"🛡️【政治避讳+入柜】触发原因={sens_reason}，微信发送避讳版并附便签链接")
+                                if box_link not in final_reply:
+                                    final_reply = f"{final_reply}\n\n📎 完整便签：{box_link}"
+                        elif is_high_risk:
+                            final_reply = "此会话未获得临时分享授权或服务暂不可用，未生成分享链接。"
+
+                if current_chat() and not _is_meta_swallowed_bot_reply(final_reply, str(live_cfg.get("box_base_url") or "")):
+                    session().raw_replies.append({
+                        "ts": time.time(),
+                        "sender": sender,
+                        "question": content,
+                        "final_reply": final_reply,
+                        "raw_clean": raw_clean or final_reply,
+                    })
                 break
             raise ValueError("Empty reply")
         except Exception as exc:
             fallback_reason = failure_reason(exc)
             log_msg(f"对话模型 {target_model} 失败 {fallback_reason}")
-            if target_model != ASTRA or expired() or (current_task() or {}).get("image_job"):
+            if expired() or (current_task() or {}).get("image_job"):
                 break
-            target_model = SOL
-            route_reason = "Astra 异常转 Sol · "+fallback_reason
+            if target_model == ASTRA:
+                target_model = SOL
+                route_reason = "Astra 异常转 Sol · " + fallback_reason
+            elif target_model == SOL and not escalated_once and get_active_openai_keys(model=ASTRA):
+                escalated_once = True
+                target_model = ASTRA
+                route_reason = "Sol 异常转 Astra · " + fallback_reason
+            else:
+                break
             # Retain the messages and completed tool results, including visual input.
 
     return final_reply
 
 
-def generate_reply_with_search(sender, content, cfg, recent_history=None, quote_info=None, image_info=None, file_info=None, card_info=None):
+def generate_reply_with_search(sender, content, cfg, recent_history=None, quote_info=None, image_info=None, file_info=None, card_info=None, triage_info=None):
     # 0. Fast-Path Direct Execution (0 Token, <100ms ultra-low latency)
     question = strip_bot_mentions(content)
     if retired_command(question):
@@ -2686,18 +3190,31 @@ def generate_reply_with_search(sender, content, cfg, recent_history=None, quote_
             return clean_bot_reply(fast_reply)
 
     sys_prompt = cfg.get("system_prompt", "")
-    route_info = TaskModelRouter.route(content, quote_info=quote_info, image_info=image_info, file_info=file_info, card_info=card_info)
+    route_info = TaskModelRouter.route(
+        content, quote_info=quote_info, image_info=image_info,
+        file_info=file_info, card_info=card_info, triage_info=triage_info,
+    )
     provider = route_info["provider"]
     target_model = route_info["model"]
     route_reason = route_info["reason"]
     route_effort = route_info.get("reasoning_effort")
-    plugin_tools = plugin_manager.get_openai_tools() if plugin_manager else []
-    tools = plugin_tools
+    use_tools = bool(route_info.get("use_tools", True))
+    max_tool_rounds = int(route_info.get("max_tool_rounds", 3))
+    allow_escalate = bool(route_info.get("allow_escalate", False))
+
+    if use_tools:
+        plugin_tools = list(plugin_manager.get_openai_tools()) if plugin_manager else []
+        if box_swallowed_recovery_enabled(cfg):
+            plugin_tools.append(_SWALLOWED_BOX_TOOL_DEF)
+        tools = plugin_tools
+    else:
+        tools = None
 
     now_str = datetime.now(TZ_BJ).strftime("%Y年%m月%d日 %H:%M")
 
     system_instruction, recent_history = _prompt_for_chat(
-        sender, content, recent_history, quote_info, file_info, sys_prompt, now_str)
+        sender, content, recent_history, quote_info, file_info, sys_prompt, now_str,
+        lite_mode=not use_tools)
 
     user_query = _attach_sources(sender, content, quote_info, file_info)
     read = _reader(sender, cfg)
@@ -2712,14 +3229,16 @@ def generate_reply_with_search(sender, content, cfg, recent_history=None, quote_
                                "标题、缩略图或局部节选声称为原文全文或高清原图。明确标注出处与证据不足。"
                                "对比时逐项区分来源。数字看不清须说明，不能猜数字。")
         user_query += "\n" + read.prefix() + "\n".join(read.notes)
-        allowed = {"calculate"}
+        allowed = {"calculate", "run_python_sandbox", "post_swallowed_reply_to_box"}
         if re.search("核实|行情|求证|查证|联网|股价|异动", question):
-            allowed.update(("web_search", "analyze_stock", "read_webpage"))
+            allowed.update(("web_search", "analyze_stock", "read_webpage", "query_live_intel"))
         if image_info and re.search("生成|重制|改图|修改图片|画一张", question):
             allowed.add("generate_ai_image")
         if cards and re.search("发.{0,8}(?:图|照片)|(?:图|照片).{0,6}发", question):
             allowed.add("send_webpage_image")
-        tools = [tool for tool in tools if tool.get("function", {}).get("name") in allowed]
+        if re.search("网页截图|截张图|截个图|截图发", question):
+            allowed.add("screenshot_webpage")
+        tools = [tool for tool in (tools or []) if tool.get("function", {}).get("name") in allowed]
     if current_chat() and monitor.store and not is_unknown_placeholder_sender(sender) and cfg.get("memory_enabled", True):
         context = monitor.store.recall(current_chat(), sender)
         if context:
@@ -2761,18 +3280,18 @@ def generate_reply_with_search(sender, content, cfg, recent_history=None, quote_
                     f"【重要】：无需再次调用任何工具，直接输出终版操盘研报！\n"
                 )
                 tools = None
+                allow_escalate = False
                 stock_handled = True
 
-        # 4. 针对搜索类/事实核查/人物事迹/新闻热点/国内外百科问题（含引用后的“展开说说/细说”与“让你联网查”重试指令）：
-        #    注意：1) 若为制图/生图/搜图或带附图识别任务，不跑盲目文本预搜，保留 tools 交由多模态模型先看图/调发图工具；
-        #          2) 预检索后绝不强行置空 tools，允许模型在摘要截断时自主补调 read_webpage(url) 或英文 web_search！
+        # 4. 仅针对显式元搜索指令（如群友催促“让你联网查 / 重新去谷歌搜一下”）执行回溯预检索；
+        #    移除旧版 65 个泛词机械盲搜，避免口语化原句白烧 Serper 额度与模型输入 Token，交由模型多轮工具自主精准检索。
         clean_q_for_img_tool = strip_bot_mentions(content)
         has_attached_img = bool(image_info and image_info.get("has_image"))
         needs_img_tool = is_chart_req or any(
             kw in clean_q_for_img_tool
             for kw in ["发一张", "来一张", "画一张", "生成一张", "搜一张", "找一张", "把网页里的图", "发下照片"]
         )
-        if not stock_handled and not needs_img_tool and not has_attached_img:
+        if not stock_handled and not needs_img_tool and not has_attached_img and not is_swallowed_reply_inquiry(content, quote_info):
             clean_q = strip_bot_mentions(content)
             meta_search_re = re.compile(
                 r'^(?:让你|叫你|请你|麻烦你|帮我)?(?:去)?(?:联网|上网|全网|去网上|去外网|去官网|用谷歌|google)?'
@@ -2782,27 +3301,14 @@ def generate_reply_with_search(sender, content, cfg, recent_history=None, quote_
             is_meta_search_cmd = bool(meta_search_re.match(clean_q)) or (
                 len(clean_q) <= 14 and any(p in clean_q for p in ["让你联网", "联网查", "联网搜", "重新查", "重新搜", "再去查", "再去搜"])
             )
-            search_intent_kws = [
-                "谁", "什么事", "事迹", "是谁", "什么人", "哪位", "新闻", "最新", "最近", "怎么回事", "出了什么",
-                "为什么", "为啥", "哪家", "哪里", "多少钱", "价格", "定价", "对比", "行情", "汇率", "百科", "历史", "事件",
-                "真假", "真的吗", "搜", "查", "名人", "教授", "大学", "博士", "法院", "判决", "公司",
-                "发生", "结局", "评测", "推荐", "区别", "哪年", "什么时候", "什么梗", "来历", "出处", "死", "去世",
-                "加息", "降息", "降准", "央行", "美联储", "通胀", "非农", "大涨", "大跌", "暴涨", "暴跌", "跳水", "涨停", "跌停", "利率", "政策", "财报", "业绩"
-            ]
-            expand_followup_kws = ["展开", "细说", "详细", "具体", "多说", "深入", "再查", "深挖", "更多细节", "详细讲"]
-            deictic_pronouns = ["这个", "这条", "这则", "上面", "刚才", "那篇", "这篇", "那个", "此事", "这事", "这消息", "真的假的", "那是不是", "那会", "那岂不是", "这波", "这样"]
             quoted_text_clean = str((quote_info or {}).get("quoted_content", "")).strip()
-            is_expand_with_quote = bool(quoted_text_clean and any(kw in clean_q for kw in expand_followup_kws))
-            has_deictic = any(dp in clean_q for dp in deictic_pronouns) or clean_q.startswith(("那", "这"))
-            if plugin_manager and (is_meta_search_cmd or (len(clean_q) >= 4 and any(kw in clean_q for kw in search_intent_kws)) or is_expand_with_quote):
-                search_query_str = clean_q
+            if plugin_manager and is_meta_search_cmd:
                 context_topic = ""
                 if quoted_text_clean:
                     context_topic = re.split(r'[。！？\n]', quoted_text_clean)[0][:55].strip()
-                elif (is_meta_search_cmd or (has_deictic and len(clean_q) <= 24)) and recent_history:
-                    # 元指令（如“让你联网查”）或指代短句缺少实体主语时，从最近上下文回溯真实用户提问主题，绝不裸搜“让你联网查”！
+                elif recent_history:
                     for h in reversed(recent_history[-8:]):
-                        if is_meta_search_cmd and h.get("is_bot"):
+                        if h.get("is_bot"):
                             continue
                         hc = strip_bot_mentions(str(h.get("content") or "")).strip()
                         if not hc or hc == clean_q or is_trivial_or_reaction(hc) or meta_search_re.match(hc):
@@ -2814,34 +3320,27 @@ def generate_reply_with_search(sender, content, cfg, recent_history=None, quote_
                         if mh:
                             context_topic = mh.group(1).strip()[:55]
                             break
-                        # 跳过纯图片/截图/文件 OCR 视觉描述占位记录，避免把“代码逻辑截图...”拼进搜索词
                         if re.match(r'^(?:\[发送文件|\[图片|\[附图|.*?(?:截图|照片|图片|表情包)[，,：:])', hc):
                             continue
                         hc_clean = re.sub(r'^\[(?:附图|引用|分享文章卡片|文件)[^\]]*\]\s*', '', hc).strip()
-                        # 跳过仅1~3字的感叹词（如“夸张”“牛逼”“离谱”），继续向上找带实体的上下文句
                         if len(hc_clean) >= 4:
                             context_topic = re.split(r'[。！？\n]', hc_clean)[0][:55].strip()
                             break
 
-                if is_meta_search_cmd:
-                    search_query_str = context_topic
-                elif (is_expand_with_quote or (has_deictic and len(clean_q) <= 24)) and context_topic:
-                    search_query_str = f"{context_topic} {clean_q}".strip()
-
-                skip_blind = bool((is_meta_search_cmd and not search_query_str) or (has_deictic and len(clean_q) <= 18 and not context_topic))
-                if not skip_blind and search_query_str:
-                    log_msg(f"【前置联网搜索】命中搜索/事实核查类任务，先调用双语 Serper 搜索 API: '{search_query_str}'")
-                    pre_res = plugin_manager.execute_tool("web_search", {"query": search_query_str})
+                if context_topic:
+                    log_msg(f"【元搜索回溯】命中显式催搜指令，回溯主题调用检索: '{context_topic}'")
+                    pre_res = plugin_manager.execute_tool("web_search", {"query": context_topic})
                     if isinstance(pre_res, dict) and pre_res.get("count", 0) > 0:
-                        log_msg(f"【前置联网搜索】Serper 检索成功 (返回 {pre_res.get('count')} 条中英双语结果)，注入上下文并保留深读工具权限！")
                         user_query += (
-                            f"\n\n【后台工具已为你预先通过 Google (Serper API) 实时联网检索到的中英双语资料（注：这是你自己后台联网查到的结果，并非群友提供，严禁说‘你贴的资料’或‘目前这份资料’！）】：\n"
+                            f"\n\n【后台已按用户要求回溯主题联网检索到的中英双语资料（注：这是后台检索结果，并非群友提供！）】：\n"
                             f"{json.dumps(pre_res.get('results', []), ensure_ascii=False, indent=2)}\n"
-                            f"【检索后作答准则】：若上方摘要已包含准确完整的核心数据（如具体定价、事实结论），请直接整理输出最终回答；若摘要被截断缺少关键价格表/参数细节（或群友明确要求重新深查），请立即调用 read_webpage 读取上方权威官方链接原文，或用精准英文词补调一次 web_search！（若涉及国内重要领导人全名或敏感政治词，输出时务必遵守【避讳铁律】）\n"
+                            f"【检索后作答准则】：若摘要被截断缺少关键数据细节，请继续调用 read_webpage 深读权威链接原文！（涉及国内重要领导人全名或敏感词务必遵守避讳铁律）\n"
                         )
 
     answer = _complete_turn(sender, content, image_info, system_instruction, user_query, provider,
-                            target_model, tools, route_reason, route_effort, read.parts)
+                            target_model, tools, route_reason, route_effort, read.parts,
+                            quote_info=quote_info, recent_history=recent_history,
+                            max_tool_rounds=max_tool_rounds, allow_escalate=allow_escalate)
     return read.prefix()+answer if answer else answer
 
 
@@ -2898,7 +3397,8 @@ def safe_generate_and_reply(target, cfg, recent_history, prefix_sender=False, pr
                 answer = generate_reply_with_search(
                     sender, content, cfg, recent_history=recent_history,
                     quote_info=target.get("quote"), image_info=target.get("image"),
-                    file_info=target.get("file"), card_info=target.get("card"))
+                    file_info=target.get("file"), card_info=target.get("card"),
+                    triage_info=target.get("triage"))
             except Exception as err:
                 log_msg(f"生成异常 {type(err).__name__}")
             if answer or current_task()["actions"] or current_task().get("model_attempted"):
@@ -3241,6 +3741,7 @@ def _process_batch(raw_msgs, chat_img, verified_key, is_in_private_chat, cfg, st
 
     seen_indices = set()
     msg_floor_ts = [0.0] * len(raw_msgs)
+    item_matched_ts = [None] * len(raw_msgs)
     # A new picture can precede the same @question before either is saved.
     # Keep the boundary local to that owner's photo questions. Never use an
     # image below an older question to make a scroll look like a new request.
@@ -3264,8 +3765,11 @@ def _process_batch(raw_msgs, chat_img, verified_key, is_in_private_chat, cfg, st
             seen_indices.add(idx)
             if matched_bot_t is not None:
                 floor_ts = max(floor_ts, matched_bot_t)
+                item_matched_ts[idx] = matched_bot_t
             elif idx == last_bot_idx and session().last_bot_db_ts >= floor_ts - 1.5:
                 floor_ts = max(floor_ts, session().last_bot_db_ts)
+                if session().last_bot_db_ts > 0:
+                    item_matched_ts[idx] = session().last_bot_db_ts
             mark_seen("bot", m_c, ts=floor_ts or session().last_processed_ts, only_if_missing=True)
         else:
             r_img = m_item.get("referenced_image") or {}
@@ -3300,6 +3804,8 @@ def _process_batch(raw_msgs, chat_img, verified_key, is_in_private_chat, cfg, st
                 matched_t = match_and_consume_seen_ts(m_s, m_c, msg_floor_ts[idx], consumed_counts)
                 if matched_t is None and idx == 0:
                     matched_t = match_scrolled_top_fragment_ts(m_c, min_ts=msg_floor_ts[idx])
+            if matched_t is not None:
+                item_matched_ts[idx] = matched_t
             # The next message moves the card. Refresh its geometry without renewing its lifetime.
             card = m_item["article_card"]
             if matched_t is not None and card.get("is_card") and card.get("_stamp"):
@@ -3314,6 +3820,25 @@ def _process_batch(raw_msgs, chat_img, verified_key, is_in_private_chat, cfg, st
                 if matched_t is not None:
                     floor_ts = max(floor_ts, matched_t)
                 mark_seen(m_s, m_c, ts=matched_t or floor_ts or session().last_processed_ts, only_if_missing=True)
+
+    # 1.2 自下而上历史锚点封顶：微信气泡严格按时间自上而下追加。
+    # 若下方存在已确认的历史 bot 回复（或 >15 秒前已处理过的旧气泡），其上方的旧气泡绝不可能是刚到达的新消息（防隔夜滚动+昵称 OCR 抖动触发重复回复）。
+    ceiling_anchor_ts = None
+    for idx in range(len(raw_msgs) - 1, -1, -1):
+        m_item = raw_msgs[idx]
+        m_in = m_item.get("is_incoming", True)
+        m_c = (m_item.get("content") or "").strip()
+        if not is_in_private_chat and is_explicit_bot_invocation(m_c):
+            m_in = True
+        t_k = item_matched_ts[idx]
+        if t_k is not None and ((not m_in) or (batch_ts - t_k > 15.0)):
+            ceiling_anchor_ts = t_k if ceiling_anchor_ts is None else min(ceiling_anchor_ts, t_k)
+            continue
+        if ceiling_anchor_ts is not None and idx not in seen_indices:
+            seen_indices.add(idx)
+            r_img = m_item.get("referenced_image") or {}
+            if m_c and not (r_img.get("has_image") and r_img.get("_img_bytes")):
+                mark_seen(m_item.get("sender", "群友"), m_c, ts=ceiling_anchor_ts, only_if_missing=True)
 
     # 1.5 预落盘当前批次内所有新图片，避免同屏“先文后图”乱序时语义找图捞到历史旧图或他人表情包
     for idx, msg_item in enumerate(raw_msgs):
@@ -3508,16 +4033,20 @@ def _process_batch(raw_msgs, chat_img, verified_key, is_in_private_chat, cfg, st
             else:
                 log_msg(f"追问窗口内但缺少明确追问疑问/指令意图: '{c}' -> 跳过回复")
 
-        # 5. Quote bot verification
+        # 5. Quote bot verification (含引用含 @bot 的被吞提问追问“消息呢/怎么不回/被吞了”)
         valid_quote_reply = False
         if has_q:
             q_s = str(q_info.get("quoted_sender", "")).lower()
+            q_c = str(q_info.get("quoted_content", ""))
             if any(bn in q_s for bn in ["bot", "albot", "aibot", "微信小号"]) or q_s == "":
                 if has_followup_intent(c) or (len(c) >= 6 and not is_trivial_or_reaction(c)):
                     valid_quote_reply = True
                     log_msg(f"用户引用 bot 消息并提出实质内容: '{c}' -> 触发回复")
                 else:
                     log_msg(f"用户引用 bot 消息但仅为简短附和/闲聊: '{c}' -> 跳过回复")
+            elif is_explicit_bot_invocation(q_c) and is_swallowed_reply_inquiry(c, q_info):
+                valid_quote_reply = True
+                log_msg(f"用户引用先前的 @bot 提问追问被吞回复: '{c}' -> 触发回复")
 
         if is_in_private_chat:
             should_reply = allowed_peer(cfg, s) and verified_key == "private:" + s
@@ -3582,6 +4111,10 @@ def _process_batch(raw_msgs, chat_img, verified_key, is_in_private_chat, cfg, st
                 "image": target_img_info,
                 "file": target_file_info,
                 "card": card_info if has_card else None,
+                "triage": {
+                    "task_kind": msg_item.get("task_kind", ""),
+                    "difficulty": msg_item.get("difficulty", ""),
+                },
                 "is_explicit": is_explicit or is_in_private_chat or has_file,
                 "is_direct": bool(is_explicit or is_m or valid_quote_reply or is_in_private_chat or has_file),
                 "is_private": is_in_private_chat,
@@ -3654,7 +4187,7 @@ def monitor_loop():
             ensure_processes()
             cfg = load_config()
             focus_chat = cfg.get("focus_chat") or ""
-            auto_switch_private = bool(cfg.get("auto_switch_private") and cfg.get("admin_users"))
+            auto_switch_private = bool(cfg.get("auto_switch_private", False) and cfg.get("admin_users"))
             if time.time() - last_cleanup_ts > 3600:
                 last_cleanup_ts = time.time()
                 cleanup_old_images(max_days=7)

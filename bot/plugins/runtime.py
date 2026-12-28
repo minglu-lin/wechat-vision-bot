@@ -34,6 +34,8 @@ class Conversation:
     webpage: dict = field(default_factory=dict)
     cards: deque = field(default_factory=lambda: deque(maxlen=12))
     files: deque = field(default_factory=lambda: deque(maxlen=24))
+    raw_replies: deque = field(default_factory=lambda: deque(maxlen=30))
+    swallowed_box_cache: dict = field(default_factory=dict)
     last_bot_db_ts: float = 0
     last_processed_ts: float = 0
     last_bot_reply_ts: float = 0
@@ -132,7 +134,7 @@ def config_lock(path):
 
 
 def update_settings(path, changes):
-    editable = {"auto_reply", "trigger_mode", "system_prompt", "temperature",
+    editable = {"auto_reply", "auto_switch_private", "trigger_mode", "system_prompt", "temperature",
                 "bot_names", "amap_api_key", "admin_password", "reading_desktop", "reading_hd",
                 "reading_figures", "reading_cache", "reading_fallback", "reading_original",
                 "reading_ocr", "reading_tiles", "reading_zoom"}

@@ -10,6 +10,7 @@ Network & Web Intelligence Plugins:
 from concurrent.futures import ThreadPoolExecutor
 import html as html_lib
 import json
+import os
 import re
 from typing import Any, Dict, List, Optional
 import urllib.error
@@ -18,6 +19,18 @@ import urllib.request
 
 from .base import BasePlugin, UnsafeURLError, safe_http_get_bytes
 from .serper_pool import handle_serper_error, get_serper_keys
+from core.metrics import monitor
+
+
+def _cache_get(key: str, ttl: int = 1800):
+    store = getattr(monitor, "store", None)
+    return store.cache_get(key, ttl=ttl) if store is not None and hasattr(store, "cache_get") else None
+
+
+def _cache_put(key: str, kind: str, value) -> None:
+    store = getattr(monitor, "store", None)
+    if store is not None and hasattr(store, "cache_put"):
+        store.cache_put(key, kind, value)
 
 
 class NetworkPlugin(BasePlugin):
@@ -295,6 +308,11 @@ class WebSearchPlugin(BasePlugin):
             if en_boost and en_boost.lower() != plan[0][0].lower():
                 plan.append((en_boost, True))
 
+        cache_key = "search:" + "|".join(f"{q.lower()}:{int(en)}" for q, en in plan)
+        cached_hit = _cache_get(cache_key, ttl=1800)
+        if isinstance(cached_hit, dict) and cached_hit.get("count", 0) > 0:
+            return dict(cached_hit, cached=True)
+
         if len(plan) == 1:
             batch_results = [self._serper_single_fetch(plan[0][0], plan[0][1])]
         else:
@@ -331,10 +349,11 @@ class WebSearchPlugin(BasePlugin):
             combined = (title_str + " " + snippet_str).lower()
             return any(tok in combined for tok in q_tokens)
 
-        # Fallback 1: Wikipedia API (if Serper returned no results)
+        # Fallback 1: Bilingual Wikipedia API (zh + en when Serper returned no results)
         if not items:
+            wiki_host = "zh.wikipedia.org" if re.search(r'[\u4e00-\u9fa5]', primary_q) else "en.wikipedia.org"
             try:
-                wiki_url = f"https://zh.wikipedia.org/w/api.php?action=query&list=search&srsearch={urllib.parse.quote(primary_q)}&utf8=1&format=json"
+                wiki_url = f"https://{wiki_host}/w/api.php?action=query&list=search&srsearch={urllib.parse.quote(primary_q)}&utf8=1&format=json"
                 w_req = urllib.request.Request(wiki_url, headers={"User-Agent": "WeChatBot/2.0"})
                 with urllib.request.urlopen(w_req, timeout=5) as r:
                     w_data = json.loads(r.read().decode("utf-8", errors="ignore"))
@@ -343,14 +362,40 @@ class WebSearchPlugin(BasePlugin):
                     c_snip = html_lib.unescape(re.sub(r'<[^>]+>', '', entry.get("snippet", "")).strip())
                     if c_title and c_snip and is_relevant(c_title, c_snip):
                         items.append({
-                            "title": f"{c_title} - 维基百科",
+                            "title": f"{c_title} - Wikipedia",
                             "snippet": c_snip,
-                            "url": f"https://zh.wikipedia.org/wiki/{urllib.parse.quote(c_title)}",
+                            "url": f"https://{wiki_host}/wiki/{urllib.parse.quote(c_title)}",
                         })
             except Exception:
                 pass
 
-        # Fallback 2: Bing search
+        # Fallback 2: DuckDuckGo HTML Lite (zero API quota global search fallback)
+        if len(items) < 2:
+            try:
+                ddg_url = f"https://html.duckduckgo.com/html/?q={urllib.parse.quote(primary_q)}"
+                ddg_req = urllib.request.Request(ddg_url, headers=headers)
+                with urllib.request.urlopen(ddg_req, timeout=5) as r:
+                    ddg_html = r.read().decode("utf-8", errors="ignore")
+                for block in re.findall(r'<div class="result__body">(.*?)</div>\s*</div>', ddg_html, re.DOTALL)[:6]:
+                    a_m = re.search(r'<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>(.*?)</a>', block, re.DOTALL)
+                    s_m = re.search(r'<a[^>]+class="result__snippet"[^>]*>(.*?)</a>', block, re.DOTALL)
+                    if a_m and s_m:
+                        raw_href = html_lib.unescape(a_m.group(1))
+                        uddg = urllib.parse.parse_qs(urllib.parse.urlparse(raw_href).query).get("uddg")
+                        href = uddg[0] if uddg else raw_href
+                        clean_title = html_lib.unescape(re.sub(r'<[^>]+>', '', a_m.group(2)).strip())
+                        clean_snippet = html_lib.unescape(re.sub(r'<[^>]+>', '', s_m.group(1)).strip())
+                        if clean_title and clean_snippet and href.startswith("http") and href.lower() not in seen_urls:
+                            seen_urls.add(href.lower())
+                            items.append({
+                                "title": clean_title,
+                                "snippet": clean_snippet,
+                                "url": href,
+                            })
+            except Exception:
+                pass
+
+        # Fallback 3: Bing search
         if len(items) < 2:
             try:
                 url = f"https://www.bing.com/search?q={urllib.parse.quote(primary_q)}&ensearch=0"
@@ -365,7 +410,8 @@ class WebSearchPlugin(BasePlugin):
                         href = html_lib.unescape(t_m.group(1))
                         clean_title = html_lib.unescape(re.sub(r'<[^>]+>', '', t_m.group(2)).strip())
                         clean_snippet = html_lib.unescape(re.sub(r'<[^>]+>', '', p_m.group(1)).strip())
-                        if clean_title and clean_snippet and is_relevant(clean_title, clean_snippet):
+                        if clean_title and clean_snippet and is_relevant(clean_title, clean_snippet) and href.lower() not in seen_urls:
+                            seen_urls.add(href.lower())
                             items.append({
                                 "title": clean_title,
                                 "snippet": clean_snippet,
@@ -374,13 +420,16 @@ class WebSearchPlugin(BasePlugin):
             except Exception:
                 pass
 
-        return {
+        out_payload = {
             "query": " | ".join(q for q, _ in plan),
             "count": len(items),
             "results": items if items else [{
                 "snippet": f"已检索关键词‘{primary_q}’，未发现更多外部网页增量信息。请结合已有权威知识直接给出回答，或改换更精准的英文实体词检索。"
             }],
         }
+        if items:
+            _cache_put(cache_key, "search", out_payload)
+        return out_payload
 
 
 class ReadWebpagePlugin(BasePlugin):
@@ -404,12 +453,50 @@ class ReadWebpagePlugin(BasePlugin):
     }
 
     @staticmethod
-    def html_to_structured_text(html_str: str) -> tuple:
+    def _extract_embedded_spa_json(html_str: str) -> str:
+        """Rescue article text embedded in application/ld+json or Next.js __NEXT_DATA__ when static DOM is an empty shell."""
+        blocks: List[str] = []
+
+        def _collect_strings(node, depth: int = 0):
+            if depth > 14 or len(blocks) >= 40:
+                return
+            if isinstance(node, dict):
+                for k, val in node.items():
+                    kl = str(k).lower()
+                    if kl in ("articlebody", "content", "body", "text", "description", "summary", "abstract", "markdown") and isinstance(val, str):
+                        clean_v = html_lib.unescape(re.sub(r"<[^>]+>", " ", val)).strip()
+                        if len(clean_v) >= 30 and clean_v not in blocks:
+                            blocks.append(clean_v[:6000])
+                    elif isinstance(val, (dict, list)):
+                        _collect_strings(val, depth + 1)
+            elif isinstance(node, list):
+                for item in node[:30]:
+                    _collect_strings(item, depth + 1)
+
+        for ld_raw in re.findall(r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>([\s\S]*?)</script>', html_str, re.I)[:4]:
+            try:
+                _collect_strings(json.loads(ld_raw.strip()))
+            except Exception:
+                pass
+
+        next_m = re.search(r'<script[^>]+id=["\']__NEXT_DATA__["\'][^>]*>([\s\S]*?)</script>', html_str, re.I)
+        if next_m and len(" ".join(blocks)) < 300:
+            try:
+                _collect_strings(json.loads(next_m.group(1).strip()))
+            except Exception:
+                pass
+
+        return "\n\n".join(blocks)
+
+    @classmethod
+    def html_to_structured_text(cls, html_str: str) -> tuple:
         title_m = (
             re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\'](.*?)["\']', html_str, re.I)
             or re.search(r'<title[^>]*>(.*?)</title>', html_str, re.I | re.S)
         )
         title = html_lib.unescape(re.sub(r'\s+', ' ', title_m.group(1)).strip()) if title_m else ""
+        meta_desc_m = re.search(r'<meta[^>]+(?:name|property)=["\'](?:description|og:description)["\'][^>]+content=["\'](.*?)["\']', html_str, re.I)
+        meta_desc = html_lib.unescape(re.sub(r'\s+', ' ', meta_desc_m.group(1)).strip()) if meta_desc_m else ""
 
         # Strip scripts, styles, svg, nav, footer
         cleaned = re.sub(r'<(script|style|noscript|svg|iframe)[^>]*>[\s\S]*?</\1>', ' ', html_str, flags=re.I)
@@ -427,7 +514,27 @@ class ReadWebpagePlugin(BasePlugin):
             ln = re.sub(r'[ \t\u00a0]+', ' ', raw_ln).strip(" |")
             if len(ln) >= 2:
                 lines.append(ln)
-        return title, "\n".join(lines)
+        dom_text = "\n".join(lines)
+        if len(dom_text) < 240:
+            hydrated = cls._extract_embedded_spa_json(html_str)
+            parts = [p for p in (meta_desc, dom_text, hydrated) if p]
+            dom_text = "\n\n".join(dict.fromkeys(parts))
+        return title, dom_text
+
+    @staticmethod
+    def _slice_content(final_u: str, title: str, full_text: str, focus_keyword: str, max_chars: int = 5200, doc_type: str = "") -> dict:
+        from core import articles
+        fk = (focus_keyword or "").strip()
+        if len(full_text) > max_chars:
+            sliced, _ = articles.excerpt(full_text, fk, max_chars)
+            out = {"url": final_u, "title": title, "content": sliced, "truncated": True}
+            if fk:
+                out["matched_keyword"] = fk
+        else:
+            out = {"url": final_u, "title": title, "content": full_text}
+        if doc_type:
+            out["doc_type"] = doc_type
+        return out
 
     def execute(self, url: str = "", focus_keyword: str = "", **kwargs) -> dict:
         u = (url or "").strip()
@@ -438,54 +545,124 @@ class ReadWebpagePlugin(BasePlugin):
             page = articles.fetch(u)
             if not page.get("success"):
                 return {"error": articles.LABELS[page["status"]], "title": page.get("title")}
-            excerpt, limited = articles.excerpt(page["body"], focus_keyword or "", 4800)
+            excerpt, limited = articles.excerpt(page["body"], focus_keyword or "", 5200)
             return {"url": page["url"], "title": page["title"], "author": page["author"],
                     "content": excerpt, "reading_status": articles.LABELS["partial" if limited else page["status"]]}
+
+        page_cache_key = "webpage:" + u
+        cached_doc = _cache_get(page_cache_key, ttl=1800)
+        if isinstance(cached_doc, dict) and cached_doc.get("full_text"):
+            res = self._slice_content(
+                cached_doc.get("url", u),
+                cached_doc.get("title", ""),
+                cached_doc["full_text"],
+                focus_keyword,
+                doc_type=cached_doc.get("doc_type", ""),
+            )
+            res["cached"] = True
+            return res
+
+        # 1.5 Video links (Bilibili / YouTube) -> extract metadata, chapters, subtitles & hot comments
+        from core.media_extract import extract_video_context, is_video_url
+        if is_video_url(u):
+            vid = extract_video_context(u)
+            if not vid.get("ok") or not vid.get("text"):
+                return {"error": vid.get("error") or "未能提取该视频内容"}
+            _cache_put(page_cache_key, "video", {
+                "url": vid.get("url", u),
+                "title": vid.get("title", "视频内容"),
+                "full_text": vid["text"],
+                "doc_type": "video",
+            })
+            return self._slice_content(
+                vid.get("url", u),
+                vid.get("title", "视频内容"),
+                vid["text"],
+                focus_keyword,
+                doc_type="video",
+            )
+
+        looks_pdf = bool(re.search(r"\.pdf(?:$|[?#])|/pdf/", u, re.I))
+        max_dl = 12 * 1024 * 1024 if looks_pdf else 4 * 1024 * 1024
+        raw = b""
+        ctype = ""
+        final_u = u
+        http_err_msg = ""
         try:
             raw, ctype, final_u = safe_http_get_bytes(
                 u,
                 headers={
-                    "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8",
+                    "Accept": "text/html,application/xhtml+xml,application/pdf,application/json,text/plain;q=0.9,*/*;q=0.8",
                     "Accept-Language": "en-US,en;q=0.9,zh-CN;q=0.8",
                 },
-                timeout=9,
-                max_bytes=3 * 1024 * 1024,
+                timeout=12 if looks_pdf else 9,
+                max_bytes=max_dl,
             )
         except UnsafeURLError as se:
             return {"error": f"安全策略拦截该 URL: {se}"}
         except Exception as e:
-            return {"error": f"读取网页失败: {e}"}
+            http_err_msg = str(e)
+
+        ctype_low = (ctype or "").lower()
+
+        # 1. Online PDF direct extraction
+        if "application/pdf" in ctype_low or raw[:5] == b"%PDF-":
+            from core import articles
+            try:
+                pdf_title, pdf_body, _ = articles.extract_pdf_bytes(raw, max_pages=40, max_chars=45000)
+            except Exception as pe:
+                return {"error": f"解析在线 PDF 失败: {pe}"}
+            if not pdf_body:
+                return {"error": "该在线 PDF 为纯扫描图片或无可见文字层"}
+            _cache_put(page_cache_key, "pdf", {"url": final_u, "title": pdf_title or "PDF 文档", "full_text": pdf_body, "doc_type": "pdf"})
+            return self._slice_content(final_u, pdf_title or "PDF 文档", pdf_body, focus_keyword, doc_type="pdf")
 
         charset = "utf-8"
-        if "charset=" in (ctype or "").lower():
-            charset = ctype.lower().split("charset=")[-1].split(";")[0].strip() or "utf-8"
+        if "charset=" in ctype_low:
+            charset = ctype_low.split("charset=")[-1].split(";")[0].strip() or "utf-8"
         try:
-            html_str = raw.decode(charset, errors="replace")
+            text_str = raw.decode(charset, errors="replace")
         except Exception:
-            html_str = raw.decode("utf-8", errors="replace")
+            text_str = raw.decode("utf-8", errors="replace")
 
-        title, full_text = self.html_to_structured_text(html_str)
+        # 2. Direct JSON API / feed readability
+        if "application/json" in ctype_low or (text_str.lstrip().startswith(("{", "[")) and "<html" not in text_str[:400].lower()):
+            try:
+                parsed_j = json.loads(text_str)
+                pretty_j = json.dumps(parsed_j, ensure_ascii=False, indent=2)[:40000]
+                _cache_put(page_cache_key, "json", {"url": final_u, "title": "JSON 数据", "full_text": pretty_j, "doc_type": "json"})
+                return self._slice_content(final_u, "JSON 数据", pretty_j, focus_keyword, doc_type="json")
+            except Exception:
+                pass
+
+        # 3. HTML + SPA hydration JSON extraction, with transparent Headless Chromium fallback
+        title, full_text = self.html_to_structured_text(text_str) if raw else ("", "")
+        needs_browser = bool(
+            not full_text
+            or len(full_text) < 120
+            or re.search(r"enable\s+javascript|just\s+a\s+moment|checking\s+your\s+browser|请开启\s*javascript", full_text[:600], re.I)
+        )
+        if needs_browser and not looks_pdf and os.environ.get("BOT_DISABLE_HEADLESS") != "1":
+            from core.browser_engine import playwright_available, render_page_text
+            if playwright_available():
+                rendered = render_page_text(u, timeout=16)
+                if rendered.get("ok") and len(rendered.get("text") or "") > len(full_text):
+                    title = rendered.get("title") or title
+                    full_text = rendered["text"]
+                    final_u = rendered.get("final_url") or final_u
+                    _cache_put(page_cache_key, "browser", {
+                        "url": final_u,
+                        "title": title,
+                        "full_text": full_text[:45000],
+                        "doc_type": "headless_html",
+                    })
+                    return self._slice_content(final_u, title, full_text, focus_keyword, doc_type="headless_html")
+
         if not full_text:
+            if http_err_msg:
+                return {"error": f"读取网页失败: {http_err_msg}"}
             return {"error": "网页正文为空或由纯前端动态渲染"}
 
-        fk = (focus_keyword or "").strip().lower()
-        max_chars = 4800
-        if len(full_text) > max_chars and fk:
-            idx = full_text.lower().find(fk)
-            if idx >= 0:
-                start = max(0, idx - 900)
-                end = min(len(full_text), start + max_chars)
-                excerpt = full_text[start:end]
-                return {
-                    "url": final_u,
-                    "title": title,
-                    "matched_keyword": focus_keyword,
-                    "content": excerpt,
-                }
-
-        return {
-            "url": final_u,
-            "title": title,
-            "content": full_text[:max_chars],
-        }
+        _cache_put(page_cache_key, "webpage", {"url": final_u, "title": title, "full_text": full_text[:45000], "doc_type": "html"})
+        return self._slice_content(final_u, title, full_text, focus_keyword)
 

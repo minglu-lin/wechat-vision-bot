@@ -21,7 +21,7 @@ def main():
         if key.endswith(("_API_KEY", "_API_KEYS")) or key in ("DISPLAY", "BOT_ADMIN_PASSWORD"):
             os.environ.pop(key)
     with tempfile.TemporaryDirectory() as tmp:
-        os.environ.update(BOT_BASE_DIR=tmp, CONFIG_PATH=str(Path(tmp)/"config.json"))
+        os.environ.update(BOT_BASE_DIR=tmp, CONFIG_PATH=str(Path(tmp)/"config.json"), BOT_DISABLE_HEADLESS="1")
         sys.path.insert(0, str(ROOT / "bot"))
         loader = unittest.TestLoader()
         suite = loader.discover(str(ROOT / "tests"))

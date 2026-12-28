@@ -65,6 +65,18 @@ def decode_messages(text):
         for flag in ("is_incoming", "is_mentioned", "is_top_clipped", "is_followup"):
             if flag in row and type(row[flag]) is not bool:
                 raise ValueError("Invalid message flag")
+        if "task_kind" in row:
+            tk = str(row.get("task_kind") or "").strip().lower() if isinstance(row.get("task_kind"), str) else ""
+            if tk in ("banter", "lookup", "research", "reasoning", "media_gen"):
+                row["task_kind"] = tk
+            else:
+                row.pop("task_kind", None)
+        if "difficulty" in row:
+            df = str(row.get("difficulty") or "").strip().lower() if isinstance(row.get("difficulty"), str) else ""
+            if df in ("low", "medium", "high"):
+                row["difficulty"] = df
+            else:
+                row.pop("difficulty", None)
         if row.get("is_top_clipped"):
             continue
         sender = row.get("sender", "").strip()
@@ -176,7 +188,10 @@ def recognize(load_config, log_msg, call_routed_llm, is_explicit_bot_invocation,
             f"   - 若不是卡片：is_card=false\n"
             f"10. file_attachment: 该消息是否为发送的文件卡片（如 .png, .jpg, .pdf, .xlsx, .xls, .docx, .doc, .txt, .py, .csv, .md, .zip 等各类文件）？\n"
             f"   - 若是文件卡片：has_file=true, file_name(完整文件名含扩展名), file_size(如 61B, 2.5MB), box_2d: 归一化坐标 [ymin, xmin, ymax, xmax]，取值0到1000之间\n"
-            f"   - 若不是文件卡片：has_file=false, file_name='', file_size='', box_2d: []\n\n"
+            f"   - 若不是文件卡片：has_file=false, file_name='', file_size='', box_2d: []\n"
+            f"11. task_kind 与 difficulty（仅在 is_mentioned=true 或 is_followup=true 时顺手评估，用于后续模型路由分流）：\n"
+            f"   - task_kind 取值: 'banter'(纯日常吐槽/接梗/问候，无需查资料) | 'lookup'(简单事实/单步工具如天气汇率地点行情) | 'research'(需多源联网核查/读长文网页PDF视频) | 'reasoning'(深度政经财报推演/写代码/复杂数学计算) | 'media_gen'(AI画图/改图/搜图)\n"
+            f"   - difficulty 取值: 'low' | 'medium' | 'high'（结合上方被引用气泡与卡片画面综合判断难易度）\n\n"
             f"{session_instruction}"
             f"请严格输出纯 JSON，不要带 markdown 代码块（不要带 ```json）：\n"
             f'{{\n'

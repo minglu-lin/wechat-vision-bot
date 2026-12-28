@@ -21,6 +21,9 @@ from .utilities import UtilitiesPlugin
 from .map_service import FoodSearchPlugin, LocalPlaceSearchPlugin, TransitRoutePlugin
 from .image_tools import GenerateImagePlugin, SearchImagePlugin, SendWebpageImagePlugin, register_image_sender
 from .market_chart import FinancialChartPlugin
+from .live_intel import LiveIntelPlugin
+from .browser_tools import WebpageScreenshotPlugin
+from .python_sandbox import PythonSandboxPlugin
 
 __all__ = ["PluginManager", "plugin_manager", "register_image_sender"]
 
@@ -53,6 +56,9 @@ class PluginManager:
         self.register(SearchImagePlugin())
         self.register(SendWebpageImagePlugin())
         self.register(FinancialChartPlugin())
+        self.register(LiveIntelPlugin())
+        self.register(WebpageScreenshotPlugin())
+        self.register(PythonSandboxPlugin())
 
 
     def get_openai_tools(self) -> List[dict]:
@@ -88,7 +94,7 @@ class PluginManager:
                     or FinancialChartPlugin.is_chart_generation_request(prompt, image_prompt=True)):
                 return {"error": "股价图请使用真实行情工具 generate_financial_chart，取数失败时仅回复文字。"}
         actions = task["actions"] if task and name in (
-            "generate_ai_image", "search_image", "send_webpage_image", "generate_financial_chart"
+            "generate_ai_image", "search_image", "send_webpage_image", "generate_financial_chart", "screenshot_webpage"
         ) else None
         if actions is not None:
             if name in actions:

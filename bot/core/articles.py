@@ -2,6 +2,8 @@
 from difflib import SequenceMatcher
 from html import unescape
 from html.parser import HTMLParser
+import io
+from itertools import islice
 import json
 import re
 import time
@@ -287,14 +289,84 @@ class ArticleParser(HTMLParser):
                     url=self.url, pictures=pics[:30], images=[p["url"] for p in pics[:30]], image_count=len(pics))
 
 
+def extract_pdf_bytes(raw_bytes: bytes, max_pages: int = 40, max_chars: int = 80000) -> tuple:
+    """Safely extract title and bounded text from an in-memory PDF byte stream."""
+    from pypdf import PdfReader
+    reader = PdfReader(io.BytesIO(raw_bytes), strict=False)
+    title = ""
+    try:
+        meta = reader.metadata
+        if meta and getattr(meta, "title", None):
+            t_cand = str(meta.title).strip()
+            if t_cand and t_cand.lower() not in ("untitled", "none"):
+                title = t_cand[:180]
+    except Exception:
+        pass
+    chunks = []
+    used = 0
+    total_pages = len(reader.pages)
+    limit_pages = min(total_pages, max_pages)
+    for idx, page in enumerate(islice(reader.pages, limit_pages), 1):
+        try:
+            txt = (page.extract_text() or "").strip()
+        except Exception:
+            txt = ""
+        if not txt:
+            continue
+        clean = "\n".join(" ".join(ln.split()) for ln in txt.splitlines() if ln.strip())
+        if not clean:
+            continue
+        if not title and idx == 1:
+            first_ln = clean.splitlines()[0].strip()
+            if 4 <= len(first_ln) <= 140:
+                title = first_ln
+        block = f"[第 {idx}/{total_pages} 页]\n{clean}"
+        chunks.append(block)
+        used += len(block) + 1
+        if used >= max_chars:
+            break
+    body = "\n\n".join(chunks)
+    partial = (total_pages > limit_pages) or (len(body) > max_chars)
+    return title, body[:max_chars], partial
+
+
 def fetch(url, timeout=8, max_chars=80000):
     try:
         if not valid_url(url):
             raise ValueError("invalid article URL")
+        from .media_extract import extract_video_context, is_video_url
+        if is_video_url(url):
+            vid = extract_video_context(url)
+            if not vid.get("ok") or not vid.get("text"):
+                return dict(status="failed", success=False, images=[], body="", title=vid.get("title") or "", url=url)
+            v_body = vid["text"][:max_chars]
+            return dict(
+                status="full" if vid.get("has_transcript") else "partial",
+                success=True,
+                title=vid.get("title") or "视频详情",
+                body=v_body,
+                publisher_body=False,
+                author=vid.get("author") or "",
+                date=vid.get("date") or "",
+                url=vid.get("url") or url,
+                pictures=[],
+                images=[],
+                image_count=0,
+            )
         url = publisher_url(url) or url
+        looks_pdf = bool(re.search(r"\.pdf(?:$|[?#])|/pdf/", url, re.I))
+        cap = 12 * 1024 * 1024 if looks_pdf else 4 * 1024 * 1024
         raw, mime, final = base.safe_http_get_bytes(url, headers={"Accept-Language": "zh-CN,zh;q=0.9"},
-                                                    timeout=remaining_timeout(timeout), max_bytes=4*1024*1024)
-        if not mime.lower().startswith(("text/", "application/xhtml")):
+                                                    timeout=remaining_timeout(timeout), max_bytes=cap)
+        mime_low = (mime or "").lower()
+        if "application/pdf" in mime_low or raw[:5] == b"%PDF-":
+            title, body, partial = extract_pdf_bytes(raw, max_pages=40, max_chars=max_chars)
+            if not body:
+                return dict(status="empty", success=False, images=[], body="", title=title or "PDF 文档", url=final)
+            return dict(status="partial" if partial else "full", success=True, title=title or "PDF 文档",
+                        body=body, publisher_body=False, author="", date="", url=final,
+                        pictures=[], images=[], image_count=0)
+        if not mime_low.startswith(("text/", "application/xhtml")):
             raise ValueError("not HTML")
         if publisher_url(url) and publisher_url(final) != url:
             return dict(status="mismatch", success=False, images=[], body="", title="", url=url)

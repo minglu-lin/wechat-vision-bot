@@ -13,7 +13,9 @@
   "amap_api_key": "",
   "admin_password": "change-me-to-a-strong-password",
   "box_sync_sensitive": false,
+  "box_swallowed_recovery": true,
   "box_base_url": "",
+  "box_channel_code": "666",
   "box_allowed_groups": [],
   "history_retention_days": 90,
   "memory_enabled": true,
@@ -38,7 +40,7 @@
   "trigger_mode": "mention_only",
   "focus_chat": "目标群聊名称",
   "admin_users": ["管理员昵称"],
-  "auto_switch_private": true,
+  "auto_switch_private": false,
   "bot_names": [
     "@",
     "bot",

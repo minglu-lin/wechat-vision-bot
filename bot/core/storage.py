@@ -1,5 +1,7 @@
 """SQLite-backed, per-person data and de-identified request measurements."""
 from contextlib import contextmanager
+import hashlib
+import json
 import math
 import os
 import re
@@ -43,6 +45,9 @@ class Store:
                 CREATE TABLE IF NOT EXISTS finance_rollout (id INTEGER PRIMARY KEY, started REAL);
                 CREATE TABLE IF NOT EXISTS finance_history (
                     ts REAL, asset TEXT, start TEXT, end TEXT, source TEXT, change REAL, drawdown REAL, volatility REAL);
+                CREATE TABLE IF NOT EXISTS web_cache (
+                    cache_key TEXT PRIMARY KEY, kind TEXT, payload TEXT, ts REAL);
+                CREATE INDEX IF NOT EXISTS web_cache_ts ON web_cache(ts);
             """)
             db.execute("INSERT OR IGNORE INTO ai_rollout VALUES(1,?)", (time.time(),))
             db.execute("INSERT OR IGNORE INTO finance_rollout VALUES(1,?)", (time.time(),))
@@ -314,6 +319,43 @@ class Store:
                        (now-30*86400,))
             db.execute("DELETE FROM notes WHERE ts<? OR (kind='file' AND ts<?)",
                        (now-min(days or 90, 90)*86400, now-7*86400))
+            db.execute("DELETE FROM web_cache WHERE ts<?", (now-86400,))
+
+    def cache_get(self, key: str, ttl: int = 1800):
+        if not key or ttl <= 0:
+            return None
+        digest = hashlib.sha256(key.encode("utf-8", errors="ignore")).hexdigest()[:32]
+        cutoff = time.time() - ttl
+        try:
+            with self.db() as db:
+                row = db.execute(
+                    "SELECT payload FROM web_cache WHERE cache_key=? AND ts>=?",
+                    (digest, cutoff),
+                ).fetchone()
+            return json.loads(row["payload"]) if row else None
+        except (sqlite3.Error, ValueError, TypeError):
+            return None
+
+    def cache_put(self, key: str, kind: str, value) -> None:
+        if not key or value is None:
+            return
+        try:
+            raw = json.dumps(value, ensure_ascii=False)
+            if len(raw) > 250_000:
+                return
+            digest = hashlib.sha256(key.encode("utf-8", errors="ignore")).hexdigest()[:32]
+            now = time.time()
+            with self.db() as db:
+                db.execute(
+                    "INSERT OR REPLACE INTO web_cache(cache_key, kind, payload, ts) VALUES(?,?,?,?)",
+                    (digest, str(kind or "web")[:24], raw, now),
+                )
+                db.execute(
+                    "DELETE FROM web_cache WHERE cache_key IN ("
+                    "SELECT cache_key FROM web_cache ORDER BY ts DESC LIMIT -1 OFFSET 400)"
+                )
+        except (sqlite3.Error, ValueError, TypeError):
+            pass
 
     def finance(self, data):
         with self.db() as db:
